@@ -20,3 +20,5 @@ venv/
 
 # Built packages and downloads
 dist/
+# The Debian package's default configuration (no secrets)
+!packaging/debian/gateway/config.yaml

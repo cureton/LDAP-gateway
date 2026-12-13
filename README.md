@@ -220,7 +220,49 @@ apt install ./dist/entra-ldap_*_all.deb ./dist/entra-ldap-web_*_all.deb
 
 After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
 
+## Entra app registration
+
+`packaging/entra/app-registration.json` defines the one app registration the
+Debian packages use (installed as
+`/usr/share/doc/entra-ldap/app-registration.json`):
+
+- Web redirect URI `https://ldap.contoso.com/oidc/redirect`. Put your
+  portal's host name in its place.
+- Microsoft Graph permissions: `openid` and `profile` (delegated, for
+  signing in) and `User.Read.All` (application, for the sync).
+- The app role `LDAPgateway.admin`, for `/admin`.
+
+Create it with the Azure CLI, signed in (`az login`) as an admin who can
+grant consent:
+
+```
+sed 's/ldap\.contoso\.com/ldap.example.org/' packaging/entra/app-registration.json > app.json
+app=$(az rest --method POST --uri https://graph.microsoft.com/v1.0/applications \
+      --headers Content-Type=application/json --body @app.json --query appId -o tsv)
+az ad sp create --id "$app"                   # the enterprise application
+az ad app permission admin-consent --id "$app"
+az ad app credential reset --id "$app" --display-name entra-ldap --years 1 \
+      --query password -o tsv                 # the client secret: answer it to entra-ldap-web
+echo "client ID: $app"
+```
+
+Then, under **Enterprise applications → LDAP gateway → Users and groups**,
+assign the `LDAPgateway.admin` role to the admins. Everyone in the tenant
+can still sign in to change their own password.
+
+Without the CLI, create the registration in the Entra admin center (single
+tenant, Web redirect URI as above), open its **Manifest**, and paste in the
+`appRoles` and `requiredResourceAccess` sections from the file. Then grant
+admin consent under **API permissions** and create a secret under
+**Certificates & secrets**.
+
+The secret expires (one year above): put the new one in with
+`dpkg-reconfigure entra-ldap-web` before it does.
+
 ## Setup
+
+The Debian packages use one app registration (see above). For a manual
+install, either reuse it or make two:
 
 1. **Graph sync app**, one per tenant. Give it the *Application* permission
    `User.Read.All`, grant admin consent, and create a client secret.

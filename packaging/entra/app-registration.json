@@ -1,0 +1,46 @@
+{
+  "displayName": "LDAP gateway",
+  "description": "entra-ldap: signs people in to the password portal (through Apache mod_auth_openidc) and reads users from Microsoft Graph for the LDAP directory.",
+  "signInAudience": "AzureADMyOrg",
+  "isFallbackPublicClient": false,
+  "web": {
+    "redirectUris": [
+      "https://ldap.contoso.com/oidc/redirect"
+    ],
+    "implicitGrantSettings": {
+      "enableIdTokenIssuance": false,
+      "enableAccessTokenIssuance": false
+    }
+  },
+  "appRoles": [
+    {
+      "id": "05b88777-fdb6-4e83-9b83-d58c2bd8195a",
+      "value": "LDAPgateway.admin",
+      "displayName": "LDAP gateway admin",
+      "description": "Can open the password portal's /admin page.",
+      "allowedMemberTypes": [
+        "User"
+      ],
+      "isEnabled": true
+    }
+  ],
+  "requiredResourceAccess": [
+    {
+      "resourceAppId": "00000003-0000-0000-c000-000000000000",
+      "resourceAccess": [
+        {
+          "id": "df021288-bdef-4463-88db-98f22de89214",
+          "type": "Role"
+        },
+        {
+          "id": "37f7f235-527c-4136-accd-4a02d197296e",
+          "type": "Scope"
+        },
+        {
+          "id": "14dad69e-099b-42c9-810b-d002981feec1",
+          "type": "Scope"
+        }
+      ]
+    }
+  ]
+}

@@ -33,6 +33,16 @@ redirect URI https://<host name>/oidc/redirect, the Microsoft Graph
 application permission User.Read.All with admin consent, and a client
 secret. Give admins the LDAPgateway.admin app role.
 
+app-registration.json, in this folder, defines that registration. Put your
+host name in it and create the app with the Azure CLI (see README.md,
+"Entra app registration"):
+
+  sed 's/ldap\.contoso\.com/ldap.example.org/' \
+      /usr/share/doc/entra-ldap/app-registration.json > app.json
+  az rest --method POST --uri https://graph.microsoft.com/v1.0/applications \
+      --headers Content-Type=application/json --body @app.json \
+      --query appId -o tsv
+
 After installing
 ----------------
 

@@ -62,7 +62,8 @@ echo /etc/entra-ldap/config.yaml > "$root/DEBIAN/conffiles"
 chmod 644 "$root/DEBIAN/conffiles"
 docs entra-ldap "$root"
 d=$root/usr/share/doc/entra-ldap
-install -m 644 README.md config.example.yaml apache-entra-ldap-portal.conf "$g/README.Debian" "$d/"
+install -m 644 README.md config.example.yaml apache-entra-ldap-portal.conf "$g/README.Debian" \
+	packaging/entra/app-registration.json "$d/"
 gzip -9n "$d/README.md"
 for f in postinst prerm postrm; do
 	install -m 755 "$g/$f" "$root/DEBIAN/$f"

@@ -6,7 +6,8 @@ Wants=network-online.target
 [Service]
 User=entra-ldap
 WorkingDirectory=/opt/entra-ldap
-EnvironmentFile=/etc/entra-ldap/secrets.env   # ENTRALDAP_KEY, ENTRA_SECRET_*
+# ENTRALDAP_KEY, ENTRA_SECRET_*
+EnvironmentFile=/etc/entra-ldap/secrets.env
 ExecStart=/usr/bin/python3 -m entraldap -c /etc/entra-ldap/config.yaml serve
 Restart=on-failure
 AmbientCapabilities=CAP_NET_BIND_SERVICE

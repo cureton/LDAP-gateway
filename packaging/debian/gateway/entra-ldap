@@ -1,0 +1,22 @@
+#!/bin/sh
+# entra-ldap: the gateway's admin command, with this host's configuration.
+#   entra-ldap unallocated | allocate --oid <oid> | map ls | passwd --uid <u> | ...
+# Run it as root. It loads the secrets (readable by root only), then runs as
+# the entra-ldap user, so the database keeps its owner.
+set -e
+
+CONF=/etc/entra-ldap/config.yaml
+export PYTHONPATH=/usr/lib/entra-ldap
+
+if [ "$(id -u)" -eq 0 ]; then
+	set -a
+	for f in /etc/entra-ldap/secrets.env /etc/entra-ldap/web.env; do
+		if [ -r "$f" ]; then
+			. "$f"
+		fi
+	done
+	set +a
+	cd /var/lib/entra-ldap
+	exec runuser -u entra-ldap -- python3 -P -m entraldap -c "$CONF" "$@"
+fi
+exec python3 -P -m entraldap -c "$CONF" "$@"

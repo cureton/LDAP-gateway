@@ -1,0 +1,29 @@
+[Unit]
+Description=entra-ldap: LDAP directory of Entra users for SSSD and Samba
+Documentation=file:/usr/share/doc/entra-ldap/README.Debian
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=entra-ldap
+Group=entra-ldap
+# Reads the private key of Debian's self-signed certificate.
+SupplementaryGroups=ssl-cert
+WorkingDirectory=/var/lib/entra-ldap
+Environment=PYTHONPATH=/usr/lib/entra-ldap
+# ENTRALDAP_KEY, and the Entra client secret from entra-ldap-web
+EnvironmentFile=/etc/entra-ldap/secrets.env
+EnvironmentFile=-/etc/entra-ldap/web.env
+ExecStart=/usr/bin/python3 -P -m entraldap -c /etc/entra-ldap/config.yaml serve
+Restart=on-failure
+RestartSec=5
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/entra-ldap
+
+[Install]
+WantedBy=multi-user.target

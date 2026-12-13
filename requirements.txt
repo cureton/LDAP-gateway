@@ -1,8 +1,6 @@
-ldaptor>=21.2
-twisted>=23.0
+pyasn1>=0.4
 pyyaml>=6.0
 cryptography>=41
 flask>=3.0
-pyjwt[crypto]>=2.8
 waitress>=3.0
 ldap3>=2.9   # tests only

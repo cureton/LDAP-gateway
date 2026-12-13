@@ -1,0 +1,51 @@
+Template: entra-ldap-web/tenant-id
+Type: string
+Description: Entra directory (tenant) ID:
+ People sign in to the password portal with their account in this
+ Microsoft Entra ID tenant, and the gateway publishes this tenant's users.
+ Enter its directory (tenant) ID, a GUID such as
+ aaaaaaaa-1111-4111-8111-111111111111. It is shown on the Overview page of
+ Microsoft Entra ID, and of any app registration.
+ .
+ Leave this empty to set up the web server later with
+ "dpkg-reconfigure entra-ldap-web".
+
+Template: entra-ldap-web/client-id
+Type: string
+Description: Application (client) ID:
+ The app registration the portal signs people in with, and the gateway
+ reads users from Microsoft Graph with. It needs:
+  - a Web redirect URI: https://<web host name>/oidc/redirect
+  - the Microsoft Graph application permission User.Read.All, with admin
+    consent
+  - a client secret
+ .
+ Enter its application (client) ID, a GUID from its Overview page.
+
+Template: entra-ldap-web/client-secret
+Type: password
+Description: Client secret:
+ A client secret of that app registration: the secret's Value, shown once
+ when it is created under Certificates & secrets, not its Secret ID.
+ .
+ When reconfiguring, leave this empty to keep the current secret.
+
+Template: entra-ldap-web/domain
+Type: string
+Description: Domain name:
+ Your organisation's DNS domain, such as contoso.com. The LDAP directory's
+ base DN is made from it: contoso.com gives dc=contoso,dc=com, which SSSD
+ and Samba then use as their search base.
+
+Template: entra-ldap-web/hostname
+Type: string
+Description: Host name of the web interface:
+ The full host name people use to reach the password portal, such as
+ ldap.contoso.com. It must resolve to this server. Apache serves the
+ portal there over HTTPS, and the app registration's redirect URI is
+ https://<this name>/oidc/redirect.
+
+Template: entra-ldap-web/invalid
+Type: error
+Description: Invalid answer
+ ${error}

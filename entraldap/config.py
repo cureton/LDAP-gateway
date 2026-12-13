@@ -1,3 +1,4 @@
+import glob
 import os
 
 import yaml
@@ -32,12 +33,14 @@ DEFAULTS = {
     "access": {"allow_anonymous": False, "bind_accounts": [], "allow_user_binds": True},
     "portal": {"listen_host": "127.0.0.1", "listen_port": 8080,
                "public_url": "http://localhost:8080",
-               "client_id": None, "client_secret": None, "client_secret_env": None,
-               "authority": "https://login.microsoftonline.com",
+               # Apache's mod_auth_openidc signs users in. It sends this secret with
+               # every request, so only Apache can say who is signed in.
+               "proxy_secret_env": "ENTRALDAP_PORTAL_PROXY_SECRET",
+               "oidc_redirect_path": "/oidc/redirect",   # OIDCRedirectURI's path
                "session_secret_env": "ENTRALDAP_PORTAL_SESSION_KEY",
                "reauth_max_age_seconds": 600,
                # Admin page (/admin): Entra app role in the ID token, and/or explicit users.
-               "admin_role": "EntraLDAP.Admin", "admins": []},
+               "admin_role": "LDAPgateway.admin", "admins": []},
     "tenants": [],
 }
 
@@ -50,17 +53,19 @@ def _merge(base, over):
 
 
 def load(path):
+    """Read the config file, then each config.d/*.yaml beside it in name order;
+    a later file's settings override earlier ones (lists are replaced whole)."""
     with open(path) as f:
         cfg = _merge(DEFAULTS, yaml.safe_load(f) or {})
+    for extra in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(path)), "config.d", "*.yaml"))):
+        with open(extra) as f:
+            cfg = _merge(cfg, yaml.safe_load(f) or {})
     for t in cfg["tenants"]:
         t["tenant_id"] = norm_guid(t["tenant_id"])
         if "client_secret_env" in t:
             t["client_secret"] = os.environ[t["client_secret_env"]]
     if "uid_range" in cfg["posix"]:  # v1 name
         cfg["posix"]["id_range"] = cfg["posix"].pop("uid_range")
-    p = cfg["portal"]
-    if p.get("client_secret_env"):
-        p["client_secret"] = os.environ.get(p["client_secret_env"])
     return cfg
 
 

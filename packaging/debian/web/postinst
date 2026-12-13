@@ -1,0 +1,218 @@
+#!/bin/sh
+set -e
+
+. /usr/share/debconf/confmodule
+
+DROPIN=/etc/entra-ldap/config.d/50-web.yaml
+WEBENV=/etc/entra-ldap/web.env
+APACHE_SECRETS=/etc/apache2/entra-ldap-web-secrets.conf
+SITE=/etc/apache2/sites-available/entra-ldap-web.conf
+# Your own certificate: SSLCertificateFile and SSLCertificateKeyFile lines.
+TLS=/etc/apache2/entra-ldap-web-tls.conf
+GUID='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+DNSNAME='^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
+
+# secret FILE PATTERN: the value matched by PATTERN's \1 in FILE, if any.
+secret() {
+	if [ -r "$1" ]; then
+		sed -n "$2" "$1" | head -n 1
+	fi
+}
+
+random_hex() {
+	head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
+# write FILE MODE: write stdin to FILE atomically, owned by root.
+write() {
+	(umask 077; cat > "$1.new")
+	chown root:root "$1.new"
+	chmod "$2" "$1.new"
+	mv "$1.new" "$1"
+}
+
+reload_apache() {
+	if [ -d /run/systemd/system ]; then
+		deb-systemd-invoke reload apache2.service >/dev/null || true
+	elif command -v invoke-rc.d >/dev/null; then
+		invoke-rc.d apache2 reload || true
+	fi
+}
+
+configure() {
+	db_get entra-ldap-web/tenant-id; TENANT=$(echo "$RET" | tr 'A-F' 'a-f')
+	if [ -z "$TENANT" ]; then
+		echo "entra-ldap-web: not set up yet; run 'dpkg-reconfigure entra-ldap-web'." >&2
+		return 0
+	fi
+	db_get entra-ldap-web/client-id; CLIENT=$(echo "$RET" | tr 'A-F' 'a-f')
+	db_get entra-ldap-web/client-secret; NEW_SECRET=$RET
+	db_get entra-ldap-web/domain; DOMAIN=$(echo "$RET" | tr 'A-Z' 'a-z')
+	db_get entra-ldap-web/hostname; HOST=$(echo "$RET" | tr 'A-Z' 'a-z')
+
+	# Check again: a non-interactive install may have kept a bad answer.
+	bad=""
+	echo "$TENANT" | grep -Eq "$GUID" || bad="the tenant ID \"$TENANT\" isn't a GUID"
+	echo "$CLIENT" | grep -Eq "$GUID" || bad="the client ID \"$CLIENT\" isn't a GUID"
+	echo "$DOMAIN" | grep -Eq "$DNSNAME" || bad="\"$DOMAIN\" isn't a domain name"
+	echo "$HOST" | grep -Eq "$DNSNAME" || bad="\"$HOST\" isn't a host name"
+	case "$NEW_SECRET" in
+	*[[:space:]\'\"\\\$\`]*) bad="the client secret contains spaces, quotes, backslashes, \$ or \`" ;;
+	esac
+	CLIENT_SECRET=${NEW_SECRET:-$(secret "$WEBENV" "s/^ENTRALDAP_WEB_CLIENT_SECRET='\(.*\)'\$/\1/p")}
+	[ -n "$CLIENT_SECRET" ] || bad="no client secret was given"
+	if [ -n "$bad" ]; then
+		echo "entra-ldap-web: nothing changed, because $bad. Run 'dpkg-reconfigure entra-ldap-web'." >&2
+		return 0
+	fi
+
+	# Made once, then kept.
+	PROXY_SECRET=$(secret "$WEBENV" "s/^ENTRALDAP_PORTAL_PROXY_SECRET='\([0-9a-f]*\)'\$/\1/p")
+	[ -n "$PROXY_SECRET" ] || PROXY_SECRET=$(random_hex)
+	CRYPTO_PASS=$(secret "$APACHE_SECRETS" 's/^Define ENTRALDAP_OIDC_CRYPTO_PASS "\([0-9a-f]*\)"$/\1/p')
+	[ -n "$CRYPTO_PASS" ] || CRYPTO_PASS=$(random_hex)
+
+	BASE_DN="dc=$(echo "$DOMAIN" | sed 's/\./,dc=/g')"
+	if [ -r "$TLS" ]; then
+		TLS_LINES="    Include $TLS"
+	else
+		TLS_LINES="    # Debian's self-signed certificate. To use your own, put SSLCertificateFile
+    # and SSLCertificateKeyFile lines in $TLS, then run
+    # dpkg-reconfigure entra-ldap-web.
+    SSLCertificateFile    /etc/ssl/certs/ssl-cert-snakeoil.pem
+    SSLCertificateKeyFile /etc/ssl/private/ssl-cert-snakeoil.key"
+	fi
+	URL="https://$HOST"
+
+	install -d -m 755 /etc/entra-ldap/config.d
+
+	# The gateway and the portal read these.
+	write "$WEBENV" 600 <<EOF
+# Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
+ENTRALDAP_WEB_CLIENT_SECRET='$CLIENT_SECRET'
+ENTRALDAP_PORTAL_PROXY_SECRET='$PROXY_SECRET'
+EOF
+
+	write "$DROPIN" 644 <<EOF
+# Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
+# To override a setting, add a later file such as 60-local.yaml.
+base_dn: "$BASE_DN"
+portal:
+  listen_host: "127.0.0.1"
+  listen_port: 8080
+  public_url: "$URL"
+  proxy_secret_env: ENTRALDAP_PORTAL_PROXY_SECRET
+  oidc_redirect_path: /oidc/redirect
+tenants:
+  - tenant_id: "$TENANT"
+    client_id: "$CLIENT"
+    client_secret_env: ENTRALDAP_WEB_CLIENT_SECRET
+EOF
+
+	write "$APACHE_SECRETS" 600 <<EOF
+# Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
+Define ENTRALDAP_OIDC_CLIENT_SECRET "$CLIENT_SECRET"
+Define ENTRALDAP_OIDC_CRYPTO_PASS "$CRYPTO_PASS"
+Define ENTRALDAP_PROXY_SECRET "$PROXY_SECRET"
+EOF
+
+	write "$SITE" 644 <<EOF
+# Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
+# The entra-ldap password portal. mod_auth_openidc signs people in with
+# Microsoft Entra ID and passes the ID token's claims to the portal.
+
+Include $APACHE_SECRETS
+
+<VirtualHost *:80>
+    ServerName $HOST
+    Redirect permanent / https://$HOST/
+</VirtualHost>
+
+<VirtualHost *:443>
+    ServerName $HOST
+
+    SSLEngine on
+$TLS_LINES
+
+    OIDCProviderMetadataURL https://login.microsoftonline.com/$TENANT/v2.0/.well-known/openid-configuration
+    OIDCClientID            $CLIENT
+    OIDCClientSecret        \${ENTRALDAP_OIDC_CLIENT_SECRET}
+    OIDCCryptoPassphrase    \${ENTRALDAP_OIDC_CRYPTO_PASS}
+    OIDCRedirectURI         $URL/oidc/redirect
+    OIDCScope               "openid profile"
+    OIDCPKCEMethod          S256
+    OIDCRemoteUserClaim     oid
+    OIDCCookieSameSite      On
+    # The ID token's claims go to the portal as one JSON value. Tokens aren't
+    # refreshed: the portal takes the token's iat as the time of sign-in.
+    OIDCPassClaimsAs        environment
+    OIDCPassIDTokenAs       payload
+    OIDCSessionMaxDuration       3600
+    OIDCSessionInactivityTimeout 1800
+
+    <Location />
+        AuthType openid-connect
+        Require valid-user
+    </Location>
+
+    # Drop anything the browser sent under these names, then set them.
+    RequestHeader unset X-EntraLDAP-Claims early
+    RequestHeader unset X-EntraLDAP-Proxy-Secret early
+    RequestHeader set   X-EntraLDAP-Claims "%{OIDC_id_token_payload}e" env=OIDC_id_token_payload
+    RequestHeader set   X-EntraLDAP-Proxy-Secret "\${ENTRALDAP_PROXY_SECRET}"
+    RequestHeader set   X-Forwarded-Proto "https"
+
+    ProxyPreserveHost On
+    ProxyPass        /oidc/redirect !
+    ProxyPass        / http://127.0.0.1:8080/
+    ProxyPassReverse / http://127.0.0.1:8080/
+</VirtualHost>
+EOF
+
+	# The secret is now in root-only files; don't keep it in debconf too.
+	db_set entra-ldap-web/client-secret ""
+
+	a2enmod -q ssl headers proxy proxy_http auth_openidc >/dev/null
+	a2ensite -q entra-ldap-web >/dev/null
+	if ! apache2ctl configtest >/dev/null 2>&1; then
+		apache2ctl configtest >&2 || true
+		a2dissite -q entra-ldap-web >/dev/null || true
+		echo "entra-ldap-web: Apache rejected the configuration, so the site is disabled; see above." >&2
+		return 0
+	fi
+	reload_apache
+
+	deb-systemd-helper unmask entra-ldap-portal.service >/dev/null || true
+	deb-systemd-helper enable entra-ldap-portal.service >/dev/null || true
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+		deb-systemd-invoke restart entra-ldap.service entra-ldap-portal.service ||
+			echo "entra-ldap-web: a service didn't start; see: journalctl -u entra-ldap -u entra-ldap-portal" >&2
+	fi
+
+	cat >&2 <<EOF
+entra-ldap-web: the password portal is at $URL/
+ - The app registration $CLIENT needs the Web redirect URI
+   $URL/oidc/redirect, and the Microsoft Graph application permission
+   User.Read.All with admin consent.
+ - Apache and LDAPS use Debian's self-signed certificate unless you set
+   others; see /usr/share/doc/entra-ldap/README.Debian.
+ - The LDAP base DN is $BASE_DN. Give users numbers with
+   'entra-ldap unallocated' and 'entra-ldap allocate', or on $URL/admin.
+EOF
+}
+
+case "$1" in
+configure)
+	configure
+	;;
+abort-upgrade|abort-remove|abort-deconfigure)
+	;;
+*)
+	echo "postinst called with unknown argument '$1'" >&2
+	exit 1
+	;;
+esac
+
+db_stop
+exit 0

@@ -1,0 +1,51 @@
+# entra-ldap settings for this host.
+#
+# The Entra tenant, the base DN and the portal's address are set by the
+# entra-ldap-web package, in /etc/entra-ldap/config.d/50-web.yaml (change
+# them with "dpkg-reconfigure entra-ldap-web"). Files in config.d are read
+# after this one and override it; add your own, such as 60-local.yaml.
+# Every setting and its default: /usr/share/doc/entra-ldap/config.example.yaml
+
+listen:
+  host: 0.0.0.0
+  port: 636
+  # Debian's self-signed certificate, until you install a real one. SSSD and
+  # Samba must trust whichever certificate is used here.
+  tls_cert: /etc/ssl/certs/ssl-cert-snakeoil.pem
+  tls_key: /etc/ssl/private/ssl-cert-snakeoil.key
+
+db_path: /var/lib/entra-ldap/entraldap.db
+
+sync:
+  interval_seconds: 300          # how often to pull users from Entra
+  max_staleness_seconds: 3600    # fail-closed: publish nothing if the last good sync is older
+  require_account_enabled: true  # disabled Entra accounts are unpublished
+
+posix:
+  id_range: [1001, 59999]        # new users get the lowest number free as BOTH uid and gid
+  reserved_ids: []               # never allocate these (e.g. existing local accounts)
+  home_template: /home/{uid}
+  default_shell: /bin/bash
+
+samba:
+  enabled: true
+  # MUST equal the Samba server's SAM domain:
+  #   standalone file server -> its "netbios name" (e.g. FILESRV)
+  #   classic NT4-style PDC   -> its "workgroup"
+  domain: FILESRV
+
+password_policy:                 # enforced by the portal and the passwd command
+  min_length: 12
+  min_character_classes: 3
+  max_changes_per_hour: 5
+
+access:
+  allow_anonymous: false
+  allow_user_binds: true         # uid=<u>,ou=people,<base> + portal password
+  # Accounts for SSSD and Samba. Make a hash with "entra-ldap hash-password",
+  # then list them, with your base DN, for example in config.d/60-binds.yaml:
+  #   access:
+  #     bind_accounts:
+  #       - {dn: "cn=sssd,dc=contoso,dc=com", role: reader, password_hash: "pbkdf2_sha256$..."}
+  #       - {dn: "cn=samba,dc=contoso,dc=com", role: samba, password_hash: "pbkdf2_sha256$..."}
+  bind_accounts: []

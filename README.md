@@ -7,8 +7,8 @@ Microsoft Entra. It is made of three parts:
   Each entry's `tid,oid` is written into `gecos`.
 - **Password store.** Holds the NT hash Samba needs, encrypted at rest, plus a
   salted PBKDF2 hash for LDAP simple binds.
-- **Self-service portal.** Users sign in with their Entra account and set
-  their file-share and Linux password.
+- **Self-service portal.** Users sign in with their Entra account, through
+  Apache's mod_auth_openidc, and set their file-share and Linux password.
 
 ```
  Entra ─sync─► unallocated ─(admin: allocate)─► mappings (tid,oid → uid, uid==gid) ─┐
@@ -201,32 +201,159 @@ sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
 sambaNTPassword: 8846F7EA…       (role: samba only)
 ```
 
+## Debian packages
+
+`packaging/debian/build.sh` builds two packages into `dist/`:
+
+- **`entra-ldap`**: the LDAP service (LDAPS on port 636), the portal's code
+  and the admin command `entra-ldap`. It creates the `entra-ldap` user and
+  the encryption key. Every dependency is a Debian package.
+- **`entra-ldap-web`**: asks for the tenant ID, client ID and secret, domain
+  name and the portal's host name, then sets up Apache with
+  mod_auth_openidc and the gateway's tenant. One app registration both
+  signs people in and reads users from Graph.
+
+```
+packaging/debian/build.sh
+apt install ./dist/entra-ldap_*_all.deb ./dist/entra-ldap-web_*_all.deb
+```
+
+After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
+
+## Exporting as LDIF
+
+`entra-ldap export-ldif` writes the directory as the server publishes it,
+in LDIF (RFC 2849), parents first, so it loads into OpenLDAP with `slapadd`
+or `ldapadd` (with the `nis` and Samba schemas). It reads the database, so
+the server needn't be running.
+
+```
+entra-ldap export-ldif > directory.ldif                    # what SSSD sees: no hashes
+entra-ldap export-ldif --with-secrets -o /var/lib/entra-ldap/samba.ldif   # what Samba sees
+```
+
+The Debian package's `entra-ldap` command runs as the `entra-ldap` user, so
+`-o` must be somewhere that user can write: `/var/lib/entra-ldap` is its own
+and closed to others. Move the file out (as root) and delete it when done.
+
+- Without `--with-secrets` it's the reader's view, with no password hashes.
+- `--with-secrets` adds `sambaNTPassword`, which is as good as the password
+  for Samba logins. It needs `-o`, and creates that file (it won't overwrite
+  one) readable by its owner only.
+- If a tenant's last good sync is older than `sync.max_staleness_seconds`,
+  its users are exported as inactive, as the server publishes them; the
+  command warns, and says so in the file's header.
+
+`tests/test_ldap_libldap.py` reads the export with OpenLDAP's LDIF reader
+and checks it against what the server returns to the same account.
+
+## Entra app registration
+
+`packaging/entra/app-registration.json` defines the one app registration the
+Debian packages use (installed as
+`/usr/share/doc/entra-ldap/app-registration.json`):
+
+- Web redirect URI `https://ldap.contoso.com/oidc/redirect`. Put your
+  portal's host name in its place.
+- Microsoft Graph permissions: `openid` and `profile` (delegated, for
+  signing in) and `User.Read.All` (application, for the sync).
+- The app role `LDAPgateway.admin`, for `/admin`.
+
+Create it with the Azure CLI, signed in (`az login`) as an admin who can
+grant consent:
+
+```
+sed 's/ldap\.contoso\.com/ldap.example.org/' packaging/entra/app-registration.json > app.json
+app=$(az rest --method POST --uri https://graph.microsoft.com/v1.0/applications \
+      --headers Content-Type=application/json --body @app.json --query appId -o tsv)
+az ad sp create --id "$app"                   # the enterprise application
+az ad app permission admin-consent --id "$app"
+az ad app credential reset --id "$app" --display-name entra-ldap --years 1 \
+      --query password -o tsv                 # the client secret: answer it to entra-ldap-web
+echo "client ID: $app"
+```
+
+Then, under **Enterprise applications → LDAP gateway → Users and groups**,
+assign the `LDAPgateway.admin` role to the admins. Everyone in the tenant
+can still sign in to change their own password.
+
+Without the CLI, create the registration in the Entra admin center (single
+tenant, Web redirect URI as above), open its **Manifest**, and paste in the
+`appRoles` and `requiredResourceAccess` sections from the file. Then grant
+admin consent under **API permissions** and create a secret under
+**Certificates & secrets**.
+
+The secret expires (one year above): put the new one in with
+`dpkg-reconfigure entra-ldap-web` before it does.
+
 ## Setup
+
+The Debian packages use one app registration (see above). For a manual
+install, either reuse it or make two:
 
 1. **Graph sync app**, one per tenant. Give it the *Application* permission
    `User.Read.All`, grant admin consent, and create a client secret.
 2. **Portal app.** A Web platform app with redirect URI
-   `https://<portal>/callback`. Use multi-tenant if you sync more than one
-   tenant. It needs no API permissions beyond `openid profile`.
+   `https://<portal>/oidc/redirect`, and a client secret. It needs no API
+   permissions beyond `openid profile`. Apache uses it, not the portal.
 3. Install and create the keys:
    ```
    pip install -r requirements.txt
    python -m entraldap gen-key              # → ENTRALDAP_KEY (back this up!)
    python -m entraldap hash-password        # for each bind account
+   openssl rand -hex 32                     # → ENTRALDAP_PORTAL_PROXY_SECRET
    cp config.example.yaml config.yaml       # edit
    ```
-4. Give admins the `EntraLDAP.Admin` app role on the portal app registration,
+4. **Apache with mod_auth_openidc** in front of the portal. See
+   [Signing in to the portal](#signing-in-to-the-portal).
+5. Give admins the `LDAPgateway.admin` app role on the portal app registration,
    or list them under `portal.admins`.
-5. Start both services, then allocate users:
+6. Start both services, then allocate users:
    ```
    python -m entraldap serve                # LDAP + sync
-   python -m entraldap portal               # self-service + /admin, behind HTTPS
+   python -m entraldap portal               # self-service + /admin, behind Apache
    python -m entraldap unallocated
    python -m entraldap allocate --oid <oid> [--uid alice]
    python -m entraldap map ls               # UID / GID / STATUS / PASSWORD
    ```
    Admin commands: `passwd --uid alice` (reset), `passwd --uid alice --unlock`,
    `passwd --uid alice --clear`.
+
+## Signing in to the portal
+
+The portal doesn't talk to Entra itself. Apache's
+[mod_auth_openidc](https://github.com/OpenIDC/mod_auth_openidc) signs people in
+with Entra, checks the ID token, and proxies to the portal on `127.0.0.1:8080`.
+[`apache-entra-ldap-portal.conf`](apache-entra-ldap-portal.conf) is a complete
+example.
+
+```
+ browser ──HTTPS──► Apache + mod_auth_openidc ──HTTP, 127.0.0.1──► portal
+                    │ signs in with Entra        X-EntraLDAP-Claims: {"tid":…,"oid":…,"iat":…,"roles":[…]}
+                    │ checks the ID token        X-EntraLDAP-Proxy-Secret: <shared secret>
+```
+
+- **Claims.** With `OIDCPassIDTokenAs payload`, Apache has the ID token's
+  claims as JSON and passes them in `X-EntraLDAP-Claims`. The portal uses
+  `tid` and `oid` to find the account, `name` to greet the user, `roles` for
+  the admin page and `iat` as the time of sign-in. A `tid` that isn't one of
+  `tenants` is refused.
+- **Proxy secret.** Apache also sends `X-EntraLDAP-Proxy-Secret`, which the
+  portal compares with `ENTRALDAP_PORTAL_PROXY_SECRET`. A request without it
+  gets 403. This stops a local user from connecting to port 8080 directly
+  and sending made-up claims. Apache first removes both headers from what the
+  browser sent.
+- **Signing in again.** A password change needs a sign-in from the last 10
+  minutes (`reauth_max_age_seconds`), and the admin page one from the last
+  hour. When it's older, the portal sends the browser to mod_auth_openidc's
+  sign-out (`/oidc/redirect?logout=…`), which ends Apache's session and comes
+  back, so Apache signs the user in again. Because `iat` stands for the time
+  of sign-in, don't let mod_auth_openidc refresh ID tokens in the background.
+- **Sign out** works the same way, through mod_auth_openidc.
+- **More than one tenant.** The example is for one tenant. For several, set up
+  mod_auth_openidc's multi-provider discovery (`OIDCMetadataDir`) or use the
+  `organizations` endpoint and limit issuers there; the portal still accepts
+  only the tenants in `config.yaml`.
 
 ## Samba file server
 
@@ -265,9 +392,14 @@ ldap_schema = rfc2307
   and sent only to the `samba` role. Always serve LDAPS in production.
   Restrict the `samba` bind account to the file server.
 - The portal requires a sign-in no older than 10 minutes to change a password.
-  It also checks the ID token's signature, issuer, audience and nonce, uses PKCE
-  and CSRF tokens, and limits each user to 5 password changes per hour. Every
-  login, password change and lockout is written to the `audit` table.
+  Apache's mod_auth_openidc checks the ID token's signature, issuer, audience
+  and nonce, and uses PKCE. The portal trusts its claims only with the proxy
+  secret, uses CSRF tokens, and limits each user to 5 password changes per
+  hour. Every login, password change and lockout is written to the `audit`
+  table.
+- Keep the portal on `127.0.0.1`. Anyone who learns the proxy secret can act
+  as any user on the portal, so keep it, like the client secret, in files only
+  root and the service can read.
 - Deleting or disabling a user in Entra makes their account inactive at the
   next sync. That blocks LDAP binds, Samba and interactive logins, but their
   entry stays published.
@@ -278,11 +410,22 @@ ldap_schema = rfc2307
 
 `python tests/test_e2e.py` runs:
 
-- a fake Entra endpoint (Graph paging, RS256 ID tokens, JWKS)
-- the LDAP server
-- the portal flow
+- a fake Entra endpoint (Graph paging)
+- the LDAP server, read with `ldap3`
+- the portal flow, with the headers Apache would send (Apache itself isn't run)
 - role and attribute access checks
 - a real `smbd` with the `ldapsam` backend, logging in with `smbclient` using
   the password set in the portal
 
 The Samba part needs root and `smbd`, and is skipped otherwise.
+
+`python3 tests/test_ldap_libldap.py` checks the LDAP server, over plain LDAP
+and LDAPS, against OpenLDAP's client library (what SSSD uses): binds, nested
+filters, scopes, limits, paged results, compare, Samba's lockout writes, the
+writes it refuses, and bytes that aren't LDAP.
+
+The GitHub workflow `.github/workflows/packages.yml` builds both packages on
+Debian trixie for every push and pull request, installs the gateway package
+with apt, and runs both tests. The packages are kept as the run's
+`debian-packages` artifact; pushing a tag `v*` also attaches them to a GitHub
+release (the version comes from the tag: `v0.1.0` builds `0.1.0`).

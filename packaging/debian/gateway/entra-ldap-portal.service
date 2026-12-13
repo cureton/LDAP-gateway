@@ -1,0 +1,27 @@
+[Unit]
+Description=entra-ldap self-service password portal (behind Apache)
+Documentation=file:/usr/share/doc/entra-ldap/README.Debian
+After=network-online.target entra-ldap.service
+Wants=network-online.target
+
+[Service]
+User=entra-ldap
+Group=entra-ldap
+WorkingDirectory=/var/lib/entra-ldap
+Environment=PYTHONPATH=/usr/lib/entra-ldap
+# ENTRALDAP_KEY, ENTRALDAP_PORTAL_SESSION_KEY; the proxy and client secrets
+# from entra-ldap-web, which enables this service.
+EnvironmentFile=/etc/entra-ldap/secrets.env
+EnvironmentFile=/etc/entra-ldap/web.env
+ExecStart=/usr/bin/python3 -P -m entraldap -c /etc/entra-ldap/config.yaml portal
+Restart=on-failure
+RestartSec=5
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/entra-ldap
+
+[Install]
+WantedBy=multi-user.target

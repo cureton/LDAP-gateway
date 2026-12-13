@@ -1,28 +1,28 @@
-"""LDAP front end + periodic Entra sync loop (Twisted / ldaptor).
+"""LDAP front end and the periodic Entra sync, on asyncio.
 
 Views (chosen per connection after bind):
   role "samba"  - full tree incl. sambaNTPassword; may write Samba runtime attrs
   role "reader" - posix + samba attrs, no password hashes
   user bind     - same as reader (uid=<u>,ou=people,<base> with portal password)
   anonymous     - rootDSE only, unless access.allow_anonymous
+
+The LDAP messages are decoded and encoded by ldapasn1.py (pyasn1); the tree
+and search semantics are in directory.py.
 """
+import asyncio
+import hmac
 import logging
+import ssl
 import unicodedata
 
-from ldaptor import interfaces
-from ldaptor.inmemory import ReadOnlyInMemoryLDAPEntry
-from ldaptor.protocols import pureldap
-from ldaptor.protocols.ldap import distinguishedname, ldaperrors
-from ldaptor.protocols.ldap.ldapserver import LDAPServer
-from twisted.internet import defer, reactor, ssl, task, threads
-from twisted.internet.protocol import ServerFactory
-from twisted.python.components import registerAdapter
+from pyasn1.error import PyAsn1Error
 
-import hmac
-
+from . import dn as dnlib
+from . import ldapasn1 as A
 from .config import check_password, vault
-from .passwords import hash_password, nt_hash
+from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
+from .passwords import hash_password, nt_hash
 from .store import Store
 
 log = logging.getLogger("entraldap")
@@ -35,6 +35,10 @@ SAMBA_USER_WRITABLE = {"sambabadpasswordcount": "sambaBadPasswordCount",
                        "sambalogofftime": "sambaLogoffTime",
                        "sambaacctflags": "sambaAcctFlags"}
 SAMBA_DOMAIN_WRITABLE = {"sambanextrid", "sambanextuserrid", "sambanextgrouprid"}
+
+MAX_CONNECTIONS = 512
+IDLE_TIMEOUT = 3600      # seconds a connection may wait between messages
+MESSAGE_TIMEOUT = 60     # seconds to receive the rest of a message once begun
 
 
 # --------------------------------------------------------------------------- #
@@ -53,10 +57,11 @@ def acct_flags(has_password, locked):
 
 def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_secrets=False, groups=()):
     base_dn, posix, smb = cfg["base_dn"], cfg["posix"], cfg["samba"]
-    root = ReadOnlyInMemoryLDAPEntry(base_dn, {"objectClass": ["top", "dcObject", "organization"],
-                                               "o": ["entra-ldap"]})
-    people = root.addChild("ou=people", {"objectClass": ["top", "organizationalUnit"], "ou": ["people"]})
-    groups_ou = root.addChild("ou=groups", {"objectClass": ["top", "organizationalUnit"], "ou": ["groups"]})
+    esc = dnlib.escape_value
+    tree = Directory()
+    tree.add(base_dn, {"objectClass": ["top", "dcObject", "organization"], "o": ["entra-ldap"]})
+    tree.add(f"ou=people,{base_dn}", {"objectClass": ["top", "organizationalUnit"], "ou": ["people"]})
+    tree.add(f"ou=groups,{base_dn}", {"objectClass": ["top", "organizationalUnit"], "ou": ["groups"]})
     samba = smb["enabled"] and domain_sid
     rid_base = smb["algorithmic_rid_base"]
 
@@ -65,7 +70,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
                "sambaSID": [domain_sid], "sambaAlgorithmicRidBase": [str(rid_base)]}
         dom.update({k: [str(v)] for k, v in smb["policy"].items()})
         dom.update({k: [v] for k, v in (domain_extra or {}).items()})
-        root.addChild(f"sambaDomainName={smb['domain']}", dom)
+        tree.add(f"sambaDomainName={esc(smb['domain'])},{base_dn}", dom)
 
     for r in rows:
         uid = r["uid"]
@@ -111,7 +116,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
                     attrs[k] = [s[k]]
             if has_pw and include_secrets:
                 attrs["sambaNTPassword"] = [vlt.open(r["nt_hash_enc"])]
-        people.addChild(f"uid={uid}", attrs)
+        tree.add(f"uid={esc(uid)},ou=people,{base_dn}", attrs)
 
         if upg:
             g = {"objectClass": ["top", "posixGroup"], "cn": [uid],
@@ -121,7 +126,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
                 g["sambaSID"] = [f"{domain_sid}-{gid * 2 + rid_base + 1}"]
                 g["sambaGroupType"] = ["2"]
                 g["displayName"] = [uid]
-            groups_ou.addChild(f"cn={uid}", g)
+            tree.add(f"cn={esc(uid)},ou=groups,{base_dn}", g)
 
     for grp in groups:  # imported from /etc/group
         g = {"objectClass": ["top", "posixGroup"], "cn": [grp["name"]],
@@ -134,165 +139,48 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
             g["sambaGroupType"] = ["2"]
             g["displayName"] = [grp["name"]]
         try:
-            groups_ou.addChild(f"cn={grp['name']}", g)
-        except ldaperrors.LDAPEntryAlreadyExists:
+            tree.add(f"cn={esc(grp['name'])},ou=groups,{base_dn}", g)
+        except LDAPError as e:
+            if e.code != ENTRY_ALREADY_EXISTS:
+                raise
             log.warning("group %s clashes with a user private group; skipped", grp["name"])
-    return root
+    return tree
 
 
 # --------------------------------------------------------------------------- #
-# LDAP protocol
+# Directory state, sync and Samba writes
 # --------------------------------------------------------------------------- #
-def _vals(x):
-    return [v.value.decode() if isinstance(v.value, bytes) else v.value for v in x]
-
-
-class EntraLDAPServer(LDAPServer):
-    role = None  # None | "reader" | "samba" | "user"
-
-    def _require_bind(self):
-        if self.role is None and not self.factory.cfg["access"]["allow_anonymous"]:
-            raise ldaperrors.LDAPInsufficientAccessRights("bind required")
-
-    def _root(self):
-        return self.factory.secret_root if self.role == "samba" else self.factory.root
-
-    # ---- bind -----------------------------------------------------------
-    def handle_LDAPBindRequest(self, request, controls, reply):
-        if request.version != 3:
-            raise ldaperrors.LDAPProtocolError("Version %u not supported" % request.version)
-        self.checkControls(controls)
-        self.boundUser, self.role = None, None
-        if request.dn in (b"", ""):
-            return pureldap.LDAPBindResponse(resultCode=0)
-        if not isinstance(request.auth, (bytes, str)):
-            raise ldaperrors.LDAPAuthMethodNotSupported()
-        dn = distinguishedname.DistinguishedName(request.dn)
-        pw = request.auth.decode() if isinstance(request.auth, bytes) else request.auth
-        if not pw:  # RFC 4513 unauthenticated bind: refuse rather than treat as success
-            raise ldaperrors.LDAPInvalidCredentials()
-
-        # PBKDF2 is deliberately slow: verify in a worker thread so one bind
-        # never stalls every other client on the reactor.
-        for acct in self.factory.cfg["access"]["bind_accounts"]:
-            if distinguishedname.DistinguishedName(acct["dn"]) == dn:
-                return self._verify(pw, acct["password_hash"], dn, acct.get("role", "reader"))
-
-        if self.factory.cfg["access"]["allow_user_binds"]:
-            row = self.factory.user_for_dn(dn)
-            if row and row.get("samba", {}).get("locked") != "1":
-                if row.get("pw_hash"):
-                    return self._verify(pw, row["pw_hash"], dn, "user")
-                if row.get("nt_hash_enc") and self.factory.vault:  # imported via pdbedit
-                    return self._verify_nt(pw, row, dn)
-        raise ldaperrors.LDAPInvalidCredentials()
-
-    def _verify(self, pw, stored, dn, role):
-        def done(ok):
-            if not ok:
-                raise ldaperrors.LDAPInvalidCredentials()
-            self.boundUser, self.role = dn, role
-            return pureldap.LDAPBindResponse(resultCode=0, matchedDN=dn.getText())
-        return threads.deferToThread(check_password, pw, stored).addCallback(done)
-
-    def _verify_nt(self, pw, row, dn):
-        """Bind against an imported NT hash, then store a PBKDF2 hash for next time."""
-        factory = self.factory
-
-        def check():
-            if not hmac.compare_digest(nt_hash(pw), factory.vault.open(row["nt_hash_enc"])):
-                return False
-            factory.store.set_bind_hash_if_empty(row["tid"], row["oid"], hash_password(pw))
-            return True
-
-        def done(ok):
-            if not ok:
-                raise ldaperrors.LDAPInvalidCredentials()
-            self.boundUser, self.role = dn, "user"
-            return pureldap.LDAPBindResponse(resultCode=0, matchedDN=dn.getText())
-        return threads.deferToThread(check).addCallback(done)
-
-    # ---- read -----------------------------------------------------------
-    def getRootDSE(self, request, reply):
-        reply(pureldap.LDAPSearchResultEntry(objectName="", attributes=[
-            ("supportedLDAPVersion", ["3"]),
-            ("namingContexts", [self.factory.cfg["base_dn"]]),
-            ("vendorName", ["entra-ldap"]),
-        ]))
-        return pureldap.LDAPSearchResultDone(resultCode=0)
-
-    def handle_LDAPSearchRequest(self, request, controls, reply):
-        self.checkControls(controls)
-        if request.baseObject in (b"", "") and request.scope == pureldap.LDAP_SCOPE_baseObject:
-            return self.getRootDSE(request, reply)
-        self._require_bind()
-        d = self._root().lookup(distinguishedname.DistinguishedName(request.baseObject))
-        d.addCallback(self._cbSearchGotBase, None, request, reply)
-        d.addErrback(self._cbSearchLDAPError)
-        d.addErrback(defer.logError)
-        d.addErrback(self._cbSearchOtherError)
-        return d
-
-    def handle_LDAPCompareRequest(self, request, controls, reply):
-        self._require_bind()
-        attr = getattr(request.ava.attributeDesc, "value", request.ava.attributeDesc)
-        attr = (attr.decode() if isinstance(attr, bytes) else attr).lower()
-        if attr in SECRET_ATTRS:  # no hash oracle via compare
-            raise ldaperrors.LDAPInsufficientAccessRights()
-        return super().handle_LDAPCompareRequest(request, controls, reply)
-
-    # ---- write: Samba runtime attributes only ----------------------------
-    def handle_LDAPModifyRequest(self, request, controls, reply):
-        if self.role != "samba":
-            raise ldaperrors.LDAPUnwillingToPerform("read-only; passwords are changed in the portal")
-        dn = distinguishedname.DistinguishedName(request.object)
-        changes = {}
-        for m in request.modification:
-            op = m.data[0].value
-            attr = m.data[1].data[0].value
-            attr = attr.decode() if isinstance(attr, bytes) else attr
-            vals = _vals(m.data[1].data[1].data)
-            changes[attr.lower()] = (op, attr, vals)
-        return self.factory.apply_samba_modify(dn, changes)
-
-    def _readonly(self, *a, **kw):
-        raise ldaperrors.LDAPUnwillingToPerform("read-only; manage accounts with the CLI/portal")
-
-    handle_LDAPAddRequest = handle_LDAPDelRequest = handle_LDAPModifyDNRequest = _readonly
-    handle_LDAPExtendedRequest = _readonly
-
-
-class EntraLDAPFactory(ServerFactory):
-    protocol = EntraLDAPServer
-
+class Gateway:
     def __init__(self, cfg, store, vlt=None):
         self.cfg = cfg
         self.store = store
         self.vault = vlt
-        self.rows_by_uid = {}     # all published accounts
+        self.rows_by_uid = {}     # all published accounts, by case-folded uid
         self.active_by_uid = {}   # only these may bind
         self.generation = -1
-        self.root = self.secret_root = build_tree(cfg, [])
+        self.tree = self.secret_tree = build_tree(cfg, [])
+        base = cfg["base_dn"]
+        self.people_dn = dnlib.parse(f"ou=people,{base}")
+        self.domain_dn = dnlib.parse(f"sambaDomainName={dnlib.escape_value(cfg['samba']['domain'])},{base}")
+        self.bind_accounts = [(dnlib.parse(a["dn"]), a) for a in cfg["access"]["bind_accounts"]]
         self.clients = {t["tenant_id"]: GraphClient(
             t["tenant_id"], t["client_id"], t["client_secret"],
             authority=t.get("authority", "https://login.microsoftonline.com"),
             graph_url=t.get("graph_url", "https://graph.microsoft.com"))
             for t in cfg["tenants"]}
+        self.connections = 0
 
     def domain_sid(self):
         return self.cfg["samba"]["domain_sid"] or self.store.domain_sid()
 
     def user_for_dn(self, dn, active_only=True):
-        people = distinguishedname.DistinguishedName(f"ou=people,{self.cfg['base_dn']}")
-        if dn.up() != people:
+        """The account row for uid=<u>,ou=people,<base>, or None."""
+        if dn[1:] != self.people_dn or len(dn[0]) != 1 or dn[0][0][0] != "uid":
             return None
-        rdn = dn.split()[0].split()[0]
-        if rdn.attributeType.lower() != "uid":
-            return None
-        return (self.active_by_uid if active_only else self.rows_by_uid).get(rdn.value)
+        return (self.active_by_uid if active_only else self.rows_by_uid).get(dn[0][0][1])
 
     # ---- sync -----------------------------------------------------------
-    def _sync_blocking(self):
+    def sync_blocking(self):
         for tid, client in self.clients.items():
             try:
                 users = client.list_users()
@@ -311,11 +199,12 @@ class EntraLDAPFactory(ServerFactory):
         extra = {a: v for a in SAMBA_DOMAIN_WRITABLE
                  for v in [self.store.meta_get(f"samba_domain:{a}")] if v is not None}
         extra = {self._canon_domain_attr(k): v for k, v in extra.items()}
-        self.rows_by_uid = {r["uid"]: r for r in rows}
-        self.active_by_uid = {r["uid"]: r for r in rows if r["active"]}
         groups = self.store.posix_groups()
-        self.root = build_tree(self.cfg, rows, sid, self.vault, extra, include_secrets=False, groups=groups)
-        self.secret_root = build_tree(self.cfg, rows, sid, self.vault, extra, include_secrets=True, groups=groups)
+        tree = build_tree(self.cfg, rows, sid, self.vault, extra, include_secrets=False, groups=groups)
+        secret_tree = build_tree(self.cfg, rows, sid, self.vault, extra, include_secrets=True, groups=groups)
+        self.rows_by_uid = {r["uid"].casefold(): r for r in rows}
+        self.active_by_uid = {r["uid"].casefold(): r for r in rows if r["active"]}
+        self.tree, self.secret_tree = tree, secret_tree
         summary = (len(rows), len(self.active_by_uid), len(groups))
         (log.info if summary != getattr(self, "_last_summary", None) else log.debug)(
             "published %d accounts (%d active), %d imported groups", *summary)
@@ -330,32 +219,25 @@ class EntraLDAPFactory(ServerFactory):
         if self.store.generation() != self.generation:
             self.republish()
 
-    def sync_and_republish(self):
-        d = threads.deferToThread(self._sync_blocking)
-        d.addErrback(lambda f: log.error("sync crashed: %s", f.getErrorMessage()))
-        d.addBoth(lambda _: self.republish())
-        return d
-
-    # ---- Samba writes -----------------------------------------------------
+    # ---- Samba writes (blocking: run in a worker thread) -----------------
     def apply_samba_modify(self, dn, changes):
-        domain_dn = distinguishedname.DistinguishedName(
-            f"sambaDomainName={self.cfg['samba']['domain']},{self.cfg['base_dn']}")
-        if dn == domain_dn:
+        """Store Samba's writes. `changes` maps lower-case attribute to
+        (operation, name, values). Raises LDAPError if any isn't allowed."""
+        if dn == self.domain_dn:
             bad = set(changes) - SAMBA_DOMAIN_WRITABLE
             if bad:
-                raise ldaperrors.LDAPUnwillingToPerform(f"not writable: {sorted(bad)}")
+                raise LDAPError(A.UNWILLING_TO_PERFORM, f"not writable: {sorted(bad)}")
             for a, (op, _, vals) in changes.items():
                 if op != 1 and vals:
                     self.store.meta_set(f"samba_domain:{a}", vals[0])
-            self.republish()
-            return pureldap.LDAPModifyResponse(resultCode=0)
+            return
 
         row = self.user_for_dn(dn, active_only=False)
         if row is None:
-            raise ldaperrors.LDAPNoSuchObject(dn.getText())
+            raise LDAPError(A.NO_SUCH_OBJECT, "no such entry")
         bad = set(changes) - set(SAMBA_USER_WRITABLE)
         if bad:
-            raise ldaperrors.LDAPUnwillingToPerform(f"not writable: {sorted(bad)}")
+            raise LDAPError(A.UNWILLING_TO_PERFORM, f"not writable: {sorted(bad)}")
         upd = {}
         for a, (op, _, vals) in changes.items():
             if a == "sambaacctflags":
@@ -367,28 +249,302 @@ class EntraLDAPFactory(ServerFactory):
         if "locked" in upd:
             self.store.audit("account_locked" if upd["locked"] else "account_unlocked",
                              row["tid"], row["oid"], row["uid"], "samba")
-        self.republish()
-        return pureldap.LDAPModifyResponse(resultCode=0)
+
+    # ---- binds (blocking: PBKDF2 is slow on purpose) ----------------------
+    def check_user_password(self, row, pw):
+        if row.get("pw_hash"):
+            return check_password(pw, row["pw_hash"])
+        if row.get("nt_hash_enc") and self.vault:
+            # Imported via pdbedit: check the NT hash, then store a PBKDF2 hash for next time.
+            if not hmac.compare_digest(nt_hash(pw), self.vault.open(row["nt_hash_enc"])):
+                return False
+            self.store.set_bind_hash_if_empty(row["tid"], row["oid"], hash_password(pw))
+            return True
+        return False
+
+    # ---- connections -----------------------------------------------------
+    async def handle(self, reader, writer):
+        peer = writer.get_extra_info("peername")
+        if self.connections >= MAX_CONNECTIONS:
+            log.warning("refused a connection from %s: %d connections open", peer, self.connections)
+            writer.close()
+            return
+        self.connections += 1
+        try:
+            await Connection(self, reader, writer).run()
+        except Exception:
+            log.exception("connection from %s failed", peer)
+        finally:
+            self.connections -= 1
+            writer.close()
 
 
-registerAdapter(lambda factory: factory.root, EntraLDAPFactory, interfaces.IConnectedLDAPEntry)
+class Connection:
+    """One client connection: reads messages in order and answers each."""
+
+    def __init__(self, gw, reader, writer):
+        self.gw, self.reader, self.writer = gw, reader, writer
+        self.role = None  # None | "reader" | "samba" | "user"
+        self.peer = writer.get_extra_info("peername")
+
+    async def _read_message(self):
+        """The next whole LDAPMessage, or None when the client has gone."""
+        try:
+            head = await asyncio.wait_for(self.reader.readexactly(2), IDLE_TIMEOUT)
+            total = A.message_length(head)
+            if total is None:  # long-form length: read its bytes
+                extra = await asyncio.wait_for(self.reader.readexactly(head[1] & 0x7F), MESSAGE_TIMEOUT)
+                head += extra
+                total = A.message_length(head)
+            body = await asyncio.wait_for(self.reader.readexactly(total - len(head)), MESSAGE_TIMEOUT)
+            return head + body
+        except (asyncio.IncompleteReadError, ConnectionError, TimeoutError):
+            return None
+
+    async def run(self):
+        while True:
+            try:
+                data = await self._read_message()
+            except A.FramingError as e:
+                log.info("closing %s: %s", self.peer, e)
+                await self._disconnect(A.PROTOCOL_ERROR, str(e))
+                return
+            if data is None:
+                return
+            try:
+                msg = A.decode_request(data)
+            except PyAsn1Error as e:
+                log.info("closing %s: undecodable request: %s", self.peer, e)
+                await self._disconnect(A.PROTOCOL_ERROR, "the request couldn't be decoded")
+                return
+            if not await self._dispatch(msg):
+                return
+
+    async def _disconnect(self, code, message):
+        try:
+            self.writer.write(A.encode_disconnection(code, message))
+            await self.writer.drain()
+        except ConnectionError:
+            pass
+
+    async def _send(self, data):
+        self.writer.write(data)
+        await self.writer.drain()
+
+    async def _dispatch(self, msg):
+        """Answer one request. Returns False when the connection should close."""
+        mid = int(msg["messageID"])
+        op = msg["protocolOp"]
+        kind = op.getName()
+        req = op.getComponent()
+        if kind == "unbindRequest":
+            return False
+        if kind == "abandonRequest":
+            return True  # every operation finishes before the next is read
+        response = A.RESPONSE_FOR[kind]
+        controls = {}
+        if msg["controls"].isValue:
+            for c in msg["controls"]:
+                controls[A.text(c["controlType"])] = c
+        try:
+            for oid, c in controls.items():
+                supported = kind == "searchRequest" and oid == A.PAGED_RESULTS_OID
+                if bool(c["criticality"]) and not supported:
+                    raise LDAPError(A.UNAVAILABLE_CRITICAL_EXTENSION, f"control {oid} isn't supported")
+            if kind == "bindRequest":
+                await self._bind(mid, req)
+            elif kind == "searchRequest":
+                await self._search(mid, req, A.PAGED_RESULTS_OID in controls)
+            elif kind == "compareRequest":
+                await self._compare(mid, req)
+            elif kind == "modifyRequest":
+                await self._modify(mid, req)
+            elif kind == "extendedReq":
+                raise LDAPError(A.PROTOCOL_ERROR, f"extended operation {A.text(req['requestName'])} isn't supported")
+            else:  # add, delete, modify DN
+                raise LDAPError(A.UNWILLING_TO_PERFORM, "read-only; manage accounts with the CLI or portal")
+        except LDAPError as e:
+            await self._send(A.encode_result(mid, response, e.code, e.matched, e.message))
+        except ConnectionError:
+            return False
+        except Exception:
+            log.exception("%s from %s failed", kind, self.peer)
+            await self._send(A.encode_result(mid, response, A.OTHER, "", "internal error"))
+        return True
+
+    def _require_bind(self):
+        if self.role is None and not self.gw.cfg["access"]["allow_anonymous"]:
+            raise LDAPError(A.INSUFFICIENT_ACCESS_RIGHTS, "bind required")
+
+    def _tree(self):
+        return self.gw.secret_tree if self.role == "samba" else self.gw.tree
+
+    @staticmethod
+    def _dn(value):
+        try:
+            return dnlib.parse(bytes(value))
+        except dnlib.DNError as e:
+            raise LDAPError(A.INVALID_DN_SYNTAX, str(e)) from None
+
+    # ---- bind -----------------------------------------------------------
+    async def _bind(self, mid, req):
+        self.role = None
+        if int(req["version"]) != 3:
+            raise LDAPError(A.PROTOCOL_ERROR, f"version {int(req['version'])} not supported")
+        auth = req["authentication"]
+        if auth.getName() != "simple":
+            raise LDAPError(A.AUTH_METHOD_NOT_SUPPORTED, "only simple binds are supported")
+        name = bytes(req["name"])
+        try:
+            pw = bytes(auth["simple"]).decode("utf-8")
+        except UnicodeDecodeError:
+            raise LDAPError(A.INVALID_CREDENTIALS) from None
+        if not name and not pw:  # anonymous
+            await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
+            return
+        if not pw:  # RFC 4513 unauthenticated bind: refuse rather than treat as success
+            raise LDAPError(A.INVALID_CREDENTIALS)
+        try:
+            dn = dnlib.parse(name)
+        except dnlib.DNError:
+            raise LDAPError(A.INVALID_CREDENTIALS) from None
+
+        # PBKDF2 is deliberately slow: check in a worker thread so one bind
+        # never stalls every other client.
+        for acct_dn, acct in self.gw.bind_accounts:
+            if acct_dn == dn:
+                if not await asyncio.to_thread(check_password, pw, acct["password_hash"]):
+                    raise LDAPError(A.INVALID_CREDENTIALS)
+                self.role = acct.get("role", "reader")
+                await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
+                return
+        if self.gw.cfg["access"]["allow_user_binds"]:
+            row = self.gw.user_for_dn(dn)
+            if row and row.get("samba", {}).get("locked") != "1":
+                if await asyncio.to_thread(self.gw.check_user_password, row, pw):
+                    self.role = "user"
+                    await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
+                    return
+        raise LDAPError(A.INVALID_CREDENTIALS)
+
+    # ---- read -----------------------------------------------------------
+    def _root_dse(self):
+        return Entry("", {"objectClass": ["top"], "supportedLDAPVersion": ["3"],
+                          "namingContexts": [self.gw.cfg["base_dn"]],
+                          "supportedControl": [A.PAGED_RESULTS_OID],
+                          "vendorName": ["entra-ldap"]})
+
+    async def _search(self, mid, req, paged):
+        base_text = A.text(req["baseObject"])
+        scope = int(req["scope"])
+        if scope not in (0, 1, 2):
+            raise LDAPError(A.PROTOCOL_ERROR, f"bad scope {scope}")
+        wanted = [A.text(a) for a in req["attributes"]]
+        types_only = bool(req["typesOnly"])
+        size_limit = int(req["sizeLimit"])
+        flt = req["filter"]
+        # Every result fits in one page: an empty cookie tells the client so.
+        done_controls = [(A.PAGED_RESULTS_OID, A.encode_paged_value())] if paged else []
+
+        if not base_text.strip() and scope == 0:
+            entries = [self._root_dse()]
+        else:
+            self._require_bind()
+            base = self._dn(req["baseObject"])
+            tree = self._tree()
+            if tree.get(base) is None:
+                raise LDAPError(A.NO_SUCH_OBJECT, "no such entry")
+            entries = tree.scope(base, scope)
+
+        sent = 0
+        for e in entries:
+            if matches(e, flt) is not True:
+                continue
+            if size_limit and sent >= size_limit:
+                await self._send(A.encode_result(mid, "searchResDone", A.SIZE_LIMIT_EXCEEDED,
+                                                 controls=done_controls))
+                return
+            self.writer.write(A.encode_entry(mid, e.dn_text, select(e, wanted, types_only)))
+            sent += 1
+            if sent % 100 == 0:
+                await self.writer.drain()
+        await self._send(A.encode_result(mid, "searchResDone", A.SUCCESS, controls=done_controls))
+
+    async def _compare(self, mid, req):
+        self._require_bind()
+        attr = A.text(req["ava"]["attributeDesc"])
+        if attr.split(";", 1)[0].lower() in SECRET_ATTRS:  # no hash oracle via compare
+            raise LDAPError(A.INSUFFICIENT_ACCESS_RIGHTS)
+        e = self._tree().get(self._dn(req["entry"]))
+        if e is None:
+            raise LDAPError(A.NO_SUCH_OBJECT, "no such entry")
+        found = equals(e, attr, A.text(req["ava"]["assertionValue"]))
+        if found is None:
+            raise LDAPError(A.NO_SUCH_ATTRIBUTE, f"no {attr}")
+        code = A.COMPARE_TRUE if found else A.COMPARE_FALSE
+        await self._send(A.encode_result(mid, "compareResponse", code))
+
+    # ---- write: Samba runtime attributes only ----------------------------
+    async def _modify(self, mid, req):
+        if self.role != "samba":
+            raise LDAPError(A.UNWILLING_TO_PERFORM, "read-only; passwords are changed in the portal")
+        dn = self._dn(req["object"])
+        changes = {}
+        for ch in req["changes"]:
+            name = A.text(ch["modification"]["type"])
+            vals = [A.text(v) for v in ch["modification"]["vals"]]
+            changes[name.lower()] = (int(ch["operation"]), name, vals)
+        await asyncio.to_thread(self.gw.apply_samba_modify, dn, changes)
+        self.gw.republish()
+        await self._send(A.encode_result(mid, "modifyResponse", A.SUCCESS))
+
+
+# --------------------------------------------------------------------------- #
+# Service
+# --------------------------------------------------------------------------- #
+async def _every(seconds, fn, now):
+    while True:
+        if not now:
+            await asyncio.sleep(seconds)
+        now = False
+        try:
+            await fn()
+        except Exception:
+            log.exception("periodic task failed")
+
+
+async def _main(cfg):
+    store = Store(cfg["db_path"])
+    gw = Gateway(cfg, store, vault(cfg, required=cfg["samba"]["enabled"]))
+    gw.republish()  # serve last-known (non-stale) state immediately on restart
+
+    lst = cfg["listen"]
+    ctx = None
+    if lst.get("tls_cert"):
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(lst["tls_cert"], lst["tls_key"])
+    server = await asyncio.start_server(gw.handle, lst["host"], lst["port"], ssl=ctx)
+    log.info("%s listening on %s:%s%s", "LDAPS" if ctx else "LDAP", lst["host"], lst["port"],
+             "" if ctx else " (plaintext)")
+
+    async def sync():
+        await asyncio.to_thread(gw.sync_blocking)
+        gw.republish()
+
+    async def refresh():
+        gw.republish_if_changed()
+
+    tasks = [asyncio.create_task(_every(cfg["sync"]["interval_seconds"], sync, now=True)),
+             # Picks up portal password changes and CLI mapping edits within ~2s.
+             asyncio.create_task(_every(2, refresh, now=False))]
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        for t in tasks:
+            t.cancel()
 
 
 def serve(cfg):
-    store = Store(cfg["db_path"])
-    factory = EntraLDAPFactory(cfg, store, vault(cfg, required=cfg["samba"]["enabled"]))
-    factory.republish()  # serve last-known (non-stale) state immediately on restart
-
-    task.LoopingCall(factory.sync_and_republish).start(cfg["sync"]["interval_seconds"], now=True)
-    # Picks up portal password changes and CLI mapping edits within ~2s.
-    task.LoopingCall(factory.republish_if_changed).start(2, now=False)
-
-    lst = cfg["listen"]
-    if lst.get("tls_cert"):
-        ctx = ssl.DefaultOpenSSLContextFactory(lst["tls_key"], lst["tls_cert"])
-        reactor.listenSSL(lst["port"], factory, ctx, interface=lst["host"])
-        log.info("LDAPS listening on %s:%s", lst["host"], lst["port"])
-    else:
-        reactor.listenTCP(lst["port"], factory, interface=lst["host"])
-        log.info("LDAP listening on %s:%s (plaintext)", lst["host"], lst["port"])
-    reactor.run()
+    asyncio.run(_main(cfg))

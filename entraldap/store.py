@@ -126,7 +126,17 @@ class Store:
         # schema creation is idempotent, migrations run under a write lock.
         c = sqlite3.connect(path, timeout=30, isolation_level=None)
         try:
-            c.execute("PRAGMA journal_mode=WAL")  # readers don't block the writer
+            # Readers don't block the writer. Switching a new database to WAL
+            # needs it to itself, and SQLite doesn't wait for that, so retry
+            # while another process (server, portal, CLI) is opening it too.
+            for attempt in range(100):
+                try:
+                    c.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as e:
+                    if "locked" not in str(e) or attempt == 99:
+                        raise
+                    time.sleep(0.1)
             c.executescript(SCHEMA)
             c.execute("BEGIN IMMEDIATE")
             for table, col, decl in MIGRATIONS:

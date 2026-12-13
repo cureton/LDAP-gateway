@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+	systemctl --system daemon-reload >/dev/null || true
+fi
+if [ "$1" = remove ]; then
+	deb-systemd-helper mask entra-ldap.service >/dev/null || true
+fi
+if [ "$1" = purge ]; then
+	deb-systemd-helper purge entra-ldap.service >/dev/null || true
+	deb-systemd-helper unmask entra-ldap.service >/dev/null || true
+	rmdir /etc/entra-ldap/config.d 2>/dev/null || true
+	# The database and the key that decrypts its Samba passwords are kept:
+	# uid/gid numbers and passwords can't be recreated. Remove them by hand.
+	if [ -e /var/lib/entra-ldap ] || [ -e /etc/entra-ldap/secrets.env ]; then
+		echo "entra-ldap: kept /var/lib/entra-ldap and /etc/entra-ldap/secrets.env; remove them by hand if they're no longer needed." >&2
+	fi
+fi
+
+exit 0

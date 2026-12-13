@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 User=entra-ldap
 WorkingDirectory=/opt/entra-ldap
-# ENTRALDAP_KEY, ENTRALDAP_PORTAL_SECRET, ENTRALDAP_PORTAL_SESSION_KEY
+# ENTRALDAP_KEY, ENTRALDAP_PORTAL_PROXY_SECRET, ENTRALDAP_PORTAL_SESSION_KEY
 EnvironmentFile=/etc/entra-ldap/secrets.env
 ExecStart=/usr/bin/python3 -m entraldap -c /etc/entra-ldap/config.yaml portal
 Restart=on-failure

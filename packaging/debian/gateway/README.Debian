@@ -1,0 +1,72 @@
+entra-ldap for Debian
+=====================
+
+Two packages:
+
+  entra-ldap      the LDAP gateway (service entra-ldap, LDAPS on port 636),
+                  the password portal's code (service entra-ldap-portal),
+                  and the admin command /usr/sbin/entra-ldap.
+  entra-ldap-web  Apache with mod_auth_openidc in front of the portal. It
+                  asks for the Entra tenant ID, the app's client ID and
+                  secret, the domain name and the portal's host name.
+
+Files
+-----
+
+  /etc/entra-ldap/config.yaml          this host's settings (yours to edit)
+  /etc/entra-ldap/config.d/50-web.yaml tenant, base DN, portal address
+                                       (written by entra-ldap-web)
+  /etc/entra-ldap/config.d/*.yaml      read after config.yaml, in name
+                                       order; later files win
+  /etc/entra-ldap/secrets.env          ENTRALDAP_KEY and the portal session
+                                       key. BACK UP ENTRALDAP_KEY: without
+                                       it the stored Samba passwords can't
+                                       be decrypted.
+  /etc/entra-ldap/web.env              the client secret and the secret
+                                       Apache sends to the portal
+  /var/lib/entra-ldap/entraldap.db     the directory: uid/gid numbers,
+                                       passwords (kept on purge)
+
+One app registration does both jobs: Apache signs people in with it, and
+the gateway reads users from Microsoft Graph with it. It needs the Web
+redirect URI https://<host name>/oidc/redirect, the Microsoft Graph
+application permission User.Read.All with admin consent, and a client
+secret. Give admins the LDAPgateway.admin app role.
+
+app-registration.json, in this folder, defines that registration. Put your
+host name in it and create the app with the Azure CLI (see README.md,
+"Entra app registration"):
+
+  sed 's/ldap\.contoso\.com/ldap.example.org/' \
+      /usr/share/doc/entra-ldap/app-registration.json > app.json
+  az rest --method POST --uri https://graph.microsoft.com/v1.0/applications \
+      --headers Content-Type=application/json --body @app.json \
+      --query appId -o tsv
+
+After installing
+----------------
+
+1. Certificates. Apache and LDAPS start with Debian's self-signed
+   certificate (ssl-cert-snakeoil). For Apache, put your certificate's
+   SSLCertificateFile and SSLCertificateKeyFile lines in
+   /etc/apache2/entra-ldap-web-tls.conf and run
+   "dpkg-reconfigure entra-ldap-web". For LDAPS, set listen.tls_cert and
+   listen.tls_key in config.yaml; the key must be readable by the
+   entra-ldap user (for example through group ssl-cert, which the service
+   has). SSSD and Samba must trust the LDAPS certificate.
+
+2. Bind accounts for SSSD and Samba:
+     entra-ldap hash-password
+   then list them in /etc/entra-ldap/config.d/60-binds.yaml (see the
+   example in config.yaml) and run: systemctl restart entra-ldap
+
+3. Give users numbers:
+     entra-ldap unallocated
+     entra-ldap allocate --oid <object-id> [--uid alice]
+   or on https://<host name>/admin.
+
+4. Users set their password on https://<host name>/.
+
+The admin command runs "python3 -m entraldap" with this host's config and
+secrets, as the entra-ldap user; see /usr/share/doc/entra-ldap/README.md
+for every subcommand.

@@ -2,6 +2,7 @@ import argparse
 import datetime
 import getpass
 import logging
+import os
 import sys
 
 from . import config as config_mod
@@ -21,6 +22,47 @@ def _tenant_for(cfg, tid):
     sys.exit("several tenants configured: give --tid")
 
 
+def _export_ldif(cfg, store, args):
+    """The directory as the server publishes it now: the reader's view, or
+    with --with-secrets the samba account's (NT hashes included)."""
+    import time
+    from . import ldif
+    from .server import Gateway
+    if args.with_secrets and not args.output:
+        sys.exit("--with-secrets needs --output: the NT hashes are password-equivalent")
+    gw = Gateway(cfg, store, config_mod.vault(cfg, required=args.with_secrets))
+    gw.republish()
+    tree = gw.secret_tree if args.with_secrets else gw.tree
+
+    now = time.time()
+    states = store.sync_states()
+    stale = []
+    for t in cfg["tenants"]:
+        last = states.get(t["tenant_id"], {}).get("last_success")
+        if not last or now - last > cfg["sync"]["max_staleness_seconds"]:
+            stale.append(t["tenant_id"])
+            print(f"warning: tenant {t['tenant_id']} has no recent good sync (last {_fmt_ts(last)}); "
+                  "its users are exported as inactive", file=sys.stderr)
+    when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    comments = [f"entra-ldap directory, exported {when}",
+                "view: samba, with NT hashes (password-equivalent: keep it secret)"
+                if args.with_secrets else "view: reader (no password hashes)"]
+    comments += [f"stale tenant {t}: no recent good sync" for t in stale]
+
+    entries = tree.entries()
+    if args.output:
+        try:
+            fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            sys.exit(f"{args.output} exists: give a new file name")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            ldif.write(f, entries, comments)
+        print(f"wrote {len(entries)} entries to {args.output}", file=sys.stderr)
+    else:
+        ldif.write(sys.stdout, entries, comments)
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="entraldap", description="LDAP server publishing Entra-backed POSIX/Samba accounts")
     p.add_argument("-c", "--config", default="config.yaml")
@@ -30,6 +72,11 @@ def main(argv=None):
     sub.add_parser("portal", help="run the self-service + admin web portal")
     sub.add_parser("sync", help="sync from Entra once and show the directory")
     sub.add_parser("status", help="show per-tenant sync state")
+    ex = sub.add_parser("export-ldif", help="write the published directory as LDIF")
+    ex.add_argument("-o", "--output", help="file to create (default: standard output)")
+    ex.add_argument("--with-secrets", action="store_true",
+                    help="include sambaNTPassword, as the samba bind account sees it; needs --output, "
+                         "which is created readable by its owner only")
     sub.add_parser("gen-key", help="generate an encryption key for the password store")
     hp = sub.add_parser("hash-password", help="hash a bind password for config.yaml")
     hp.add_argument("--password", help="(default: prompt)")
@@ -253,12 +300,14 @@ def main(argv=None):
             print("password set")
 
     elif args.cmd == "sync":
-        from .server import EntraLDAPFactory
-        f = EntraLDAPFactory(cfg, store, config_mod.vault(cfg, required=False))
-        f._sync_blocking()
+        from .server import Gateway
+        Gateway(cfg, store, config_mod.vault(cfg, required=False)).sync_blocking()
         rows = store.directory_rows(tenants, s["max_staleness_seconds"], s["require_account_enabled"])
         print(f"{len(rows)} published, {sum(r['active'] for r in rows)} active, "
               f"{len(store.unallocated(tenants))} unallocated in Entra")
+
+    elif args.cmd == "export-ldif":
+        return _export_ldif(cfg, store, args)
 
     elif args.cmd == "status":
         states = store.sync_states()

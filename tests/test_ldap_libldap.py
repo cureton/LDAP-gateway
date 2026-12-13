@@ -104,6 +104,18 @@ for name, res, args in [
     f = getattr(lib, name)
     f.restype, f.argtypes = res, args
 lber.ber_free.argtypes, lber.ber_free.restype = [P, ctypes.c_int], None
+lber.ber_memfree.argtypes, lber.ber_memfree.restype = [P], None
+# OpenLDAP's LDIF reader (in libldap): records, unfolded lines, base64 values.
+for name, res, args in [
+        ("ldif_open", P, [ctypes.c_char_p, ctypes.c_char_p]),
+        ("ldif_close", None, [P]),
+        ("ldif_read_record", ctypes.c_int, [P, ctypes.POINTER(ctypes.c_ulong),
+                                            ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_int)]),
+        ("ldif_getline", ctypes.c_void_p, [ctypes.POINTER(ctypes.c_void_p)]),
+        ("ldif_parse_line2", ctypes.c_int, [ctypes.c_void_p, ctypes.POINTER(Berval), ctypes.POINTER(Berval),
+                                            ctypes.POINTER(ctypes.c_int)])]:
+    f = getattr(lib, name)
+    f.restype, f.argtypes = res, args
 
 LDAP_OPT_PROTOCOL_VERSION = 0x0011
 LDAP_OPT_REFERRALS = 0x0008
@@ -205,6 +217,99 @@ class Client:
 
     def close(self):
         lib.ldap_unbind_ext_s(self.ld, None, None)
+
+
+def read_ldif(path):
+    """{dn: {attr: [values]}} as OpenLDAP's LDIF reader sees the file, plus
+    the DNs in file order."""
+    fp = lib.ldif_open(path.encode(), b"r")
+    assert fp, path
+    out, order = {}, []
+    lineno, buf, buflen = ctypes.c_ulong(0), ctypes.c_char_p(), ctypes.c_int(0)
+    while lib.ldif_read_record(fp, ctypes.byref(lineno), ctypes.byref(buf), ctypes.byref(buflen)) > 0:
+        raw = ctypes.create_string_buffer(ctypes.string_at(buf))  # ldif_getline edits in place
+        nxt = ctypes.c_void_p(ctypes.addressof(raw))
+        dn, attrs = None, {}
+        while True:
+            line = lib.ldif_getline(ctypes.byref(nxt))
+            if not line:
+                break
+            t, v, free = Berval(), Berval(), ctypes.c_int(0)
+            assert lib.ldif_parse_line2(line, ctypes.byref(t), ctypes.byref(v), ctypes.byref(free)) == 0
+            name = ctypes.string_at(t.bv_val, t.bv_len).decode()
+            value = ctypes.string_at(v.bv_val, v.bv_len).decode("utf-8")
+            if name == "version":
+                continue
+            if name == "dn":
+                dn = value
+            else:
+                attrs.setdefault(name, []).append(value)
+        if dn is not None:
+            out[dn] = attrs
+            order.append(dn)
+    if buf:
+        lber.ber_memfree(buf)
+    lib.ldif_close(fp)
+    return out, order
+
+
+def check_ldif_writer():
+    """Awkward values survive the trip through OpenLDAP's LDIF reader."""
+    from entraldap import ldif
+    from entraldap.directory import Directory
+    vals = [" lead", "trail ", ":colon", "<lt", "a\nb", "cr\rx", "Ångström", "", "x" * 300, "é" * 120,
+            "plain: text # not a comment"]
+    d = Directory()
+    d.add(BASE, {"objectClass": ["top"], "description": vals})
+    d.add(f"cn=Zoë Ü,{BASE}", {"objectClass": ["person"], "cn": ["Zoë Ü"]})
+    fd, path = tempfile.mkstemp(suffix=".ldif")
+    with os.fdopen(fd, "w") as f:
+        ldif.write(f, d.entries())
+    got, order = read_ldif(path)
+    text = open(path).read()
+    os.unlink(path)
+    assert order == [BASE, f"cn=Zoë Ü,{BASE}"] and got[BASE]["description"] == vals, got
+    assert text.isascii() and max(map(len, text.splitlines())) <= 76
+
+
+def check_export(uri, tmp, env):
+    """export-ldif matches, entry for entry and value for value, what the
+    server returns to the same bind account."""
+    cfg = os.path.join(tmp, "config.yaml")
+
+    def cli(*a, ok=True):
+        r = subprocess.run([sys.executable, "-m", "entraldap", "-c", cfg, *a], cwd=ROOT, env=env,
+                           capture_output=True, text=True)
+        assert (r.returncode == 0) == ok, (a, r.stdout, r.stderr)
+        return r
+
+    for who, pw, secrets in (("sssd", READER_PW, False), ("samba", SAMBA_PW, True)):
+        path = os.path.join(tmp, f"export-{who}.ldif")
+        if os.path.exists(path):
+            os.unlink(path)
+        cli("export-ldif", "-o", path, *(["--with-secrets"] if secrets else []))
+        assert os.stat(path).st_mode & 0o777 == 0o600
+        text = open(path).read()
+        assert text.isascii() and max(map(len, text.splitlines())) <= 76, "base64 and folded"
+        exported, order = read_ldif(path)
+        assert order[0] == BASE and all(len(dn) >= len(BASE) for dn in order)
+        assert order.index(PEOPLE) < order.index(f"uid=alice,{PEOPLE}"), "parents first"
+        c = Client(uri)
+        assert c.bind(f"cn={who},{BASE}", pw) == 0
+        rc, served = c.search(BASE, 2, "(objectClass=*)")
+        c.close()
+        norm = lambda d: {dn.lower(): {a.lower(): sorted(v) for a, v in e.items()} for dn, e in d.items()}  # noqa: E731
+        assert rc == 0 and norm(exported) == norm(served), (who, set(norm(exported)) ^ set(norm(served)))
+        alice = exported[f"uid=alice,{PEOPLE}"]
+        assert alice["cn"] == ["Alice Ångström"], alice["cn"]
+        assert ("sambaNTPassword" in alice) == secrets
+        if secrets:
+            assert alice["sambaNTPassword"] == [nt_hash(ALICE_PW)]
+
+    r = cli("export-ldif")
+    assert r.stdout.startswith("# entra-ldap directory") and "sambaNTPassword" not in r.stdout
+    assert "--output" in cli("export-ldif", "--with-secrets", ok=False).stderr
+    assert "exists" in cli("export-ldif", "-o", os.path.join(tmp, "export-sssd.ldif"), ok=False).stderr
 
 
 # ---- setup --------------------------------------------------------------------------
@@ -362,6 +467,7 @@ def garbage(port, tls):
 
 
 def main():
+    check_ldif_writer()
     graph = HTTPServer(("127.0.0.1", 0), FakeGraph)
     threading.Thread(target=graph.serve_forever, daemon=True).start()
     graph_url = f"http://127.0.0.1:{graph.server_port}"
@@ -378,6 +484,8 @@ def main():
         proc, uri, port = start(tmp, env, graph_url, tls)
         try:
             check(uri, port)
+            if not tls:
+                check_export(uri, tmp, env)
             garbage(port, tls)
             check(uri, port)  # still serving
             assert proc.poll() is None, "server exited"

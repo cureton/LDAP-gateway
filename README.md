@@ -220,6 +220,33 @@ apt install ./dist/entra-ldap_*_all.deb ./dist/entra-ldap-web_*_all.deb
 
 After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
 
+## Exporting as LDIF
+
+`entra-ldap export-ldif` writes the directory as the server publishes it,
+in LDIF (RFC 2849), parents first, so it loads into OpenLDAP with `slapadd`
+or `ldapadd` (with the `nis` and Samba schemas). It reads the database, so
+the server needn't be running.
+
+```
+entra-ldap export-ldif > directory.ldif                    # what SSSD sees: no hashes
+entra-ldap export-ldif --with-secrets -o /var/lib/entra-ldap/samba.ldif   # what Samba sees
+```
+
+The Debian package's `entra-ldap` command runs as the `entra-ldap` user, so
+`-o` must be somewhere that user can write: `/var/lib/entra-ldap` is its own
+and closed to others. Move the file out (as root) and delete it when done.
+
+- Without `--with-secrets` it's the reader's view, with no password hashes.
+- `--with-secrets` adds `sambaNTPassword`, which is as good as the password
+  for Samba logins. It needs `-o`, and creates that file (it won't overwrite
+  one) readable by its owner only.
+- If a tenant's last good sync is older than `sync.max_staleness_seconds`,
+  its users are exported as inactive, as the server publishes them; the
+  command warns, and says so in the file's header.
+
+`tests/test_ldap_libldap.py` reads the export with OpenLDAP's LDIF reader
+and checks it against what the server returns to the same account.
+
 ## Entra app registration
 
 `packaging/entra/app-registration.json` defines the one app registration the

@@ -54,6 +54,9 @@ class Directory:
             return [e for d, e in self._entries.items() if len(d) == len(base) + 1 and d[1:] == base]
         return [e for d, e in self._entries.items() if dnlib.is_under(d, base)]
 
+    def entries(self):
+        return list(self._entries.values())
+
     def __len__(self):
         return len(self._entries)
 

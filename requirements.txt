@@ -1,5 +1,4 @@
-ldaptor>=21.2
-twisted>=23.0
+pyasn1>=0.4
 pyyaml>=6.0
 cryptography>=41
 flask>=3.0

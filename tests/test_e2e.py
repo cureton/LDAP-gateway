@@ -200,7 +200,9 @@ def make_pdbedit_dump(tmp):
         lines += dump.strip().splitlines()
         print("pdbedit -L -w:\n  " + "\n  ".join(l[:60] + "..." for l in lines))
     else:
+        # The same two users the real export has: mlee (linked) and olduser (not yet).
         lines.append(f"mlee:1005:{'X' * 32}:{nt_hash(OLD_NT4_PW)}:[U          ]:LCT-675C9A2B:")
+        lines.append(f"olduser:1010:{'X' * 32}:{nt_hash('Contractor-Pw-1')}:[U          ]:LCT-675C9A2B:")
     lines += [
         f"jsmith:1000:{'X' * 32}:{nt_hash('whatever-1A')}:[DU         ]:LCT-675C9A2B:",   # disabled
         f"WS01$:3001:{'X' * 32}:{nt_hash('machine')}:[W          ]:LCT-675C9A2B:",        # machine
@@ -396,7 +398,7 @@ def test_end_to_end():
         assert portal_client(cfg_path, claims, secret="guess").get("/admin").status_code == 403
         assert portal_client(cfg_path, None).get("/admin").status_code == 403, "no claims, no admin"
         page = portal_client(cfg_path, None).get("/").data.decode()
-        assert "couldn't be used" in page and "Sign in again" in page, page
+        assert "Your sign-in couldn" in page and "Sign in again" in page, page
         other = "22222222-0000-0000-0000-000000000000"
         assert portal_login(cfg_path, DAVE, roles=["EntraLDAP.Admin"], tid=other).get("/admin").status_code == 403
         r = portal_login(cfg_path, DAVE, roles=["EntraLDAP.Admin"], signed_in_ago=7200).get("/admin")

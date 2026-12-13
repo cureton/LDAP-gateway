@@ -8,7 +8,7 @@ Wants=network-online.target
 User=entra-ldap
 Group=entra-ldap
 WorkingDirectory=/var/lib/entra-ldap
-Environment=PYTHONPATH=/usr/lib/entra-ldap:/usr/lib/entra-ldap/vendor
+Environment=PYTHONPATH=/usr/lib/entra-ldap
 # ENTRALDAP_KEY, ENTRALDAP_PORTAL_SESSION_KEY; the proxy and client secrets
 # from entra-ldap-web, which enables this service.
 EnvironmentFile=/etc/entra-ldap/secrets.env

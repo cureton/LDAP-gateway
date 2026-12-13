@@ -253,9 +253,8 @@ def main(argv=None):
             print("password set")
 
     elif args.cmd == "sync":
-        from .server import EntraLDAPFactory
-        f = EntraLDAPFactory(cfg, store, config_mod.vault(cfg, required=False))
-        f._sync_blocking()
+        from .server import Gateway
+        Gateway(cfg, store, config_mod.vault(cfg, required=False)).sync_blocking()
         rows = store.directory_rows(tenants, s["max_staleness_seconds"], s["require_account_enabled"])
         print(f"{len(rows)} published, {sum(r['active'] for r in rows)} active, "
               f"{len(store.unallocated(tenants))} unallocated in Entra")

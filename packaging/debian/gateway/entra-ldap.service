@@ -10,7 +10,7 @@ Group=entra-ldap
 # Reads the private key of Debian's self-signed certificate.
 SupplementaryGroups=ssl-cert
 WorkingDirectory=/var/lib/entra-ldap
-Environment=PYTHONPATH=/usr/lib/entra-ldap:/usr/lib/entra-ldap/vendor
+Environment=PYTHONPATH=/usr/lib/entra-ldap
 # ENTRALDAP_KEY, and the Entra client secret from entra-ldap-web
 EnvironmentFile=/etc/entra-ldap/secrets.env
 EnvironmentFile=-/etc/entra-ldap/web.env

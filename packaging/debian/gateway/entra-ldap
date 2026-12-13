@@ -6,7 +6,7 @@
 set -e
 
 CONF=/etc/entra-ldap/config.yaml
-export PYTHONPATH=/usr/lib/entra-ldap:/usr/lib/entra-ldap/vendor
+export PYTHONPATH=/usr/lib/entra-ldap
 
 if [ "$(id -u)" -eq 0 ]; then
 	set -a

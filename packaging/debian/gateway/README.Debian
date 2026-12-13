@@ -60,6 +60,3 @@ After installing
 The admin command runs "python3 -m entraldap" with this host's config and
 secrets, as the entra-ldap user; see /usr/share/doc/entra-ldap/README.md
 for every subcommand.
-
-The LDAP server library ldaptor isn't packaged in Debian, so a copy of
-ldaptor 21.2.0 (MIT licence) is bundled in /usr/lib/entra-ldap/vendor.

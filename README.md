@@ -207,8 +207,7 @@ sambaNTPassword: 8846F7EA…       (role: samba only)
 
 - **`entra-ldap`**: the LDAP service (LDAPS on port 636), the portal's code
   and the admin command `entra-ldap`. It creates the `entra-ldap` user and
-  the encryption key. `ldaptor` isn't in Debian, so a pinned, checksummed
-  copy is bundled.
+  the encryption key. Every dependency is a Debian package.
 - **`entra-ldap-web`**: asks for the tenant ID, client ID and secret, domain
   name and the portal's host name, then sets up Apache with
   mod_auth_openidc and the gateway's tenant. One app registration both
@@ -343,10 +342,15 @@ ldap_schema = rfc2307
 `python tests/test_e2e.py` runs:
 
 - a fake Entra endpoint (Graph paging)
-- the LDAP server
+- the LDAP server, read with `ldap3`
 - the portal flow, with the headers Apache would send (Apache itself isn't run)
 - role and attribute access checks
 - a real `smbd` with the `ldapsam` backend, logging in with `smbclient` using
   the password set in the portal
 
 The Samba part needs root and `smbd`, and is skipped otherwise.
+
+`python3 tests/test_ldap_libldap.py` checks the LDAP server, over plain LDAP
+and LDAPS, against OpenLDAP's client library (what SSSD uses): binds, nested
+filters, scopes, limits, paged results, compare, Samba's lockout writes, the
+writes it refuses, and bytes that aren't LDAP.

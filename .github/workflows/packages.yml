@@ -1,0 +1,78 @@
+# Build the Debian packages (entra-ldap, entra-ldap-web) on Debian trixie,
+# install the gateway package with apt (so its Depends must resolve), and run
+# the tests against Debian's own Python packages.
+#   push or pull request: the packages are kept as a workflow artifact
+#   tag v*:               they are also attached to a GitHub release
+name: Debian packages
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the version comes from tags and commit history
+
+      - name: Build
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          packaging/debian/build.sh
+          for p in dist/*.deb; do echo "== $p"; dpkg-deb --info "$p"; dpkg-deb --contents "$p"; done
+
+      - name: Install the gateway package
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get install -y --no-install-recommends ./dist/entra-ldap_*_all.deb
+          test -s /etc/entra-ldap/secrets.env
+          entra-ldap --help >/dev/null
+
+      - name: Test
+        run: |
+          apt-get install -y --no-install-recommends python3-ldap3 libldap2
+          python3 tests/test_ldap_libldap.py
+          python3 tests/test_e2e.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debian-packages
+          path: dist/*.deb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: debian-packages
+          path: dist
+      - name: Attach the packages to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.deb --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/*.deb --verify-tag --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi

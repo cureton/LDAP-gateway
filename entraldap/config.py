@@ -40,7 +40,7 @@ DEFAULTS = {
                "session_secret_env": "ENTRALDAP_PORTAL_SESSION_KEY",
                "reauth_max_age_seconds": 600,
                # Admin page (/admin): Entra app role in the ID token, and/or explicit users.
-               "admin_role": "LDAP_gateway.admin", "admins": []},
+               "admin_role": "LDAPgateway.admin", "admins": []},
     "tenants": [],
 }
 

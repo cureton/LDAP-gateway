@@ -393,20 +393,20 @@ def test_end_to_end():
 
         # --- Portal sign-in comes only from Apache, with the proxy secret ---
         now = int(time.time())
-        claims = {"tid": TID, "oid": DAVE, "roles": ["LDAP_gateway.admin"], "iat": now}
+        claims = {"tid": TID, "oid": DAVE, "roles": ["LDAPgateway.admin"], "iat": now}
         assert portal_client(cfg_path, claims, secret=None).get("/admin").status_code == 403
         assert portal_client(cfg_path, claims, secret="guess").get("/admin").status_code == 403
         assert portal_client(cfg_path, None).get("/admin").status_code == 403, "no claims, no admin"
         page = portal_client(cfg_path, None).get("/").data.decode()
         assert "Your sign-in couldn" in page and "Sign in again" in page, page
         other = "22222222-0000-0000-0000-000000000000"
-        assert portal_login(cfg_path, DAVE, roles=["LDAP_gateway.admin"], tid=other).get("/admin").status_code == 403
-        r = portal_login(cfg_path, DAVE, roles=["LDAP_gateway.admin"], signed_in_ago=7200).get("/admin")
+        assert portal_login(cfg_path, DAVE, roles=["LDAPgateway.admin"], tid=other).get("/admin").status_code == 403
+        r = portal_login(cfg_path, DAVE, roles=["LDAPgateway.admin"], signed_in_ago=7200).get("/admin")
         assert r.status_code == 302 and "/oidc/redirect?logout=" in r.headers["Location"], r.headers.get("Location")
-        for roles in ((), ["EntraLDAP.Admin"], ["ldap_gateway.admin"], ["LDAP_gateway.user"]):
+        for roles in ((), ["EntraLDAP.Admin"], ["LDAP_gateway.admin"], ["ldapgateway.admin"], ["LDAPgateway.user"]):
             assert portal_login(cfg_path, ALICE, roles=roles).get("/admin").status_code == 403, \
-                f"/admin needs exactly the LDAP_gateway.admin role, not {roles}"
-        assert portal_login(cfg_path, ALICE, roles="LDAP_gateway.admin").get("/admin").status_code == 200, \
+                f"/admin needs exactly the LDAPgateway.admin role, not {roles}"
+        assert portal_login(cfg_path, ALICE, roles="LDAPgateway.admin").get("/admin").status_code == 200, \
             "a role passed as a delimited string still counts"
         r = portal_login(cfg_path, ALICE).get("/logout")
         assert r.headers["Location"] == ("https://password.contoso.com/oidc/redirect?logout="
@@ -414,7 +414,7 @@ def test_end_to_end():
 
         # --- Admin page: non-admin refused; admin links mlee, allocates alice ---
         assert portal_login(cfg_path, ALICE).get("/admin").status_code == 403
-        admin = portal_login(cfg_path, DAVE, roles=["LDAP_gateway.admin"])
+        admin = portal_login(cfg_path, DAVE, roles=["LDAPgateway.admin"])
         page = admin.get("/admin").data.decode()
         assert "Imported accounts awaiting an Entra identity (2)" in page, page
         assert "may be imported account mlee" in page

@@ -237,7 +237,7 @@ After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
    ```
 4. **Apache with mod_auth_openidc** in front of the portal. See
    [Signing in to the portal](#signing-in-to-the-portal).
-5. Give admins the `LDAP_gateway.admin` app role on the portal app registration,
+5. Give admins the `LDAPgateway.admin` app role on the portal app registration,
    or list them under `portal.admins`.
 6. Start both services, then allocate users:
    ```

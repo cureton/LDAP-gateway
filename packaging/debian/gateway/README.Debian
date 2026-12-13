@@ -31,7 +31,7 @@ One app registration does both jobs: Apache signs people in with it, and
 the gateway reads users from Microsoft Graph with it. It needs the Web
 redirect URI https://<host name>/oidc/redirect, the Microsoft Graph
 application permission User.Read.All with admin consent, and a client
-secret. Give admins the LDAP_gateway.admin app role.
+secret. Give admins the LDAPgateway.admin app role.
 
 After installing
 ----------------

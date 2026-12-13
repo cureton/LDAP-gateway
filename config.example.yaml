@@ -70,7 +70,7 @@ portal:
   reauth_max_age_seconds: 600    # must have signed in within this window to change password
   # /admin access: Entra app role on the portal app registration (appears in the ID
   # token's "roles" claim), and/or explicit users.
-  admin_role: LDAP_gateway.admin
+  admin_role: LDAPgateway.admin
   admins: []                     # - {tid: ..., oid: ...}
 
 tenants:

@@ -58,11 +58,14 @@ access:
       password_hash: "pbkdf2_sha256$600000$...$..."
 
 portal:
-  listen_host: 127.0.0.1         # put an HTTPS reverse proxy in front
+  # Apache with mod_auth_openidc signs users in with Entra and proxies to the
+  # portal; see apache-entra-ldap-portal.conf. The Entra app registration's
+  # client ID and secret live in Apache's config, not here.
+  listen_host: 127.0.0.1         # only Apache should reach the portal
   listen_port: 8080
   public_url: https://password.contoso.com
-  client_id: 00000000-0000-0000-0000-000000000000   # Entra app reg (web, redirect <public_url>/callback)
-  client_secret_env: ENTRALDAP_PORTAL_SECRET
+  proxy_secret_env: ENTRALDAP_PORTAL_PROXY_SECRET   # same value as Apache's ENTRALDAP_PROXY_SECRET
+  oidc_redirect_path: /oidc/redirect               # path of Apache's OIDCRedirectURI
   session_secret_env: ENTRALDAP_PORTAL_SESSION_KEY
   reauth_max_age_seconds: 600    # must have signed in within this window to change password
   # /admin access: Entra app role on the portal app registration (appears in the ID

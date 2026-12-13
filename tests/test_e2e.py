@@ -1,14 +1,13 @@
 """End-to-end test.
 
-Fake Entra (client-credentials token, Graph /users with paging, OIDC token
-endpoint issuing RS256 ID tokens, JWKS) -> sync -> LDAP -> portal password set
--> ldap3 client checks -> real smbd (ldapsam backend) + smbclient login.
+Fake Entra (client-credentials token, Graph /users with paging) -> sync ->
+LDAP -> portal password set (signed in through the headers Apache's
+mod_auth_openidc sends) -> ldap3 client checks -> real smbd (ldapsam backend)
++ smbclient login.
 
 Run:  python tests/test_e2e.py      (Samba part is skipped if smbd is absent;
                                       it needs root to create a local Unix user)
 """
-import base64
-import hashlib
 import json
 import os
 import shutil
@@ -21,9 +20,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-import jwt
 import yaml
-from cryptography.hazmat.primitives.asymmetric import rsa
 from ldap3 import ALL_ATTRIBUTES, Connection, Server
 from ldap3.core.exceptions import LDAPException
 
@@ -33,7 +30,6 @@ from entraldap import config as config_mod  # noqa: E402
 from entraldap.passwords import Vault, hash_password, nt_hash  # noqa: E402
 
 TID = "11111111-2222-3333-4444-555555555555"
-PORTAL_CLIENT = "99999999-0000-0000-0000-00000000c11e"
 ALICE = "aaaaaaaa-0000-0000-0000-000000000001"
 BOB = "bbbbbbbb-0000-0000-0000-000000000002"      # mapped, disabled in Entra
 CAROL = "cccccccc-0000-0000-0000-000000000003"    # mapped, NOT in Entra
@@ -66,8 +62,7 @@ ENTRA = {"users": [
      "onPremisesSamAccountName": "jsmith", "accountEnabled": True},
     {"id": MARY, "displayName": "Mary Lee", "userPrincipalName": "mary.lee@contoso.com", "accountEnabled": True},
 ]}
-KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-CODES = {}  # code -> {oid, nonce, challenge}
+PROXY_SECRET = "apache-to-portal-secret"
 
 
 class FakeEntra(BaseHTTPRequestHandler):
@@ -86,24 +81,10 @@ class FakeEntra(BaseHTTPRequestHandler):
         form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
         if form["grant_type"] == "client_credentials":
             return self._json({"access_token": "fake", "expires_in": 3600})
-        c = CODES.pop(form.get("code"), None)
-        chal = base64.urlsafe_b64encode(hashlib.sha256(form.get("code_verifier", "").encode()).digest()).rstrip(b"=").decode()
-        if not c or chal != c["challenge"]:
-            return self._json({"error": "invalid_grant"}, 400)
-        base = f"http://127.0.0.1:{self.server.server_port}"
-        now = int(time.time())
-        tok = jwt.encode({"iss": f"{base}/{TID}/v2.0", "aud": PORTAL_CLIENT, "tid": TID, "oid": c["oid"],
-                          "name": c.get("name", "User"), "nonce": c["nonce"], "roles": c.get("roles", []),
-                          "iat": now, "nbf": now, "exp": now + 600},
-                         KEY, algorithm="RS256", headers={"kid": "k1"})
-        self._json({"id_token": tok, "token_type": "Bearer"})
+        self._json({"error": "unsupported_grant_type"}, 400)
 
     def do_GET(self):
         base = f"http://127.0.0.1:{self.server.server_port}"
-        if self.path.endswith("/discovery/v2.0/keys"):
-            jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key()))
-            jwk.update(kid="k1", use="sig", alg="RS256")
-            return self._json({"keys": [jwk]})
         assert self.headers["Authorization"] == "Bearer fake"
         users = ENTRA["users"]
         if "page2" in self.path:
@@ -147,17 +128,33 @@ def wait_for(fn, timeout=10):
     return fn()
 
 
-def portal_login(cfg_path, oid, roles=()):
+def apache_headers(claims, secret=PROXY_SECRET):
+    """The headers Apache + mod_auth_openidc send: the ID token payload as UTF-8
+    JSON (which WSGI hands over decoded as Latin-1) and the proxy secret."""
+    env = {}
+    if claims is not None:
+        env["HTTP_X_ENTRALDAP_CLAIMS"] = json.dumps(claims, ensure_ascii=False).encode().decode("latin-1")
+    if secret is not None:
+        env["HTTP_X_ENTRALDAP_PROXY_SECRET"] = secret
+    return env
+
+
+def portal_client(cfg_path, claims, secret=PROXY_SECRET):
     from entraldap.portal import create_app
     app = create_app(config_mod.load(cfg_path))
     app.testing = True
     c = app.test_client()
-    r = c.get("/login")
-    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(r.headers["Location"]).query))
-    CODES["code1"] = {"oid": oid, "nonce": q["nonce"], "challenge": q["code_challenge"], "roles": list(roles)}
-    r = c.get(f"/callback?code=code1&state={q['state']}")
-    assert r.status_code == 302, r.data
+    c.environ_base.update(apache_headers(claims, secret))
     return c
+
+
+def portal_login(cfg_path, oid, roles=(), signed_in_ago=0, tid=TID, name="User"):
+    """A browser that mod_auth_openidc has signed in as `oid`."""
+    now = int(time.time()) - signed_in_ago
+    return portal_client(cfg_path, {"iss": f"https://login.microsoftonline.com/{tid}/v2.0", "tid": tid,
+                                    "oid": oid, "name": name,
+                                    "roles": roles if isinstance(roles, str) else list(roles),
+                                    "iat": now, "nbf": now, "exp": now + 3600})
 
 
 def csrf_of(page):
@@ -317,7 +314,8 @@ def test_end_to_end():
 
     tmp = tempfile.mkdtemp()
     os.chmod(tmp, 0o755)  # smbd serves a share from here as the mapped user
-    env = dict(os.environ, ENTRALDAP_KEY=Vault.generate_key(), ENTRALDAP_PORTAL_SESSION_KEY="x" * 32)
+    env = dict(os.environ, ENTRALDAP_KEY=Vault.generate_key(), ENTRALDAP_PORTAL_SESSION_KEY="x" * 32,
+               ENTRALDAP_PORTAL_PROXY_SECRET=PROXY_SECRET)
     os.environ.update(env)
     ldap_port = free_port()
     smb_admin_pw = "Samba-Svc-Pass-1"
@@ -331,7 +329,7 @@ def test_end_to_end():
         "access": {"allow_anonymous": False, "bind_accounts": [
             {"dn": "cn=sssd,dc=contoso,dc=com", "password_hash": hash_password("s3cret"), "role": "reader"},
             {"dn": "cn=samba,dc=contoso,dc=com", "password_hash": hash_password(smb_admin_pw), "role": "samba"}]},
-        "portal": {"client_id": PORTAL_CLIENT, "client_secret": "z", "authority": gurl},
+        "portal": {"public_url": "https://password.contoso.com"},
         "tenants": [{"tenant_id": TID, "client_id": "x", "client_secret": "y",
                      "authority": gurl, "graph_url": gurl}],
     }
@@ -390,6 +388,24 @@ def test_end_to_end():
         out = cli("match", "--apply")
         assert "linked jsmith -> john.smith@contoso.com" in out, out
         assert "mlee" not in [l.split()[1] for l in out.splitlines() if l.startswith("linked")]
+
+        # --- Portal sign-in comes only from Apache, with the proxy secret ---
+        now = int(time.time())
+        claims = {"tid": TID, "oid": DAVE, "roles": ["EntraLDAP.Admin"], "iat": now}
+        assert portal_client(cfg_path, claims, secret=None).get("/admin").status_code == 403
+        assert portal_client(cfg_path, claims, secret="guess").get("/admin").status_code == 403
+        assert portal_client(cfg_path, None).get("/admin").status_code == 403, "no claims, no admin"
+        page = portal_client(cfg_path, None).get("/").data.decode()
+        assert "couldn't be used" in page and "Sign in again" in page, page
+        other = "22222222-0000-0000-0000-000000000000"
+        assert portal_login(cfg_path, DAVE, roles=["EntraLDAP.Admin"], tid=other).get("/admin").status_code == 403
+        r = portal_login(cfg_path, DAVE, roles=["EntraLDAP.Admin"], signed_in_ago=7200).get("/admin")
+        assert r.status_code == 302 and "/oidc/redirect?logout=" in r.headers["Location"], r.headers.get("Location")
+        assert portal_login(cfg_path, ALICE, roles="EntraLDAP.Admin").get("/admin").status_code == 200, \
+            "a role passed as a delimited string still counts"
+        r = portal_login(cfg_path, ALICE).get("/logout")
+        assert r.headers["Location"] == ("https://password.contoso.com/oidc/redirect?logout="
+                                         "https%3A%2F%2Fpassword.contoso.com%2F"), r.headers["Location"]
 
         # --- Admin page: non-admin refused; admin links mlee, allocates alice ---
         assert portal_login(cfg_path, ALICE).get("/admin").status_code == 403
@@ -495,6 +511,13 @@ def test_end_to_end():
 
         # --- Portal password for alice; bob (inactive) is refused ---
         assert "linked to a Unix/Samba account" in portal_set_password(cfg_path, BOB, PASSWORD)
+        stale = portal_login(cfg_path, ALICE, signed_in_ago=900)
+        r = stale.post("/password", data={"csrf": csrf_of(stale.get("/").data.decode()),
+                                          "password": PASSWORD, "confirm": PASSWORD})
+        assert r.status_code == 302 and r.headers["Location"].endswith(
+            "logout=https%3A%2F%2Fpassword.contoso.com%2F%3Freauth%3D1"), r.headers.get("Location")
+        greeting = portal_login(cfg_path, ALICE, name="Alice Ångström, PhD").get("/?reauth=1").data.decode()
+        assert "Signed in as Alice Ångström, PhD" in greeting and "signed in again" in greeting, greeting
         page = portal_set_password(cfg_path, ALICE, PASSWORD)
         assert "Password updated" in page and "alice" in page
 

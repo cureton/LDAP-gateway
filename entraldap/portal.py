@@ -1,25 +1,22 @@
 """Self-service password portal.
 
-Users authenticate with Entra (OIDC authorization code + PKCE). The signed ID
-token's tid/oid claims identify the mapping. A password can be set only if
-that mapping is currently publishable (exists in Entra, enabled, fresh sync).
+Apache's mod_auth_openidc signs users in with Entra and passes the ID token's
+claims on (see proxyauth.py and apache-entra-ldap-portal.conf). The tid/oid
+claims identify the mapping. A password can be set only if that mapping is
+currently publishable (exists in Entra, enabled, fresh sync).
 """
-import base64
-import hashlib
-import json
 import logging
 import os
 import secrets
 import time
 import urllib.parse
-import urllib.request
 
-import jwt
-from flask import Flask, abort, redirect, render_template_string, request, session, url_for
+from flask import Flask, abort, g, redirect, render_template_string, request, session, url_for
 
 from .config import vault
 from .passwords import hash_password, nt_hash, policy_errors
 from .legacy import match
+from .proxyauth import CLAIMS_HEADER, SECRET_HEADER, parse_claims, proxy_trusted
 from .store import Store, norm_guid, suggest_username
 
 log = logging.getLogger("entraldap.portal")
@@ -43,10 +40,11 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 </style></head><body><main>
 {% if not user %}
   <h1>Unix &amp; file-share password</h1>
-  <p class="sub">Sign in with your organisation account to set the password used for Samba shares and Linux logins.</p>
+  <p class="sub">The password used for Samba shares and Linux logins.</p>
   {% if error %}<div class="msg err">{{ error }}</div>{% endif %}
-  <a class="btn" href="{{ url_for('login') }}">Sign in with Microsoft</a>
+  <a class="btn" href="{{ url_for('logout') }}">Sign in again</a>
 {% else %}
+  {% if reauth %}<div class="msg okm">You signed in again. Enter your new password once more.</div>{% endif %}
   <h1>Set your password</h1>
   <p class="sub">Signed in as {{ user.name }}</p>
   {% if error %}<div class="msg err">{{ error }}</div>{% endif %}
@@ -152,27 +150,57 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 </main></body></html>"""
 
 
-def _b64url(b):
-    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
-
-
 def create_app(cfg, store=None, vlt=None):
     pc = cfg["portal"]
-    if not pc.get("client_id"):
-        raise SystemExit("portal.client_id is not configured")
+    proxy_secret = os.environ.get(pc["proxy_secret_env"] or "")
+    if not proxy_secret:
+        raise SystemExit(f"set {pc['proxy_secret_env']}: the secret Apache sends in {SECRET_HEADER}")
     store = store or Store(cfg["db_path"])
     vlt = vlt or vault(cfg)
     tenants = {t["tenant_id"] for t in cfg["tenants"]}
-    authority = pc["authority"].rstrip("/")
-    tenant_segment = next(iter(tenants)) if len(tenants) == 1 else "organizations"
-    https = pc["public_url"].startswith("https://")
-    jwks = {}
+    public_url = pc["public_url"].rstrip("/")
+    https = public_url.startswith("https://")
 
     app = Flask(__name__)
     app.secret_key = os.environ.get(pc["session_secret_env"]) or secrets.token_hex(32)
     app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax",
                       SESSION_COOKIE_SECURE=https, PERMANENT_SESSION_LIFETIME=3600)
-    redirect_uri = pc["public_url"].rstrip("/") + "/callback"
+
+    def signout_url(back="/"):
+        """mod_auth_openidc's sign-out: ends its session, then returns to `back`,
+        where Apache signs the user in again."""
+        return f"{public_url}{pc['oidc_redirect_path']}?logout=" + urllib.parse.quote(public_url + back, safe="")
+
+    # ---- identity from Apache -------------------------------------------------
+    admin_ids = {(norm_guid(a["tid"]), norm_guid(a["oid"])) for a in pc.get("admins") or []}
+
+    def is_admin(c):
+        return bool(pc.get("admin_role") and pc["admin_role"] in c["roles"]) \
+            or (c["tid"], c["oid"]) in admin_ids
+
+    @app.before_request
+    def identify():
+        """Every request must come through Apache; take the user from its claims."""
+        if not proxy_trusted(request.headers.get(SECRET_HEADER), proxy_secret):
+            log.warning("refused a request without the proxy secret from %s", request.remote_addr)
+            abort(403)
+        try:
+            c = parse_claims(request.headers.get(CLAIMS_HEADER), tenants)
+        except ValueError as e:
+            log.warning("no usable sign-in from Apache: %s", e)
+            g.user, g.claims_error = None, (
+                "Your sign-in couldn't be used. Sign in again, and contact IT if this keeps happening.")
+            return None
+        # One portal session per Entra sign-in: a new user or a new ID token starts afresh.
+        who = [c["tid"], c["oid"], c["iat"]]
+        if session.get("who") != who:
+            session.clear()
+            session["who"] = who
+            store.audit("portal_login", c["tid"], c["oid"], source=request.remote_addr)
+        g.user = {"tid": c["tid"], "oid": c["oid"], "name": c["name"],
+                  "auth_at": c["iat"], "admin": is_admin(c)}
+        g.claims_error = None
+        return None
 
     @app.after_request
     def headers(resp):
@@ -185,7 +213,7 @@ def create_app(cfg, store=None, vlt=None):
         return resp
 
     def account_view():
-        u = session.get("user")
+        u = g.user
         if not u:
             return None, None
         s = cfg["sync"]
@@ -204,80 +232,25 @@ def create_app(cfg, store=None, vlt=None):
         acct, err = account_view()
         if "csrf" not in session:
             session["csrf"] = secrets.token_urlsafe(32)
-        return render_template_string(PAGE, user=session.get("user"), acct=acct,
-                                      error=kw.pop("error", None) or err, csrf=session["csrf"],
-                                      policy=cfg["password_policy"], **kw)
+        return render_template_string(PAGE, user=g.user, acct=acct,
+                                      error=kw.pop("error", None) or g.claims_error or err,
+                                      csrf=session["csrf"], policy=cfg["password_policy"], **kw)
 
     @app.get("/")
     def index():
-        return render(done=request.args.get("done") == "1")
-
-    @app.get("/login")
-    def login():
-        verifier = _b64url(secrets.token_bytes(32))
-        session["oidc"] = {"state": secrets.token_urlsafe(24), "nonce": secrets.token_urlsafe(24),
-                           "verifier": verifier}
-        params = {"client_id": pc["client_id"], "response_type": "code", "redirect_uri": redirect_uri,
-                  "response_mode": "query", "scope": "openid profile",
-                  "state": session["oidc"]["state"], "nonce": session["oidc"]["nonce"],
-                  "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
-                  "code_challenge_method": "S256"}
-        if request.args.get("fresh"):
-            params["prompt"] = "login"
-        return redirect(f"{authority}/{tenant_segment}/oauth2/v2.0/authorize?" + urllib.parse.urlencode(params))
-
-    def validate_id_token(token, nonce):
-        unverified = jwt.decode(token, options={"verify_signature": False})
-        tid = unverified.get("tid")
-        if tid not in tenants:
-            raise ValueError("tenant is not configured for this directory")
-        if tid not in jwks:
-            jwks[tid] = jwt.PyJWKClient(f"{authority}/{tid}/discovery/v2.0/keys", cache_keys=True)
-        key = jwks[tid].get_signing_key_from_jwt(token)
-        claims = jwt.decode(token, key.key, algorithms=["RS256"], audience=pc["client_id"],
-                            issuer=f"{authority}/{tid}/v2.0", leeway=60,
-                            options={"require": ["exp", "iat", "iss", "aud", "tid", "oid", "nonce"]})
-        if not secrets.compare_digest(claims["nonce"], nonce):
-            raise ValueError("nonce mismatch")
-        return claims
-
-    @app.get("/callback")
-    def callback():
-        st = session.pop("oidc", None)
-        if not st or not secrets.compare_digest(request.args.get("state", ""), st["state"]):
-            return render(error="Sign-in expired. Please try again.")
-        if "error" in request.args:
-            return render(error=f"Sign-in failed: {request.args.get('error_description', request.args['error'])[:200]}")
-        body = urllib.parse.urlencode({
-            "grant_type": "authorization_code", "code": request.args.get("code", ""),
-            "redirect_uri": redirect_uri, "client_id": pc["client_id"],
-            "client_secret": pc["client_secret"] or "", "code_verifier": st["verifier"],
-            "scope": "openid profile"}).encode()
-        try:
-            with urllib.request.urlopen(urllib.request.Request(
-                    f"{authority}/{tenant_segment}/oauth2/v2.0/token", data=body), timeout=20) as r:
-                tok = json.loads(r.read())
-            claims = validate_id_token(tok["id_token"], st["nonce"])
-        except Exception as e:
-            log.warning("login failed: %s", e)
-            return render(error="Sign-in could not be verified.")
-        session.clear()
-        session["user"] = {"tid": claims["tid"], "oid": claims["oid"],
-                           "name": claims.get("name") or claims.get("preferred_username", ""),
-                           "auth_at": int(time.time()), "admin": is_admin(claims)}
-        store.audit("portal_login", claims["tid"], claims["oid"], source=request.remote_addr)
-        return redirect(url_for("index"))
+        return render(done=request.args.get("done") == "1", reauth=request.args.get("reauth") == "1")
 
     @app.post("/password")
     def change():
-        u = session.get("user")
+        u = g.user
         if not u:
             return redirect(url_for("index"))
         if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
             abort(400)
         if time.time() - u["auth_at"] > pc["reauth_max_age_seconds"]:
+            # A recent sign-in is required to change the password.
             session.clear()
-            return redirect(url_for("login", fresh=1))  # recent sign-in required to change
+            return redirect(signout_url("/?reauth=1"))
         acct, err = account_view()
         if not acct:
             return render(error=err)
@@ -296,19 +269,13 @@ def create_app(cfg, store=None, vlt=None):
         return redirect(url_for("index", done=1))
 
     # ---- admin --------------------------------------------------------------
-    admin_ids = {(norm_guid(a["tid"]), norm_guid(a["oid"])) for a in pc.get("admins") or []}
-
-    def is_admin(claims):
-        return (pc.get("admin_role") and pc["admin_role"] in (claims.get("roles") or [])) \
-            or (claims["tid"], claims["oid"]) in admin_ids
-
     def require_admin():
-        u = session.get("user")
+        u = g.user
         if not u or not u.get("admin"):
             abort(403)
         if time.time() - u["auth_at"] > 3600:
             session.clear()
-            abort(redirect(url_for("login", fresh=1)))
+            abort(redirect(signout_url("/admin")))
         return u
 
     def render_admin(**kw):
@@ -366,7 +333,7 @@ def create_app(cfg, store=None, vlt=None):
     @app.get("/logout")
     def logout():
         session.clear()
-        return redirect(url_for("index"))
+        return redirect(signout_url("/"))
 
     return app
 

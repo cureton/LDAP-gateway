@@ -32,8 +32,10 @@ DEFAULTS = {
     "access": {"allow_anonymous": False, "bind_accounts": [], "allow_user_binds": True},
     "portal": {"listen_host": "127.0.0.1", "listen_port": 8080,
                "public_url": "http://localhost:8080",
-               "client_id": None, "client_secret": None, "client_secret_env": None,
-               "authority": "https://login.microsoftonline.com",
+               # Apache's mod_auth_openidc signs users in. It sends this secret with
+               # every request, so only Apache can say who is signed in.
+               "proxy_secret_env": "ENTRALDAP_PORTAL_PROXY_SECRET",
+               "oidc_redirect_path": "/oidc/redirect",   # OIDCRedirectURI's path
                "session_secret_env": "ENTRALDAP_PORTAL_SESSION_KEY",
                "reauth_max_age_seconds": 600,
                # Admin page (/admin): Entra app role in the ID token, and/or explicit users.
@@ -58,9 +60,6 @@ def load(path):
             t["client_secret"] = os.environ[t["client_secret_env"]]
     if "uid_range" in cfg["posix"]:  # v1 name
         cfg["posix"]["id_range"] = cfg["posix"].pop("uid_range")
-    p = cfg["portal"]
-    if p.get("client_secret_env"):
-        p["client_secret"] = os.environ.get(p["client_secret_env"])
     return cfg
 
 

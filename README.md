@@ -7,8 +7,8 @@ Microsoft Entra. It is made of three parts:
   Each entry's `tid,oid` is written into `gecos`.
 - **Password store.** Holds the NT hash Samba needs, encrypted at rest, plus a
   salted PBKDF2 hash for LDAP simple binds.
-- **Self-service portal.** Users sign in with their Entra account and set
-  their file-share and Linux password.
+- **Self-service portal.** Users sign in with their Entra account, through
+  Apache's mod_auth_openidc, and set their file-share and Linux password.
 
 ```
  Entra ─sync─► unallocated ─(admin: allocate)─► mappings (tid,oid → uid, uid==gid) ─┐
@@ -206,27 +206,66 @@ sambaNTPassword: 8846F7EA…       (role: samba only)
 1. **Graph sync app**, one per tenant. Give it the *Application* permission
    `User.Read.All`, grant admin consent, and create a client secret.
 2. **Portal app.** A Web platform app with redirect URI
-   `https://<portal>/callback`. Use multi-tenant if you sync more than one
-   tenant. It needs no API permissions beyond `openid profile`.
+   `https://<portal>/oidc/redirect`, and a client secret. It needs no API
+   permissions beyond `openid profile`. Apache uses it, not the portal.
 3. Install and create the keys:
    ```
    pip install -r requirements.txt
    python -m entraldap gen-key              # → ENTRALDAP_KEY (back this up!)
    python -m entraldap hash-password        # for each bind account
+   openssl rand -hex 32                     # → ENTRALDAP_PORTAL_PROXY_SECRET
    cp config.example.yaml config.yaml       # edit
    ```
-4. Give admins the `EntraLDAP.Admin` app role on the portal app registration,
+4. **Apache with mod_auth_openidc** in front of the portal. See
+   [Signing in to the portal](#signing-in-to-the-portal).
+5. Give admins the `EntraLDAP.Admin` app role on the portal app registration,
    or list them under `portal.admins`.
-5. Start both services, then allocate users:
+6. Start both services, then allocate users:
    ```
    python -m entraldap serve                # LDAP + sync
-   python -m entraldap portal               # self-service + /admin, behind HTTPS
+   python -m entraldap portal               # self-service + /admin, behind Apache
    python -m entraldap unallocated
    python -m entraldap allocate --oid <oid> [--uid alice]
    python -m entraldap map ls               # UID / GID / STATUS / PASSWORD
    ```
    Admin commands: `passwd --uid alice` (reset), `passwd --uid alice --unlock`,
    `passwd --uid alice --clear`.
+
+## Signing in to the portal
+
+The portal doesn't talk to Entra itself. Apache's
+[mod_auth_openidc](https://github.com/OpenIDC/mod_auth_openidc) signs people in
+with Entra, checks the ID token, and proxies to the portal on `127.0.0.1:8080`.
+[`apache-entra-ldap-portal.conf`](apache-entra-ldap-portal.conf) is a complete
+example.
+
+```
+ browser ──HTTPS──► Apache + mod_auth_openidc ──HTTP, 127.0.0.1──► portal
+                    │ signs in with Entra        X-EntraLDAP-Claims: {"tid":…,"oid":…,"iat":…,"roles":[…]}
+                    │ checks the ID token        X-EntraLDAP-Proxy-Secret: <shared secret>
+```
+
+- **Claims.** With `OIDCPassIDTokenAs payload`, Apache has the ID token's
+  claims as JSON and passes them in `X-EntraLDAP-Claims`. The portal uses
+  `tid` and `oid` to find the account, `name` to greet the user, `roles` for
+  the admin page and `iat` as the time of sign-in. A `tid` that isn't one of
+  `tenants` is refused.
+- **Proxy secret.** Apache also sends `X-EntraLDAP-Proxy-Secret`, which the
+  portal compares with `ENTRALDAP_PORTAL_PROXY_SECRET`. A request without it
+  gets 403. This stops a local user from connecting to port 8080 directly
+  and sending made-up claims. Apache first removes both headers from what the
+  browser sent.
+- **Signing in again.** A password change needs a sign-in from the last 10
+  minutes (`reauth_max_age_seconds`), and the admin page one from the last
+  hour. When it's older, the portal sends the browser to mod_auth_openidc's
+  sign-out (`/oidc/redirect?logout=…`), which ends Apache's session and comes
+  back, so Apache signs the user in again. Because `iat` stands for the time
+  of sign-in, don't let mod_auth_openidc refresh ID tokens in the background.
+- **Sign out** works the same way, through mod_auth_openidc.
+- **More than one tenant.** The example is for one tenant. For several, set up
+  mod_auth_openidc's multi-provider discovery (`OIDCMetadataDir`) or use the
+  `organizations` endpoint and limit issuers there; the portal still accepts
+  only the tenants in `config.yaml`.
 
 ## Samba file server
 
@@ -265,9 +304,14 @@ ldap_schema = rfc2307
   and sent only to the `samba` role. Always serve LDAPS in production.
   Restrict the `samba` bind account to the file server.
 - The portal requires a sign-in no older than 10 minutes to change a password.
-  It also checks the ID token's signature, issuer, audience and nonce, uses PKCE
-  and CSRF tokens, and limits each user to 5 password changes per hour. Every
-  login, password change and lockout is written to the `audit` table.
+  Apache's mod_auth_openidc checks the ID token's signature, issuer, audience
+  and nonce, and uses PKCE. The portal trusts its claims only with the proxy
+  secret, uses CSRF tokens, and limits each user to 5 password changes per
+  hour. Every login, password change and lockout is written to the `audit`
+  table.
+- Keep the portal on `127.0.0.1`. Anyone who learns the proxy secret can act
+  as any user on the portal, so keep it, like the client secret, in files only
+  root and the service can read.
 - Deleting or disabling a user in Entra makes their account inactive at the
   next sync. That blocks LDAP binds, Samba and interactive logins, but their
   entry stays published.
@@ -278,9 +322,9 @@ ldap_schema = rfc2307
 
 `python tests/test_e2e.py` runs:
 
-- a fake Entra endpoint (Graph paging, RS256 ID tokens, JWKS)
+- a fake Entra endpoint (Graph paging)
 - the LDAP server
-- the portal flow
+- the portal flow, with the headers Apache would send (Apache itself isn't run)
 - role and attribute access checks
 - a real `smbd` with the `ldapsam` backend, logging in with `smbclient` using
   the password set in the portal

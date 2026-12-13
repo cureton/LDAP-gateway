@@ -354,3 +354,9 @@ The Samba part needs root and `smbd`, and is skipped otherwise.
 and LDAPS, against OpenLDAP's client library (what SSSD uses): binds, nested
 filters, scopes, limits, paged results, compare, Samba's lockout writes, the
 writes it refuses, and bytes that aren't LDAP.
+
+The GitHub workflow `.github/workflows/packages.yml` builds both packages on
+Debian trixie for every push and pull request, installs the gateway package
+with apt, and runs both tests. The packages are kept as the run's
+`debian-packages` artifact; pushing a tag `v*` also attaches them to a GitHub
+release (the version comes from the tag: `v0.1.0` builds `0.1.0`).

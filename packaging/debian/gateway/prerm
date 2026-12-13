@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+	deb-systemd-invoke stop entra-ldap-portal.service entra-ldap.service >/dev/null || true
+fi
+
+# Python may have cached bytecode beside the code; dpkg doesn't know it.
+if [ "$1" = remove ] || [ "$1" = upgrade ]; then
+	find /usr/lib/entra-ldap -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
+fi
+
+exit 0

@@ -1,0 +1,60 @@
+#!/bin/sh
+set -e
+
+SECRETS=/etc/entra-ldap/secrets.env
+
+case "$1" in
+configure)
+	if ! getent passwd entra-ldap >/dev/null; then
+		adduser --system --group --home /var/lib/entra-ldap --no-create-home \
+			--gecos "entra-ldap gateway" --quiet entra-ldap
+	fi
+	install -d -o entra-ldap -g entra-ldap -m 750 /var/lib/entra-ldap
+	install -d -m 755 /etc/entra-ldap/config.d
+
+	# The key that encrypts stored Samba passwords, and the portal's session
+	# key. Made once and never replaced: without this key the stored
+	# passwords can't be decrypted.
+	if [ ! -e "$SECRETS" ]; then
+		key=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_')
+		session=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+		(
+			umask 077
+			cat > "$SECRETS.new" <<EOF
+# Made by the entra-ldap package. Back up ENTRALDAP_KEY: without it the
+# Samba passwords stored in /var/lib/entra-ldap can't be decrypted.
+ENTRALDAP_KEY='$key'
+ENTRALDAP_PORTAL_SESSION_KEY='$session'
+EOF
+		)
+		mv "$SECRETS.new" "$SECRETS"
+	fi
+	chown root:root "$SECRETS"
+	chmod 600 "$SECRETS"
+
+	# The self-signed certificate the default config uses for LDAPS.
+	if [ ! -e /etc/ssl/private/ssl-cert-snakeoil.key ] && command -v make-ssl-cert >/dev/null; then
+		make-ssl-cert generate-default-snakeoil || true
+	fi
+	;;
+esac
+
+case "$1" in
+configure|abort-upgrade|abort-deconfigure|abort-remove)
+	deb-systemd-helper unmask entra-ldap.service >/dev/null || true
+	deb-systemd-helper enable entra-ldap.service >/dev/null || true
+	if [ -d /run/systemd/system ]; then
+		systemctl --system daemon-reload >/dev/null || true
+		if ! deb-systemd-invoke restart entra-ldap.service; then
+			echo "entra-ldap: the LDAP service didn't start; see: journalctl -u entra-ldap" >&2
+		fi
+		# Enabled by entra-ldap-web; pick up the new code if it runs.
+		deb-systemd-invoke try-restart entra-ldap-portal.service >/dev/null || true
+	fi
+	if [ "$1" = configure ] && [ ! -e /etc/entra-ldap/config.d/50-web.yaml ]; then
+		echo "entra-ldap: no Entra tenant is configured yet; install entra-ldap-web to set it up." >&2
+	fi
+	;;
+esac
+
+exit 0

@@ -1,0 +1,123 @@
+#!/bin/sh
+# debconf questions for entra-ldap-web.
+set -e
+
+. /usr/share/debconf/confmodule
+db_capb backup escape
+
+DROPIN=/etc/entra-ldap/config.d/50-web.yaml
+WEBENV=/etc/entra-ldap/web.env
+
+# value KEY: the quoted value of the first "KEY: "..."" line in the drop-in.
+value() {
+	sed -n "s/^[[:space:]]*-\{0,1\}[[:space:]]*$1: \"\([^\"]*\)\".*/\1/p" "$DROPIN" | head -n 1
+}
+
+# What is configured now is the truth: a reconfigure starts from it.
+if [ -r "$DROPIN" ]; then
+	db_set entra-ldap-web/tenant-id "$(value tenant_id)"
+	db_set entra-ldap-web/client-id "$(value client_id)"
+	# dc=contoso,dc=com -> contoso.com
+	db_set entra-ldap-web/domain "$(value base_dn | sed 's/^dc=//; s/,dc=/./g')"
+	db_set entra-ldap-web/hostname "$(value public_url | sed 's|^https://||; s|/.*||')"
+fi
+HAVE_SECRET=no
+if [ -r "$WEBENV" ] && grep -q "^ENTRALDAP_WEB_CLIENT_SECRET='..*'" "$WEBENV"; then
+	HAVE_SECRET=yes
+fi
+
+GUID='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+DNSNAME='^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
+
+# invalid MESSAGE: show an error; the caller then asks the question again.
+# A non-interactive frontend never shows the question again, so after a few
+# tries give up and leave the answer for postinst, which reports it and
+# changes nothing.
+TRIES=0
+invalid() {
+	TRIES=$((TRIES + 1))
+	db_subst entra-ldap-web/invalid error "$1"
+	db_input critical entra-ldap-web/invalid || true
+	db_go || true
+	if [ "$SHOWN" = no ] || [ "$TRIES" -ge 5 ]; then
+		exit 0
+	fi
+}
+
+# ask PRIORITY QUESTION: like db_input, noting whether it was shown.
+ask() {
+	if db_input "$1" "$2"; then SHOWN=yes; else SHOWN=no; fi
+}
+
+STATE=1
+while [ "$STATE" -ge 1 ] && [ "$STATE" -le 5 ]; do
+	case "$STATE" in
+	1) ask high entra-ldap-web/tenant-id ;;
+	2) ask high entra-ldap-web/client-id ;;
+	3) ask high entra-ldap-web/client-secret ;;
+	4) ask high entra-ldap-web/domain ;;
+	5)
+		db_get entra-ldap-web/hostname
+		if [ -z "$RET" ]; then
+			db_get entra-ldap-web/domain
+			db_set entra-ldap-web/hostname "ldap.$RET"
+		fi
+		ask high entra-ldap-web/hostname ;;
+	esac
+	if ! db_go; then
+		STATE=$((STATE - 1))
+		continue
+	fi
+
+	# Check the answer just given; on an error, ask again.
+	case "$STATE" in
+	1)
+		db_get entra-ldap-web/tenant-id
+		if [ -z "$RET" ]; then
+			break # set up later: nothing else to ask
+		fi
+		if ! echo "$RET" | grep -Eq "$GUID"; then
+			invalid "The tenant ID is a GUID, such as aaaaaaaa-1111-4111-8111-111111111111; \"$RET\" isn't one."
+			db_fset entra-ldap-web/tenant-id seen false
+			continue
+		fi ;;
+	2)
+		db_get entra-ldap-web/client-id
+		if ! echo "$RET" | grep -Eq "$GUID"; then
+			invalid "The application (client) ID is a GUID; \"$RET\" isn't one."
+			db_fset entra-ldap-web/client-id seen false
+			continue
+		fi ;;
+	3)
+		db_get entra-ldap-web/client-secret
+		if [ -z "$RET" ] && [ "$HAVE_SECRET" = no ]; then
+			invalid "A client secret is needed: Apache signs people in with it, and the gateway reads users from Microsoft Graph with it."
+			db_fset entra-ldap-web/client-secret seen false
+			continue
+		fi
+		case "$RET" in
+		*[[:space:]\'\"\\\$\`]*)
+			invalid "That doesn't look like an Entra client secret: it contains spaces, quotes, backslashes, \$ or \`. Enter the secret's Value."
+			db_set entra-ldap-web/client-secret ""
+			db_fset entra-ldap-web/client-secret seen false
+			continue ;;
+		esac ;;
+	4)
+		db_get entra-ldap-web/domain
+		if ! echo "$RET" | grep -Eq "$DNSNAME"; then
+			invalid "Enter a DNS domain such as contoso.com; \"$RET\" isn't one."
+			db_fset entra-ldap-web/domain seen false
+			continue
+		fi ;;
+	5)
+		db_get entra-ldap-web/hostname
+		if ! echo "$RET" | grep -Eq "$DNSNAME"; then
+			invalid "Enter a full host name such as ldap.contoso.com; \"$RET\" isn't one."
+			db_fset entra-ldap-web/hostname seen false
+			continue
+		fi ;;
+	esac
+	STATE=$((STATE + 1))
+done
+
+exit 0

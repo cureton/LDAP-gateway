@@ -201,6 +201,26 @@ sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
 sambaNTPassword: 8846F7EA…       (role: samba only)
 ```
 
+## Debian packages
+
+`packaging/debian/build.sh` builds two packages into `dist/`:
+
+- **`entra-ldap`**: the LDAP service (LDAPS on port 636), the portal's code
+  and the admin command `entra-ldap`. It creates the `entra-ldap` user and
+  the encryption key. `ldaptor` isn't in Debian, so a pinned, checksummed
+  copy is bundled.
+- **`entra-ldap-web`**: asks for the tenant ID, client ID and secret, domain
+  name and the portal's host name, then sets up Apache with
+  mod_auth_openidc and the gateway's tenant. One app registration both
+  signs people in and reads users from Graph.
+
+```
+packaging/debian/build.sh
+apt install ./dist/entra-ldap_*_all.deb ./dist/entra-ldap-web_*_all.deb
+```
+
+After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
+
 ## Setup
 
 1. **Graph sync app**, one per tenant. Give it the *Application* permission

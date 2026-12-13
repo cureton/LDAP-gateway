@@ -17,3 +17,6 @@ venv/
 
 # Archives
 *.zip
+
+# Built packages and downloads
+dist/

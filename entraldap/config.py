@@ -1,3 +1,4 @@
+import glob
 import os
 
 import yaml
@@ -52,8 +53,13 @@ def _merge(base, over):
 
 
 def load(path):
+    """Read the config file, then each config.d/*.yaml beside it in name order;
+    a later file's settings override earlier ones (lists are replaced whole)."""
     with open(path) as f:
         cfg = _merge(DEFAULTS, yaml.safe_load(f) or {})
+    for extra in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(path)), "config.d", "*.yaml"))):
+        with open(extra) as f:
+            cfg = _merge(cfg, yaml.safe_load(f) or {})
     for t in cfg["tenants"]:
         t["tenant_id"] = norm_guid(t["tenant_id"])
         if "client_secret_env" in t:

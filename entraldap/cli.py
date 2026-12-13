@@ -1,0 +1,295 @@
+import argparse
+import datetime
+import getpass
+import logging
+import sys
+
+from . import config as config_mod
+from .store import Store, suggest_username
+
+
+def _fmt_ts(ts):
+    return datetime.datetime.fromtimestamp(ts).isoformat(timespec="seconds") if ts else "never"
+
+
+def _tenant_for(cfg, tid):
+    tids = [t["tenant_id"] for t in cfg["tenants"]]
+    if tid:
+        return tid
+    if len(tids) == 1:
+        return tids[0]
+    sys.exit("several tenants configured: give --tid")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="entraldap", description="LDAP server publishing Entra-backed POSIX/Samba accounts")
+    p.add_argument("-c", "--config", default="config.yaml")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("serve", help="run the LDAP server and sync loop")
+    sub.add_parser("portal", help="run the self-service + admin web portal")
+    sub.add_parser("sync", help="sync from Entra once and show the directory")
+    sub.add_parser("status", help="show per-tenant sync state")
+    sub.add_parser("gen-key", help="generate an encryption key for the password store")
+    hp = sub.add_parser("hash-password", help="hash a bind password for config.yaml")
+    hp.add_argument("--password", help="(default: prompt)")
+
+    sub.add_parser("unallocated", help="list Entra users that have no uid/gid yet")
+    al = sub.add_parser("allocate", help="give Entra user(s) the next free uid==gid")
+    al.add_argument("--oid", help="Entra object ID")
+    al.add_argument("--tid", help="tenant ID (optional with one tenant)")
+    al.add_argument("--uid", help="POSIX username (default: derived from the UPN)")
+    al.add_argument("--all", action="store_true", help="allocate every enabled unallocated user")
+
+    ip = sub.add_parser("import-passwd", help="import existing users/groups, keeping their numbers")
+    ip.add_argument("--passwd", default="/etc/passwd")
+    ip.add_argument("--group", default="/etc/group", help="'' to skip groups")
+    ip.add_argument("--min-id", type=int, default=1000, help="ignore system accounts below this")
+    ip.add_argument("--max-id", type=int, default=60000, help="ignore nobody/nogroup etc. above this")
+    ip.add_argument("--exclude", action="append", default=[], help="name to skip (repeatable)")
+    ip.add_argument("--dry-run", action="store_true")
+    sp = sub.add_parser("import-smbpasswd", help="import NT hashes from `pdbedit -L -w` / smbpasswd")
+    sp.add_argument("--file", required=True, help="output of: pdbedit -L -w  (or pdbedit -e smbpasswd:FILE)")
+    sp.add_argument("--overwrite", action="store_true", help="replace passwords users set in the portal")
+    sp.add_argument("--include-disabled", action="store_true", help="also import [D] accounts")
+    sp.add_argument("--ignore-uid-mismatch", action="store_true")
+    sp.add_argument("--dry-run", action="store_true")
+    sub.add_parser("imported", help="list imported accounts not yet linked to Entra")
+    mt = sub.add_parser("match", help="propose Entra identities for imported accounts")
+    mt.add_argument("--apply", action="store_true", help="link the unambiguous strong matches")
+    ln = sub.add_parser("link", help="link an imported account to an Entra user")
+    ln.add_argument("--uid", required=True, help="imported username")
+    ln.add_argument("--to", required=True, help="Entra UPN, mail or object ID")
+
+    pw = sub.add_parser("passwd", help="admin: set, clear or unlock a user's password")
+    pw.add_argument("--uid", required=True)
+    pw.add_argument("--clear", action="store_true", help="remove the password (disables Samba login)")
+    pw.add_argument("--unlock", action="store_true", help="clear Samba lockout only")
+
+    m = sub.add_parser("map", help="low-level mapping management").add_subparsers(dest="mcmd", required=True)
+    a = m.add_parser("add", help="map with explicit numbers, e.g. to adopt existing file owners")
+    a.add_argument("--tid", required=True)
+    a.add_argument("--oid", required=True)
+    a.add_argument("--uid", required=True, help="POSIX username")
+    a.add_argument("--uid-number", type=int)
+    a.add_argument("--gid-number", type=int, help="join an existing group (no private group)")
+    a.add_argument("--home")
+    a.add_argument("--shell")
+    a.add_argument("--force", action="store_true", help="allow a user not (yet) in Entra")
+    r = m.add_parser("rm", help="delete a mapping; its numbers are retired, never reused")
+    r.add_argument("--uid")
+    r.add_argument("--tid")
+    r.add_argument("--oid")
+    m.add_parser("ls")
+
+    args = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    if args.cmd == "gen-key":
+        from .passwords import Vault
+        print(Vault.generate_key())
+        return 0
+    if args.cmd == "hash-password":
+        print(config_mod.hash_password(args.password or getpass.getpass("Password: ")))
+        return 0
+
+    cfg = config_mod.load(args.config)
+    store = Store(cfg["db_path"])
+    tenants = [t["tenant_id"] for t in cfg["tenants"]]
+    px = cfg["posix"]
+    s = cfg["sync"]
+
+    if args.cmd == "serve":
+        from .server import serve
+        serve(cfg)
+
+    elif args.cmd == "portal":
+        from .portal import serve_portal
+        serve_portal(cfg)
+
+    elif args.cmd == "unallocated":
+        rows = store.unallocated(tenants)
+        if not rows:
+            print("no unallocated Entra users")
+        for u in rows:
+            print(f"{'' if u['enabled'] else '(disabled) '}{u['display_name'] or '':<28} {u['upn'] or '':<34} "
+                  f"oid={u['oid']}  suggested={suggest_username(u['upn'], u['display_name'])}")
+
+    elif args.cmd == "allocate":
+        if args.all:
+            todo = [u for u in store.unallocated(tenants) if u["enabled"]]
+        elif args.oid:
+            todo = [{"tid": _tenant_for(cfg, args.tid), "oid": args.oid}]
+        else:
+            sys.exit("give --oid or --all")
+        failed = 0
+        for u in todo:
+            try:
+                r = store.allocate(u["tid"], u["oid"], None if args.all else args.uid,
+                                   tuple(px["id_range"]), px["reserved_ids"], source="cli")
+                print(f"allocated {r['uid']}: uid={r['uid_number']} gid={r['gid_number']}")
+            except ValueError as e:
+                failed += 1
+                print(f"{u.get('upn') or u['oid']}: {e}", file=sys.stderr)
+        if failed:
+            return 1
+
+    elif args.cmd == "import-passwd":
+        from .legacy import parse_group, parse_passwd
+        with open(args.passwd) as f:
+            users = parse_passwd(f.read())
+        groups = []
+        if args.group:
+            with open(args.group) as f:
+                groups = parse_group(f.read())
+        rep = store.import_passwd(users, groups, args.min_id, args.max_id, set(args.exclude),
+                                  source=f"import:{args.passwd}", dry_run=args.dry_run)
+        tag = "would import" if args.dry_run else "imported"
+        for u in rep["users"]:
+            print(f"{tag} user  {u['uid']:<16} uid={u['uid_number']:<6} gid={u['gid_number']:<6} {u['gecos']}")
+        for g in rep["groups"]:
+            print(f"{tag} group {g['name']:<16} gid={g['gid_number']:<6} members={','.join(g['members'])}")
+        conflicts = [x for x in rep["skipped"] if "CONFLICT" in x[1]]
+        for name, why in conflicts:
+            print(f"SKIP  {name}: {why}")
+        print(f"{len(rep['users'])} users, {len(rep['groups'])} groups; "
+              f"{len(rep['skipped']) - len(conflicts)} ignored (out of range / already imported), "
+              f"{len(conflicts)} conflicts")
+        known = {u["uid"] for u in rep["users"]} | {r["uid"] for r in store.list_mappings()} \
+            | {la["uid"] for la in store.legacy_accounts()}
+        gids = {g["gid_number"] for g in store.posix_groups()} | {g["gid_number"] for g in rep["groups"]}
+        for u in rep["users"]:
+            if u["gid_number"] not in gids:
+                print(f"note: {u['uid']}'s primary gid {u['gid_number']} is not an imported group "
+                      "(it is still published as a number)")
+        for g in rep["groups"]:
+            missing = [m for m in g["members"] if m not in known]
+            if missing:
+                print(f"note: group {g['name']} lists unknown members: {', '.join(missing)}")
+        if not args.dry_run and rep["users"]:
+            print("next: run a sync, then `match` to link these accounts to Entra users")
+
+    elif args.cmd == "import-smbpasswd":
+        import os
+        import stat
+        from .legacy import parse_smbpasswd
+        st = os.stat(args.file)
+        if st.st_mode & (stat.S_IRGRP | stat.S_IROTH):
+            print(f"warning: {args.file} is readable by other users; it contains password hashes",
+                  file=sys.stderr)
+        with open(args.file) as f:
+            entries = parse_smbpasswd(f.read())
+        vlt = config_mod.vault(cfg)
+        rep = store.import_smbpasswd(entries, vlt.seal, args.overwrite, args.include_disabled,
+                                     args.ignore_uid_mismatch, source=f"smbpasswd:{args.file}",
+                                     dry_run=args.dry_run)
+        tag = "would import" if args.dry_run else "imported"
+        for n in rep["imported"]:
+            print(f"{tag}  {n}: NT hash (live)")
+        for n in rep["pending_link"]:
+            print(f"{tag}  {n}: NT hash (held until the account is linked to Entra)")
+        for n, why in rep["skipped"]:
+            print(f"SKIP  {n}: {why}")
+        print(f"{len(rep['imported'])} live, {len(rep['pending_link'])} pending link, "
+              f"{len(rep['skipped'])} skipped")
+        if not args.dry_run and (rep["imported"] or rep["pending_link"]):
+            print(f"the dump is password-equivalent: securely delete it (shred -u {args.file})")
+
+    elif args.cmd == "imported":
+        for la in store.legacy_accounts():
+            print(f"{la['uid']:<16} uid={la['uid_number']:<6} gid={la['gid_number']:<6} {la['gecos']}")
+
+    elif args.cmd == "match":
+        from .legacy import match
+        results = match(store.legacy_accounts(), store.unallocated(tenants))
+        for r in results:
+            la = r["legacy"]
+            print(f"{la['uid']} (uid {la['uid_number']}, \"{la['gecos'].split(',')[0]}\")")
+            if not r["candidates"]:
+                print("    no candidates — link manually with: link --uid ... --to <upn>")
+            for cnd in r["candidates"]:
+                flag = "AUTO" if r["auto"] is cnd else "    "
+                print(f"  {flag} {cnd['score']:>3}  {cnd['upn'] or cnd['oid']:<34} {cnd['display_name'] or '':<24} "
+                      f"by {cnd['reason']}{'' if cnd['enabled'] else '  (disabled in Entra)'}")
+        if args.apply:
+            for r in results:
+                if r["auto"]:
+                    res = store.link(r["legacy"]["uid"], r["auto"]["tid"], r["auto"]["oid"], source="cli:match")
+                    print(f"linked {res['uid']} -> {res['upn']}")
+        elif any(r["auto"] for r in results):
+            print("run `match --apply` to link the AUTO matches; link the rest with `link`")
+
+    elif args.cmd == "link":
+        e = store.entra_user_by(tenants, args.to)
+        if not e:
+            sys.exit(f"no Entra user {args.to!r} in the latest sync")
+        try:
+            res = store.link(args.uid, e["tid"], e["oid"], source="cli")
+        except ValueError as err:
+            sys.exit(str(err))
+        print(f"linked {res['uid']} (uid {res['uid_number']}) -> {res['upn']}")
+
+    elif args.cmd == "passwd":
+        from .passwords import hash_password, nt_hash, policy_errors
+        mp = store.get_mapping(args.uid)
+        if not mp:
+            sys.exit(f"no mapping for {args.uid}")
+        if args.unlock:
+            store.set_samba_attrs(mp["tid"], mp["oid"], {"locked": None, "sambaBadPasswordCount": None})
+            store.audit("account_unlocked", mp["tid"], mp["oid"], args.uid, "cli")
+            print("unlocked")
+        elif args.clear:
+            store.clear_password(mp["tid"], mp["oid"], args.uid, "cli")
+            print("password cleared")
+        else:
+            pw = getpass.getpass("New password: ")
+            if pw != getpass.getpass("Again: "):
+                sys.exit("passwords differ")
+            errs = policy_errors(pw, cfg["password_policy"], args.uid)
+            if errs:
+                sys.exit("password " + "; ".join(errs))
+            store.set_password(mp["tid"], mp["oid"], config_mod.vault(cfg).seal(nt_hash(pw)),
+                               hash_password(pw), via="admin", uid=args.uid, source="cli")
+            print("password set")
+
+    elif args.cmd == "sync":
+        from .server import EntraLDAPFactory
+        f = EntraLDAPFactory(cfg, store, config_mod.vault(cfg, required=False))
+        f._sync_blocking()
+        rows = store.directory_rows(tenants, s["max_staleness_seconds"], s["require_account_enabled"])
+        print(f"{len(rows)} published, {sum(r['active'] for r in rows)} active, "
+              f"{len(store.unallocated(tenants))} unallocated in Entra")
+
+    elif args.cmd == "status":
+        states = store.sync_states()
+        for t in cfg["tenants"]:
+            st = states.get(t["tenant_id"], {})
+            print(f"{t['tenant_id']}  last_success={_fmt_ts(st.get('last_success'))}  "
+                  f"users={st.get('user_count')}  error={st.get('last_error') or '-'}")
+
+    elif args.cmd == "map":
+        if args.mcmd == "add":
+            try:
+                n = store.add_mapping(args.tid, args.oid, args.uid, args.uid_number, args.gid_number,
+                                      args.home, args.shell, tuple(px["id_range"]), px["reserved_ids"],
+                                      force=args.force)
+            except ValueError as e:
+                sys.exit(str(e))
+            print(f"mapped {args.uid} (uidNumber {n})")
+        elif args.mcmd == "rm":
+            if not (args.uid or (args.tid and args.oid)):
+                sys.exit("give --uid or both --tid and --oid")
+            n = store.remove_mapping(args.tid, args.oid, args.uid)
+            print("removed; its uid/gid numbers are retired and will not be reissued" if n else "not found")
+        elif args.mcmd == "ls":
+            rows = store.directory_rows(tenants, s["max_staleness_seconds"], s["require_account_enabled"])
+            print(f"{'UID':<16}{'UIDNUM':<8}{'GIDNUM':<8}{'STATUS':<20}{'PASSWORD':<10}NAME")
+            for row in rows:
+                gid = row["gid_number"] or row["uid_number"]
+                print(f"{row['uid']:<16}{row['uid_number']:<8}{gid:<8}{row['status']:<20}"
+                      f"{'set' if row['pw_hash'] else '-':<10}{row['display_name'] or ''}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

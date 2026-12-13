@@ -1,0 +1,288 @@
+# entra-ldap
+
+entra-ldap is an LDAP directory for POSIX and Samba accounts, gated by
+Microsoft Entra. It is made of three parts:
+
+- **LDAP server.** Publishes `posixAccount` and `sambaSamAccount` entries.
+  Each entry's `tid,oid` is written into `gecos`.
+- **Password store.** Holds the NT hash Samba needs, encrypted at rest, plus a
+  salted PBKDF2 hash for LDAP simple binds.
+- **Self-service portal.** Users sign in with their Entra account and set
+  their file-share and Linux password.
+
+```
+ Entra ─sync─► unallocated ─(admin: allocate)─► mappings (tid,oid → uid, uid==gid) ─┐
+ Graph sync ─► entra_users (snapshot per tenant)    ├─ JOIN ─► LDAP tree ─► SSSD / Samba (ldapsam)
+ portal ─────► passwords (NT hash enc., PBKDF2)     ─┘          ▲ rebuilt within ~2 s of any change
+```
+
+## Migrating existing /etc/passwd users
+
+Use this to bring existing Linux accounts into the directory and link them to
+Entra identities, keeping their numbers so files on disk stay theirs.
+
+```
+python -m entraldap import-passwd --passwd /etc/passwd --group /etc/group --dry-run
+python -m entraldap import-passwd --passwd /etc/passwd --group /etc/group
+python -m entraldap match            # proposals, strongest first
+python -m entraldap match --apply    # link only the unambiguous strong matches
+python -m entraldap link --uid mlee --to mary.lee@contoso.com   # the rest, by hand
+```
+
+You can also do the matching and linking in the portal's `/admin` page.
+
+**What import does**
+
+- **Users:** imports those with uid between `--min-id` and `--max-id`
+  (1000–60000 by default), so system accounts and `nobody` are left out.
+  Each keeps its exact uid, gid, home, shell and GECOS.
+- **Groups:** imports those with a gid in the same range, with their member
+  lists. A primary gid outside the range, such as `users` (100), is still
+  published on the account as a number.
+- **Before linking:** imported accounts are published straight away as
+  inactive, so `ls -l` keeps resolving. They can't log in, and they keep
+  their original GECOS.
+- **Conflicts:** an entry whose name or number collides with an existing
+  account, private group or retired number is skipped and reported.
+- **Re-running:** running the import again is safe. Group memberships are
+  refreshed.
+- **Passwords:** `/etc/shadow` hashes are **not** imported. They can't be
+  turned into the NT hash Samba needs, so each user sets a password in the
+  portal after linking.
+
+**How matching works**
+
+Matching uses the Graph user list the gateway already syncs. It skips Entra
+users who are already mapped. Signals, strongest first:
+
+| Score | Signal |
+|---|---|
+| 100 | Entra `onPremisesSamAccountName` equals the username (hybrid AD tenants) |
+| 90 | the UPN before the `@` equals the username |
+| 80 | the mail address before the `@` equals the username |
+| 70 | Entra display name equals the GECOS full name |
+| 50 | the username fits a name pattern (`jsmith`, `john.smith`, `smithj`, …) |
+
+`match --apply` links an account only when its best candidate scores 80 or
+more, is more than 10 points ahead of the runner-up, and is not also the best
+candidate for another imported account. Anything else waits for an admin.
+
+On the admin page, Entra users who look like an imported account are flagged
+"may be imported account X — link instead". This stops someone allocating them
+a second, new UID by mistake.
+
+**What linking does**
+
+- The account keeps its uid, gid, home and shell.
+- Its GECOS switches to `Name,tid,oid`.
+- It becomes active.
+- It does not get a second private group: the imported group stays.
+
+### Bringing existing Samba (NT4 / tdbsam) passwords across
+
+Run this on the old Samba server:
+
+```
+pdbedit -L -w > /root/smbpasswd.txt      # or: pdbedit -e smbpasswd:/root/smbpasswd.txt
+chmod 600 /root/smbpasswd.txt
+```
+
+Copy the file to the gateway and import it **after** `import-passwd`:
+
+```
+python -m entraldap import-smbpasswd --file smbpasswd.txt --dry-run
+python -m entraldap import-smbpasswd --file smbpasswd.txt
+shred -u smbpasswd.txt
+```
+
+**What the import does with each user**
+
+- Already linked to Entra: the NT hash goes live immediately, so the user's
+  old password works on the new Samba server straight away.
+- Imported but not yet linked: the hash is encrypted and held. It goes live
+  when the account is linked (by `match --apply`, `link`, or the admin page).
+- **LDAP logins** also accept the old password. The first successful login
+  quietly stores a PBKDF2 hash as well. The NT hash isn't changed.
+
+**What is skipped and reported**
+
+- machine and trust accounts (`$`, `[W]`, `[S]`, `[I]`)
+- accounts with no password
+- `[D]` disabled accounts (unless `--include-disabled`)
+- users who aren't in the directory
+- **UID mismatches**: the dump's UID differs from the directory's, which
+  probably means a different person with the same name
+  (`--ignore-uid-mismatch` overrides this)
+
+**Other rules**
+
+- A password the user has already set in the portal is never overwritten
+  unless you pass `--overwrite`.
+- LM hashes are ignored.
+- Imported hashes keep their original last-changed time (`LCT`).
+- Imported passwords are not checked against the password policy, because
+  they can't be. To force everyone onto a policy-checked password, ask users
+  to set a new one in the portal.
+
+The dump is password-equivalent: anyone holding it can authenticate as those
+users over NTLM. Treat it like the passwords themselves.
+
+## Onboarding a user
+
+1. Add the user in Entra.
+2. At the next sync they appear as **unallocated**. You can see them in the
+   portal's `/admin` page or with `python -m entraldap unallocated`.
+3. Click **Allocate**, or run `allocate --oid <oid>`. The user gets the lowest
+   free number at or above `id_range[0]` (1001 by default). The same number is
+   used for the uid and for the gid of their private group.
+   - The username defaults to the part of the UPN before the `@`. You can edit
+     it first.
+   - The allocator skips any number that is already used as a uid or gid
+     (including imported users and groups), is listed in `reserved_ids`, or
+     has been retired.
+   - A username that is already taken by a user or a group is refused.
+4. The user signs in to the portal and sets their password.
+
+`allocate --all` allocates every enabled user that is still unallocated.
+
+To adopt numbers that already own files, use
+`map add --uid-number N [--gid-number G] [--force]`. This is for migrations.
+
+## Publishing rules
+
+**Every allocated account is always published.** That includes users who have
+left Entra, so their uid and gid numbers (and their private group) keep
+resolving for files on disk. Each account is in one of two states:
+
+| | Active | Inactive |
+|---|---|---|
+| When | In a fresh Entra sync and enabled | Removed or disabled in Entra, the sync is older than `max_staleness_seconds`, or imported and not yet linked |
+| uid/gid, name, gecos, group | published | published, using the last-known name |
+| `loginShell` | configured shell | `/usr/sbin/nologin` |
+| `description` | — | `inactive: not in Entra` (or the reason) |
+| Samba | `sambaNTPassword` (samba role), `[UX]` | no hash, `[DUX]` |
+| LDAP bind, portal | allowed | refused |
+
+If a user comes back to Entra, they become active again with the same numbers
+and their old password.
+
+Mappings are never meant to be deleted. If you do delete one (`map rm`), its
+numbers are recorded as **retired** and are never issued again.
+
+An active user's Samba account also stays `D` (disabled) until they have set a
+password.
+
+## Who sees what
+
+| Bind | Sees | Can write |
+|---|---|---|
+| `role: samba` (Samba's `ldap admin dn`) | everything, including `sambaNTPassword` | `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`, the `sambaNext*Rid` counters |
+| `role: reader` (SSSD etc.) | POSIX and Samba attributes, no hashes | nothing |
+| a user (`uid=alice,ou=people,…`) | same as reader | nothing |
+| anonymous | rootDSE only (unless `allow_anonymous`) | nothing |
+
+`userPassword` is never published. Compare requests on hash attributes are
+refused, so they can't be used to test guesses.
+
+Passwords can be changed only through the portal or the admin CLI. Samba
+cannot write `sambaNTPassword`, so Windows Ctrl-Alt-Del password changes and
+`smbpasswd` from clients are refused. Every change goes through one place that
+enforces the password policy.
+
+## Entry shape
+
+```
+dn: uid=alice,ou=people,dc=contoso,dc=com
+objectClass: inetOrgPerson, posixAccount, sambaSamAccount
+uid: alice                       uidNumber: 1001           gidNumber: 1001
+gecos: Alice Angstrom,11111111-2222-3333-4444-555555555555,aaaaaaaa-0000-0000-0000-000000000001
+sambaSID: S-1-5-21-…-3002        sambaPrimaryGroupSID: S-1-5-21-…-3003
+sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
+sambaNTPassword: 8846F7EA…       (role: samba only)
+```
+
+## Setup
+
+1. **Graph sync app**, one per tenant. Give it the *Application* permission
+   `User.Read.All`, grant admin consent, and create a client secret.
+2. **Portal app.** A Web platform app with redirect URI
+   `https://<portal>/callback`. Use multi-tenant if you sync more than one
+   tenant. It needs no API permissions beyond `openid profile`.
+3. Install and create the keys:
+   ```
+   pip install -r requirements.txt
+   python -m entraldap gen-key              # → ENTRALDAP_KEY (back this up!)
+   python -m entraldap hash-password        # for each bind account
+   cp config.example.yaml config.yaml       # edit
+   ```
+4. Give admins the `EntraLDAP.Admin` app role on the portal app registration,
+   or list them under `portal.admins`.
+5. Start both services, then allocate users:
+   ```
+   python -m entraldap serve                # LDAP + sync
+   python -m entraldap portal               # self-service + /admin, behind HTTPS
+   python -m entraldap unallocated
+   python -m entraldap allocate --oid <oid> [--uid alice]
+   python -m entraldap map ls               # UID / GID / STATUS / PASSWORD
+   ```
+   Admin commands: `passwd --uid alice` (reset), `passwd --uid alice --unlock`,
+   `passwd --uid alice --clear`.
+
+## Samba file server
+
+```ini
+[global]
+  netbios name = FILESRV          # must equal samba.domain in config.yaml
+  workgroup = CONTOSO
+  server role = standalone server
+  passdb backend = ldapsam:ldaps://ldap.contoso.com
+  ldap suffix = dc=contoso,dc=com
+  ldap user suffix = ou=people
+  ldap group suffix = ou=groups
+  ldap admin dn = cn=samba,dc=contoso,dc=com
+  ldap passwd sync = no
+```
+Then run `smbpasswd -w <samba bind password>` once on that server.
+
+Samba also has to resolve `alice` as a Unix user. Point SSSD at the same LDAP
+with the `reader` account:
+
+```ini
+[domain/entra]
+id_provider = ldap
+ldap_uri = ldaps://ldap.contoso.com
+ldap_search_base = dc=contoso,dc=com
+ldap_default_bind_dn = cn=sssd,dc=contoso,dc=com
+ldap_default_authtok = <password>
+ldap_schema = rfc2307
+# optional: auth_provider = ldap   → Linux logins use the portal password via user binds
+```
+
+## Security notes
+
+- **NT hashes are password-equivalent.** That is how NTLM works, not something
+  this server adds. They are Fernet-encrypted in SQLite under `ENTRALDAP_KEY`
+  and sent only to the `samba` role. Always serve LDAPS in production.
+  Restrict the `samba` bind account to the file server.
+- The portal requires a sign-in no older than 10 minutes to change a password.
+  It also checks the ID token's signature, issuer, audience and nonce, uses PKCE
+  and CSRF tokens, and limits each user to 5 password changes per hour. Every
+  login, password change and lockout is written to the `audit` table.
+- Deleting or disabling a user in Entra makes their account inactive at the
+  next sync. That blocks LDAP binds, Samba and interactive logins, but their
+  entry stays published.
+- Every allocation, mapping change, password change and lockout is written to
+  the `audit` table.
+
+## Tests
+
+`python tests/test_e2e.py` runs:
+
+- a fake Entra endpoint (Graph paging, RS256 ID tokens, JWKS)
+- the LDAP server
+- the portal flow
+- role and attribute access checks
+- a real `smbd` with the `ldapsam` backend, logging in with `smbclient` using
+  the password set in the portal
+
+The Samba part needs root and `smbd`, and is skipped otherwise.

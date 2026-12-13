@@ -1,0 +1,78 @@
+listen:
+  host: 0.0.0.0
+  port: 636
+  tls_cert: /etc/entra-ldap/tls.crt     # omit both for plaintext (testing only)
+  tls_key:  /etc/entra-ldap/tls.key
+
+base_dn: dc=contoso,dc=com
+db_path: /var/lib/entra-ldap/entraldap.db
+
+sync:
+  interval_seconds: 300          # how often to pull users from Entra
+  max_staleness_seconds: 3600    # fail-closed: tenant publishes nothing if last good sync is older
+  require_account_enabled: true  # disabled Entra accounts are unpublished
+
+posix:
+  id_range: [1001, 59999]        # new users get the lowest number free as BOTH uid and gid
+  reserved_ids: []               # never allocate these (e.g. existing local accounts)
+  inactive_shell: /usr/sbin/nologin   # shell for users no longer active in Entra
+  user_private_groups: true      # cn=<uid>,ou=groups with gidNumber = uidNumber
+  default_gid: null              # used when user_private_groups is false
+  home_template: /home/{uid}
+  default_shell: /bin/bash
+  # Fields available: {displayName} {tid} {oid} {upn} {uid}
+  gecos_template: "{displayName},{tid},{oid}"
+
+samba:
+  enabled: true
+  # MUST equal the Samba server's SAM domain:
+  #   standalone file server -> its "netbios name" (e.g. FILESRV)
+  #   classic NT4-style PDC   -> its "workgroup"
+  domain: FILESRV
+  domain_sid: null               # null = generate once and keep in the DB
+  algorithmic_rid_base: 1000     # user RID = uidNumber*2+1000, group RID = gid*2+1001
+  policy:                        # published on sambaDomainName=<domain>; Samba enforces lockout
+    sambaMinPwdLength: 12
+    sambaLockoutThreshold: 5
+    sambaLockoutDuration: 900
+    sambaLockoutObservationWindow: 900
+
+password_policy:                 # enforced by the portal and `passwd` CLI
+  min_length: 12
+  max_length: 128
+  min_character_classes: 3
+  max_changes_per_hour: 5
+
+secrets:
+  key_env: ENTRALDAP_KEY         # Fernet key encrypting NT hashes at rest (gen-key)
+
+access:
+  allow_anonymous: false
+  allow_user_binds: true         # uid=<u>,ou=people,<base> + portal password
+  bind_accounts:                 # generate hashes with: python -m entraldap hash-password
+    - dn: cn=sssd,dc=contoso,dc=com
+      role: reader               # posix/samba attrs, never password hashes
+      password_hash: "pbkdf2_sha256$600000$...$..."
+    - dn: cn=samba,dc=contoso,dc=com
+      role: samba                # sees sambaNTPassword; may update lockout counters
+      password_hash: "pbkdf2_sha256$600000$...$..."
+
+portal:
+  listen_host: 127.0.0.1         # put an HTTPS reverse proxy in front
+  listen_port: 8080
+  public_url: https://password.contoso.com
+  client_id: 00000000-0000-0000-0000-000000000000   # Entra app reg (web, redirect <public_url>/callback)
+  client_secret_env: ENTRALDAP_PORTAL_SECRET
+  session_secret_env: ENTRALDAP_PORTAL_SESSION_KEY
+  reauth_max_age_seconds: 600    # must have signed in within this window to change password
+  # /admin access: Entra app role on the portal app registration (appears in the ID
+  # token's "roles" claim), and/or explicit users.
+  admin_role: EntraLDAP.Admin
+  admins: []                     # - {tid: ..., oid: ...}
+
+tenants:
+  - tenant_id: 00000000-0000-0000-0000-000000000000
+    client_id: 00000000-0000-0000-0000-000000000000
+    client_secret_env: ENTRA_SECRET_CONTOSO   # or client_secret: "..."
+    # authority: https://login.microsoftonline.us   # national clouds
+    # graph_url: https://graph.microsoft.us

@@ -1,0 +1,18 @@
+[Unit]
+Description=entra-ldap (Entra-backed read-only LDAP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=entra-ldap
+WorkingDirectory=/opt/entra-ldap
+EnvironmentFile=/etc/entra-ldap/secrets.env   # ENTRALDAP_KEY, ENTRA_SECRET_*
+ExecStart=/usr/bin/python3 -m entraldap -c /etc/entra-ldap/config.yaml serve
+Restart=on-failure
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/entra-ldap
+
+[Install]
+WantedBy=multi-user.target

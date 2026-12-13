@@ -1,0 +1,19 @@
+# Local configuration and secrets
+config.yaml
+secrets.env
+*.env
+
+# Database and keys
+*.db
+*.db-journal
+*.key
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Archives
+*.zip

@@ -1,0 +1,559 @@
+"""End-to-end test.
+
+Fake Entra (client-credentials token, Graph /users with paging, OIDC token
+endpoint issuing RS256 ID tokens, JWKS) -> sync -> LDAP -> portal password set
+-> ldap3 client checks -> real smbd (ldapsam backend) + smbclient login.
+
+Run:  python tests/test_e2e.py      (Samba part is skipped if smbd is absent;
+                                      it needs root to create a local Unix user)
+"""
+import base64
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import jwt
+import yaml
+from cryptography.hazmat.primitives.asymmetric import rsa
+from ldap3 import ALL_ATTRIBUTES, Connection, Server
+from ldap3.core.exceptions import LDAPException
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from entraldap import config as config_mod  # noqa: E402
+from entraldap.passwords import Vault, hash_password, nt_hash  # noqa: E402
+
+TID = "11111111-2222-3333-4444-555555555555"
+PORTAL_CLIENT = "99999999-0000-0000-0000-00000000c11e"
+ALICE = "aaaaaaaa-0000-0000-0000-000000000001"
+BOB = "bbbbbbbb-0000-0000-0000-000000000002"      # mapped, disabled in Entra
+CAROL = "cccccccc-0000-0000-0000-000000000003"    # mapped, NOT in Entra
+DAVE = "dddddddd-0000-0000-0000-000000000004"     # in Entra, not mapped
+JOHN = "eeeeeeee-0000-0000-0000-000000000005"     # imported jsmith, hybrid AD (sAMAccountName)
+MARY = "ffffffff-0000-0000-0000-000000000006"     # imported mlee, matched by name only
+
+PASSWD = """root:x:0:0:root:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+jsmith:x:1000:1000:John Smith,,,:/home/jsmith:/bin/zsh
+mlee:x:1005:100:Mary Lee,Room 4,,:/home/mlee:/bin/bash
+olduser:x:1010:1010:Old Contractor,,,:/home/olduser:/bin/bash
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+"""
+GROUP = """root:x:0:
+users:x:100:
+jsmith:x:1000:
+olduser:x:1010:
+devs:x:1500:jsmith,mlee
+nogroup:x:65534:
+"""
+PASSWORD = "Correct-Horse-42"
+
+ENTRA = {"users": [
+    {"id": ALICE, "displayName": "Alice Ångström, PhD", "userPrincipalName": "alice@contoso.com",
+     "givenName": "Alice", "surname": "Ångström", "mail": "alice@contoso.com", "accountEnabled": True},
+    {"id": BOB, "displayName": "Bob", "userPrincipalName": "bob@contoso.com", "accountEnabled": False},
+    {"id": DAVE, "displayName": "Dave", "userPrincipalName": "dave@contoso.com", "accountEnabled": True},
+    {"id": JOHN, "displayName": "John Smith", "userPrincipalName": "john.smith@contoso.com",
+     "onPremisesSamAccountName": "jsmith", "accountEnabled": True},
+    {"id": MARY, "displayName": "Mary Lee", "userPrincipalName": "mary.lee@contoso.com", "accountEnabled": True},
+]}
+KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+CODES = {}  # code -> {oid, nonce, challenge}
+
+
+class FakeEntra(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _json(self, obj, code=200):
+        b = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_POST(self):  # /{tenant}/oauth2/v2.0/token
+        form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+        if form["grant_type"] == "client_credentials":
+            return self._json({"access_token": "fake", "expires_in": 3600})
+        c = CODES.pop(form.get("code"), None)
+        chal = base64.urlsafe_b64encode(hashlib.sha256(form.get("code_verifier", "").encode()).digest()).rstrip(b"=").decode()
+        if not c or chal != c["challenge"]:
+            return self._json({"error": "invalid_grant"}, 400)
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        now = int(time.time())
+        tok = jwt.encode({"iss": f"{base}/{TID}/v2.0", "aud": PORTAL_CLIENT, "tid": TID, "oid": c["oid"],
+                          "name": c.get("name", "User"), "nonce": c["nonce"], "roles": c.get("roles", []),
+                          "iat": now, "nbf": now, "exp": now + 600},
+                         KEY, algorithm="RS256", headers={"kid": "k1"})
+        self._json({"id_token": tok, "token_type": "Bearer"})
+
+    def do_GET(self):
+        base = f"http://127.0.0.1:{self.server.server_port}"
+        if self.path.endswith("/discovery/v2.0/keys"):
+            jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key()))
+            jwk.update(kid="k1", use="sig", alg="RS256")
+            return self._json({"keys": [jwk]})
+        assert self.headers["Authorization"] == "Bearer fake"
+        users = ENTRA["users"]
+        if "page2" in self.path:
+            self._json({"value": users[1:]})
+        else:
+            self._json({"value": users[:1], "@odata.nextLink": f"{base}/v1.0/users?page2"})
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def run_cli(cfg_path, *args, env=None):
+    r = subprocess.run([sys.executable, "-m", "entraldap", "-c", cfg_path, *args], env=env,
+                       cwd=ROOT, capture_output=True, text=True)
+    if r.returncode:
+        print(f"CLI {args} failed:\n{r.stderr[-1500:]}")
+        r.check_returncode()
+    return r.stdout
+
+
+def run_cli_err(cfg_path, env, *args):
+    return subprocess.run([sys.executable, "-m", "entraldap", "-c", cfg_path, *args], env=env,
+                          cwd=ROOT, capture_output=True, text=True).stderr
+
+
+def wait_for(fn, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            v = fn()
+            if v:
+                return v
+        except LDAPException:
+            pass
+        time.sleep(0.2)
+    return fn()
+
+
+def portal_login(cfg_path, oid, roles=()):
+    from entraldap.portal import create_app
+    app = create_app(config_mod.load(cfg_path))
+    app.testing = True
+    c = app.test_client()
+    r = c.get("/login")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(r.headers["Location"]).query))
+    CODES["code1"] = {"oid": oid, "nonce": q["nonce"], "challenge": q["code_challenge"], "roles": list(roles)}
+    r = c.get(f"/callback?code=code1&state={q['state']}")
+    assert r.status_code == 302, r.data
+    return c
+
+
+def csrf_of(page):
+    return page.split('name="csrf" value="')[1].split('"')[0]
+
+
+def portal_set_password(cfg_path, oid, password):
+    c = portal_login(cfg_path, oid)
+    page = c.get("/").data.decode()
+    if "Set your password" not in page or "name=\"password\"" not in page:
+        return page
+    csrf = csrf_of(page)
+    assert "at least" in c.post("/password", data={"csrf": csrf, "password": "short", "confirm": "short"}).data.decode()
+    assert "match" in c.post("/password", data={"csrf": csrf, "password": password, "confirm": password + "x"}).data.decode()
+    assert c.post("/password", data={"csrf": "nope", "password": password, "confirm": password}).status_code == 400
+    r = c.post("/password", data={"csrf": csrf, "password": password, "confirm": password})
+    assert r.status_code == 302 and "done=1" in r.headers["Location"], r.data
+    return c.get("/?done=1").data.decode()
+
+
+OLD_NT4_PW = "Old-Nt4-Pass-7"   # mlee's password on the old Samba server
+
+
+def make_pdbedit_dump(tmp):
+    """Real `pdbedit -L -w` export from a throwaway tdbsam (falls back to a
+    hand-built line when Samba/root is unavailable), plus awkward extra lines."""
+    lines = []
+    if shutil.which("pdbedit") and os.geteuid() == 0:
+        d = os.path.join(tmp, "oldsamba")
+        for sub in ("private", "lock", "state", "cache", "pid"):
+            os.makedirs(os.path.join(d, sub), exist_ok=True)
+        conf = os.path.join(d, "smb.conf")
+        with open(conf, "w") as f:
+            f.write(f"[global]\n  passdb backend = tdbsam\n  private dir = {d}/private\n"
+                    f"  lock directory = {d}/lock\n  state directory = {d}/state\n"
+                    f"  cache directory = {d}/cache\n  pid directory = {d}/pid\n")
+        for name, uid, pw in (("mlee", "1005", OLD_NT4_PW), ("olduser", "1010", "Contractor-Pw-1")):
+            subprocess.run(["useradd", "-u", uid, "-g", "100", "-M", name], capture_output=True)
+            subprocess.run(["pdbedit", "-s", conf, "-a", "-u", name, "-t"], input=f"{pw}\n{pw}\n",
+                           capture_output=True, text=True, check=True)
+        dump = subprocess.run(["pdbedit", "-s", conf, "-L", "-w"], capture_output=True, text=True, check=True).stdout
+        subprocess.run(["userdel", "olduser"], capture_output=True)  # mlee stays for the smbd login test
+        lines += dump.strip().splitlines()
+        print("pdbedit -L -w:\n  " + "\n  ".join(l[:60] + "..." for l in lines))
+    else:
+        lines.append(f"mlee:1005:{'X' * 32}:{nt_hash(OLD_NT4_PW)}:[U          ]:LCT-675C9A2B:")
+    lines += [
+        f"jsmith:1000:{'X' * 32}:{nt_hash('whatever-1A')}:[DU         ]:LCT-675C9A2B:",   # disabled
+        f"WS01$:3001:{'X' * 32}:{nt_hash('machine')}:[W          ]:LCT-675C9A2B:",        # machine
+        f"ghost:1234:{'X' * 32}:{nt_hash('Ghost-Pass-1')}:[U          ]:LCT-675C9A2B:",   # unknown
+        f"alice:4242:{'X' * 32}:{nt_hash('Alice-Old-1')}:[U          ]:LCT-675C9A2B:",    # uid mismatch
+    ]
+    path = os.path.join(tmp, "pdbedit.txt")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o600)
+    return path
+
+
+def samba_check(tmp, ldap_port, smb_admin_pw):
+    if not shutil.which("smbd") or os.geteuid() != 0:
+        print("SKIP samba: smbd not installed or not root")
+        return
+    # In production SSSD resolves alice from this LDAP; here a local user stands in.
+    subprocess.run(["groupadd", "-g", "1001", "alice"], capture_output=True)
+    subprocess.run(["useradd", "-u", "1001", "-g", "1001", "-M", "-s", "/bin/bash", "alice"], capture_output=True)
+    d = os.path.join(tmp, "samba")
+    for sub in ("private", "lock", "state", "cache", "pid", "share", "log", "ncalrpc"):
+        os.makedirs(os.path.join(d, sub), exist_ok=True)
+    os.chmod(os.path.join(d, "share"), 0o777)
+    os.chmod(d, 0o755)
+    smb_port = free_port()
+    conf = os.path.join(d, "smb.conf")
+    with open(conf, "w") as f:
+        f.write(f"""[global]
+  workgroup = CONTOSO
+  netbios name = FILESRV
+  server role = standalone server
+  passdb backend = ldapsam:ldap://127.0.0.1:{ldap_port}
+  ldap suffix = dc=contoso,dc=com
+  ldap user suffix = ou=people
+  ldap group suffix = ou=groups
+  ldap admin dn = cn=samba,dc=contoso,dc=com
+  ldap ssl = off
+  ldap passwd sync = no
+  private dir = {d}/private
+  lock directory = {d}/lock
+  state directory = {d}/state
+  cache directory = {d}/cache
+  pid directory = {d}/pid
+  ncalrpc dir = {d}/ncalrpc
+  binddns dir = {d}/bind-dns
+  log file = {d}/log/log.%m
+  smb ports = {smb_port}
+  disable netbios = yes
+  map to guest = never
+  log level = 1 auth_audit:3
+[share]
+  path = {d}/share
+  read only = no
+""")
+    subprocess.run(["smbpasswd", "-c", conf, "-w", smb_admin_pw], check=True, capture_output=True)
+    pdb = subprocess.run(["pdbedit", "-s", conf, "-L", "-v", "-u", "alice"], capture_output=True, text=True)
+    print("pdbedit:", "\n".join(l for l in pdb.stdout.splitlines()
+                                 if l.split(":")[0].strip() in ("Unix username", "User SID", "Account Flags", "Full Name")))
+    assert "alice" in pdb.stdout and "[UX" in pdb.stdout, pdb.stdout + pdb.stderr
+
+    smbd_log = open(os.path.join(d, "log", "smbd.out"), "w")
+    smbd = subprocess.Popen(["smbd", "-s", conf, "--foreground", "--no-process-group", "--debug-stdout"],
+                            # smbd --foreground exits on stdin EOF: hold stdin open
+                            stdin=subprocess.PIPE, stdout=smbd_log, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    try:
+        def smb(pw, user="alice"):
+          try:
+            return subprocess.run(["smbclient", f"//127.0.0.1/share", "-p", str(smb_port), "-U", f"{user}%{pw}",
+                                   "-m", "SMB3", "-c", "ls"], capture_output=True, text=True, timeout=20)
+          except subprocess.TimeoutExpired as e:
+            return subprocess.CompletedProcess(e.cmd, 124, "", "smbclient timed out")
+        for _ in range(100):  # wait until smbd is listening
+            try:
+                socket.create_connection(("127.0.0.1", smb_port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        time.sleep(0.5)
+        r = None
+        for _ in range(int(os.environ.get("SMB_TRIES", 40))):
+            r = smb(PASSWORD)
+            if r.returncode == 0 or "NT_STATUS_LOGON_FAILURE" in r.stdout + r.stderr:
+                break
+            time.sleep(0.25)
+        if r.returncode != 0:
+            print("SMBD alive:", smbd.poll() is None)
+            print("SMBD OUTPUT:\n", open(smbd_log.name).read()[-3000:])
+        assert r.returncode == 0, r.stdout + r.stderr
+        print("smbclient with portal password: OK")
+        r = smb(OLD_NT4_PW, "mlee")
+        assert r.returncode == 0, r.stdout + r.stderr
+        print("smbclient as mlee with password imported from old NT4/pdbedit: OK")
+        bad = smb("Wrong-Password-1")
+        assert "NT_STATUS_LOGON_FAILURE" in bad.stdout + bad.stderr, bad.stdout + bad.stderr
+        print("smbclient with wrong password: rejected")
+        smbd_log.flush()
+        for l in open(smbd_log.name):
+            if l.startswith("Auth:"):
+                print("  smbd", l[l.index("with ["):l.index(" workstation")])
+    finally:
+        smbd.terminate()
+        smbd.wait(timeout=5)
+
+
+def test_end_to_end():
+    graph = HTTPServer(("127.0.0.1", 0), FakeEntra)
+    threading.Thread(target=graph.serve_forever, daemon=True).start()
+    gurl = f"http://127.0.0.1:{graph.server_port}"
+
+    tmp = tempfile.mkdtemp()
+    os.chmod(tmp, 0o755)  # smbd serves a share from here as the mapped user
+    env = dict(os.environ, ENTRALDAP_KEY=Vault.generate_key(), ENTRALDAP_PORTAL_SESSION_KEY="x" * 32)
+    os.environ.update(env)
+    ldap_port = free_port()
+    smb_admin_pw = "Samba-Svc-Pass-1"
+    cfg = {
+        "listen": {"host": "127.0.0.1", "port": ldap_port},
+        "base_dn": "dc=contoso,dc=com",
+        "db_path": os.path.join(tmp, "db.sqlite"),
+        "sync": {"interval_seconds": 2, "max_staleness_seconds": 600},
+        "posix": {"reserved_ids": [1002]},
+        "samba": {"domain": "FILESRV"},
+        "access": {"allow_anonymous": False, "bind_accounts": [
+            {"dn": "cn=sssd,dc=contoso,dc=com", "password_hash": hash_password("s3cret"), "role": "reader"},
+            {"dn": "cn=samba,dc=contoso,dc=com", "password_hash": hash_password(smb_admin_pw), "role": "samba"}]},
+        "portal": {"client_id": PORTAL_CLIENT, "client_secret": "z", "authority": gurl},
+        "tenants": [{"tenant_id": TID, "client_id": "x", "client_secret": "y",
+                     "authority": gurl, "graph_url": gurl}],
+    }
+    cfg_path = os.path.join(tmp, "config.yaml")
+    with open(cfg_path, "w") as f:
+        yaml.safe_dump(cfg, f)
+    cli = lambda *a: run_cli(cfg_path, *a, env=env)  # noqa: E731
+
+    # Server output goes to a file: an unread pipe fills up and blocks the server.
+    server_log = open(os.path.join(tmp, "server.log"), "w")
+    proc = subprocess.Popen([sys.executable, "-m", "entraldap", "-c", cfg_path, "serve"], cwd=ROOT, env=env,
+                            stdout=server_log, stderr=subprocess.STDOUT)
+    try:
+        srv = Server("127.0.0.1", port=ldap_port)
+        base = "dc=contoso,dc=com"
+
+        def reader():
+            return Connection(srv, f"cn=sssd,{base}", "s3cret", auto_bind=True)
+
+        def entry(uid, conn=None):
+            conn = conn or reader()
+            conn.search(base, f"(&(objectClass=posixAccount)(uid={uid}))", attributes=ALL_ATTRIBUTES)
+            return conn.entries[0] if conn.entries else None
+
+        # --- After first sync everyone in Entra is unallocated; nothing published ---
+        assert wait_for(lambda: "dave@contoso.com" in cli("unallocated"))
+        out = cli("unallocated")
+        assert "alice@contoso.com" in out and "(disabled)" in out and "suggested=alice" in out, out
+        assert entry("alice") is None
+
+        # --- Import /etc/passwd + /etc/group ---
+        with open(os.path.join(tmp, "passwd"), "w") as f:
+            f.write(PASSWD)
+        with open(os.path.join(tmp, "group"), "w") as f:
+            f.write(GROUP)
+        imp = ["import-passwd", "--passwd", os.path.join(tmp, "passwd"), "--group", os.path.join(tmp, "group")]
+        out = cli(*imp, "--dry-run")
+        assert "would import user  jsmith" in out and "3 users, 3 groups" in out, out
+        assert "mlee's primary gid 100 is not an imported group" in out, out
+        assert entry("jsmith") is None, "dry run must not write"
+        out = cli(*imp)
+        print(out)
+        assert "3 users, 3 groups" in out
+        assert "0 users, 0 groups" in cli(*imp), "re-import is idempotent"
+
+        # Imported accounts publish immediately (inactive) so file ownership resolves.
+        o = wait_for(lambda: entry("olduser"))
+        assert int(o.uidNumber.value) == 1010 and o.gecos.value == "Old Contractor,,,"
+        assert o.loginShell.value == "/usr/sbin/nologin" and "not linked to Entra" in o.description.value
+
+        # --- Match: jsmith is a strong unique match (sAMAccountName); mlee needs a human ---
+        out = cli("match")
+        print(out)
+        assert "AUTO 100  john.smith@contoso.com" in out and "by on-prem sAMAccountName" in out, out
+        assert "mary.lee@contoso.com" in out and "AUTO  70" not in out, out
+        out = cli("match", "--apply")
+        assert "linked jsmith -> john.smith@contoso.com" in out, out
+        assert "mlee" not in [l.split()[1] for l in out.splitlines() if l.startswith("linked")]
+
+        # --- Admin page: non-admin refused; admin links mlee, allocates alice ---
+        assert portal_login(cfg_path, ALICE).get("/admin").status_code == 403
+        admin = portal_login(cfg_path, DAVE, roles=["EntraLDAP.Admin"])
+        page = admin.get("/admin").data.decode()
+        assert "Imported accounts awaiting an Entra identity (2)" in page, page
+        assert "may be imported account mlee" in page
+        r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "mlee", "to": "mary.lee@contoso.com"})
+        assert r.status_code == 302 and "uid+1005" in r.headers["Location"], r.headers.get("Location")
+        page = admin.get("/admin").data.decode()
+        assert "Imported accounts awaiting an Entra identity (1)" in page
+        assert "Unallocated Entra users (3)" in page and 'value="alice"' in page, page
+        r = admin.post("/admin/allocate", data={"csrf": csrf_of(page), "tid": TID, "oid": ALICE, "uid": "alice"})
+        assert r.status_code == 302 and "uid+1001" in r.headers["Location"], r.headers.get("Location")
+        page = admin.get("/admin").data.decode()
+        assert "Unallocated Entra users (2)" in page
+        r = admin.post("/admin/allocate", data={"csrf": csrf_of(page), "tid": TID, "oid": ALICE, "uid": "alice2"})
+        assert "already allocated" in r.data.decode()
+
+        # --- A later import that collides with allocated alice is refused ---
+        with open(os.path.join(tmp, "passwd2"), "w") as f:
+            f.write("intruder:x:1001:1001:X,,,:/home/x:/bin/sh\nalice:x:2000:2000:A,,,:/home/a:/bin/sh\n")
+        out = cli("import-passwd", "--passwd", os.path.join(tmp, "passwd2"), "--group", "")
+        assert "SKIP  intruder: CONFLICT" in out and "SKIP  alice: CONFLICT" in out and "2 conflicts" in out, out
+        try:
+            cli("allocate", "--oid", DAVE, "--uid", "devs")
+            raise AssertionError("username clashing with a group must be refused")
+        except subprocess.CalledProcessError:
+            pass
+        assert "devs" in run_cli_err(cfg_path, env, "allocate", "--oid", DAVE, "--uid", "devs")
+
+        # --- CLI: bob (disabled) skips reserved 1002; carol adopted with existing numbers ---
+        assert "allocated bob: uid=1003 gid=1003" in cli("allocate", "--oid", BOB)
+        try:
+            cli("map", "add", "--tid", TID, "--oid", CAROL, "--uid", "carol")
+            raise AssertionError("mapping a user not in Entra should need --force")
+        except subprocess.CalledProcessError:
+            pass
+        cli("map", "add", "--tid", TID, "--oid", CAROL, "--uid", "carol", "--uid-number", "5000",
+            "--gid-number", "100", "--force")
+
+        a = wait_for(lambda: entry("alice"))
+        assert int(a.uidNumber.value) == 1001 and int(a.gidNumber.value) == 1001
+        assert a.gecos.value == f"Alice Angstrom PhD,{TID},{ALICE}"
+        assert a.loginShell.value == "/bin/bash" and a.sambaAcctFlags.value.startswith("[DUX")  # no password yet
+        c = reader()
+        c.search(f"ou=groups,{base}", "(cn=alice)", attributes=["gidNumber", "sambaSID"])
+        assert int(c.entries[0].gidNumber.value) == 1001
+
+        b = wait_for(lambda: entry("bob"))
+        assert b.loginShell.value == "/usr/sbin/nologin" and "disabled in Entra" in b.description.value
+        cr = entry("carol")
+        assert int(cr.uidNumber.value) == 5000 and int(cr.gidNumber.value) == 100
+        assert "not in Entra" in cr.description.value
+        c.search(f"ou=groups,{base}", "(cn=carol)")
+        assert not c.entries, "adopted user joining an existing group gets no private group"
+        c.search(base, f"(gecos=*,{TID},{ALICE})", attributes=["uid"])
+        assert [e.uid.value for e in c.entries] == ["alice"]
+
+        # --- Linked imported users keep numbers/home/shell, become active ---
+        j = entry("jsmith")
+        assert (int(j.uidNumber.value), int(j.gidNumber.value)) == (1000, 1000)
+        assert j.homeDirectory.value == "/home/jsmith" and j.loginShell.value == "/bin/zsh"
+        assert j.gecos.value == f"John Smith,{TID},{JOHN}" and "description" not in j
+        m_ = entry("mlee")
+        assert int(m_.gidNumber.value) == 100 and m_.loginShell.value == "/bin/bash"
+        c.search(f"ou=groups,{base}", "(objectClass=posixGroup)", attributes=["cn", "gidNumber", "memberUid"])
+        grp = {e.cn.value: e for e in c.entries}
+        assert int(grp["jsmith"].gidNumber.value) == 1000 and int(grp["olduser"].gidNumber.value) == 1010
+        assert sorted(grp["devs"].memberUid.values) == ["jsmith", "mlee"]
+        assert "users" not in grp and "nogroup" not in grp
+        c.search(f"ou=groups,{base}", "(cn=jsmith)")
+        assert len(c.entries) == 1, "no duplicate private group for a linked import"
+
+        # --- Import NT hashes from a pdbedit dump ---
+        dump = make_pdbedit_dump(tmp)
+        assert "1 live, 1 pending link" in cli("import-smbpasswd", "--file", dump, "--dry-run")
+        assert entry("mlee", Connection(srv, f"cn=samba,{base}", smb_admin_pw, auto_bind=True)) \
+            .sambaAcctFlags.value.startswith("[D"), "dry run must not write"
+        out = cli("import-smbpasswd", "--file", dump)
+        print(out)
+        assert "imported  mlee: NT hash (live)" in out
+        assert "imported  olduser: NT hash (held until the account is linked" in out
+        assert "SKIP  jsmith: disabled" in out and "SKIP  WS01$: machine" in out
+        assert "SKIP  ghost: unknown user" in out and "SKIP  alice: CONFLICT: dump uid 4242" in out
+        assert "shred -u" in out
+
+        def samba_view(uid):
+            s = Connection(srv, f"cn=samba,{base}", smb_admin_pw, auto_bind=True)
+            return entry(uid, s)
+        e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("mlee")))
+        assert e.sambaNTPassword.value == nt_hash(OLD_NT4_PW) and e.sambaAcctFlags.value.startswith("[UX")
+        assert "sambaNTPassword" not in samba_view("olduser"), "unlinked: hash held back"
+        # LDAP bind with the old password works, and upgrades to a PBKDF2 hash.
+        assert Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind()
+        assert not Connection(srv, f"uid=mlee,ou=people,{base}", "nope-Nope-1").bind()
+        import sqlite3
+        db = sqlite3.connect(cfg["db_path"])
+        assert wait_for(lambda: db.execute("SELECT pw_hash FROM passwords p JOIN mappings m USING (tid, oid) "
+                                           "WHERE m.uid='mlee'").fetchone()[0].startswith("pbkdf2"))
+        assert Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind()
+        # Re-import does not clobber; portal-set passwords are protected (checked for alice below).
+
+        # --- Portal password for alice; bob (inactive) is refused ---
+        assert "linked to a Unix/Samba account" in portal_set_password(cfg_path, BOB, PASSWORD)
+        page = portal_set_password(cfg_path, ALICE, PASSWORD)
+        assert "Password updated" in page and "alice" in page
+
+        e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("alice")))
+        assert e.sambaNTPassword.value == nt_hash(PASSWORD)
+        assert e.sambaAcctFlags.value.startswith("[UX"), e.sambaAcctFlags.value
+        assert e.sambaSID.value.endswith(f"-{1001 * 2 + 1000}")
+        print("portal -> LDAP: sambaNTPassword published to samba role")
+        with open(os.path.join(tmp, "alice.txt"), "w") as f:
+            f.write(f"alice:1001:{'X' * 32}:{nt_hash('Alice-Old-1')}:[U          ]:LCT-675C9A2B:\n")
+        assert "already has a password set via portal" in cli("import-smbpasswd", "--file", os.path.join(tmp, "alice.txt"))
+
+        # --- Secrets hidden from reader; compare oracle blocked ---
+        c = reader()
+        e = entry("alice", c)
+        assert "sambaNTPassword" not in e and "userPassword" not in e
+        assert not c.compare(f"uid=alice,ou=people,{base}", "sambaNTPassword", nt_hash(PASSWORD))
+        assert c.result["description"] == "insufficientAccessRights", c.result
+        assert c.compare(f"uid=alice,ou=people,{base}", "uid", "alice")
+
+        # --- User binds; writes controlled ---
+        assert Connection(srv, f"uid=alice,ou=people,{base}", PASSWORD).bind()
+        assert not Connection(srv, f"uid=alice,ou=people,{base}", "Wrong-Pass-1").bind()
+        assert not c.modify(f"uid=alice,ou=people,{base}", {"loginShell": [("MODIFY_REPLACE", ["/bin/sh"])]})
+        s = Connection(srv, f"cn=samba,{base}", smb_admin_pw, auto_bind=True)
+        assert not s.modify(f"uid=alice,ou=people,{base}", {"sambaNTPassword": [("MODIFY_REPLACE", ["00" * 16])]})
+        assert s.modify(f"uid=alice,ou=people,{base}", {"sambaBadPasswordCount": [("MODIFY_REPLACE", ["2"])]})
+        assert not Connection(srv, auto_bind=True).search(base, "(uid=*)")
+        assert not Connection(srv, f"cn=sssd,{base}", "wrong").bind()
+
+        # --- Real Samba ---
+        samba_check(tmp, ldap_port, smb_admin_pw)
+
+        # --- Retired numbers are never reissued ---
+        assert "retired" in cli("map", "rm", "--uid", "bob")
+        assert "allocated dave: uid=1004 gid=1004" in cli("allocate", "--oid", DAVE), "1002 reserved, 1003 retired"
+
+        # --- Alice leaves Entra: still published (files!), but inactive ---
+        ENTRA["users"] = [u for u in ENTRA["users"] if u["id"] != ALICE]
+        a = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/usr/sbin/nologin" else None)(entry("alice")))
+        assert a, "alice should stay published, inactive"
+        assert int(a.uidNumber.value) == 1001 and a.cn.value == "Alice Ångström, PhD"  # last-known name kept
+        assert "not in Entra" in a.description.value and a.sambaAcctFlags.value.startswith("[DUX")
+        assert "sambaNTPassword" not in samba_view("alice")
+        assert not Connection(srv, f"uid=alice,ou=people,{base}", PASSWORD).bind()
+        c = reader()
+        c.search(f"ou=groups,{base}", "(cn=alice)", attributes=["gidNumber"])
+        assert int(c.entries[0].gidNumber.value) == 1001, "private group stays too"
+        print(cli("map", "ls"))
+        print("ALL CHECKS PASSED")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        server_log.close()
+        out = open(server_log.name).read()
+        if "Traceback" in out:
+            print("SERVER LOG:\n" + out[-2500:])
+        graph.shutdown()
+
+
+if __name__ == "__main__":
+    test_end_to_end()

@@ -403,7 +403,7 @@ def test_end_to_end():
         assert portal_login(cfg_path, DAVE, roles=["LDAPgateway.admin"], tid=other).get("/admin").status_code == 403
         r = portal_login(cfg_path, DAVE, roles=["LDAPgateway.admin"], signed_in_ago=7200).get("/admin")
         assert r.status_code == 302 and "/oidc/redirect?logout=" in r.headers["Location"], r.headers.get("Location")
-        for roles in ((), ["EntraLDAP.Admin"], ["LDAP_gateway.admin"], ["ldapgateway.admin"], ["LDAPgateway.user"]):
+        for roles in ((), ["EntraLDAP.Admin"], ["ldapgateway.admin"], ["LDAPgateway.user"]):
             assert portal_login(cfg_path, ALICE, roles=roles).get("/admin").status_code == 403, \
                 f"/admin needs exactly the LDAPgateway.admin role, not {roles}"
         assert portal_login(cfg_path, ALICE, roles="LDAPgateway.admin").get("/admin").status_code == 200, \

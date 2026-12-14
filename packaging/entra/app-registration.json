@@ -22,6 +22,16 @@
         "User"
       ],
       "isEnabled": true
+    },
+    {
+      "id": "8598785a-bdb6-4d2e-8109-cd2d4334f1a1",
+      "value": "LDAPgateway.user",
+      "displayName": "LDAP gateway user",
+      "description": "Can sign in to the password portal to set their own password. Assign this to ordinary users; with only one role defined, Entra would give every assignment the admin role.",
+      "allowedMemberTypes": [
+        "User"
+      ],
+      "isEnabled": true
     }
   ],
   "requiredResourceAccess": [

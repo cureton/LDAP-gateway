@@ -257,7 +257,8 @@ Debian packages use (installed as
   portal's host name in its place.
 - Microsoft Graph permissions: `openid` and `profile` (delegated, for
   signing in) and `User.Read.All` (application, for the sync).
-- The app role `LDAPgateway.admin`, for `/admin`.
+- The app roles `LDAPgateway.admin`, for `/admin`, and `LDAPgateway.user`,
+  for everyone else you assign.
 
 Create it with the Azure CLI, signed in (`az login`) as an admin who can
 grant consent:
@@ -274,8 +275,12 @@ echo "client ID: $app"
 ```
 
 Then, under **Enterprise applications → LDAP gateway → Users and groups**,
-assign the `LDAPgateway.admin` role to the admins. Everyone in the tenant
-can still sign in to change their own password.
+assign the `LDAPgateway.admin` role to the admins. If you turn on
+**Assignment required**, assign everyone else `LDAPgateway.user`; otherwise
+everyone in the tenant can sign in to change their own password. Check the
+role on every assignment: an app with a single role gives it to every
+assignment, so without `LDAPgateway.user` each person you add becomes an
+admin.
 
 Without the CLI, create the registration in the Entra admin center (single
 tenant, Web redirect URI as above), open its **Manifest**, and paste in the

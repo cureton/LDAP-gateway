@@ -93,6 +93,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  th{font-weight:600;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.03em;border-top:0}
  td.num{font-variant-numeric:tabular-nums}td.wrap{white-space:normal;min-width:220px}td.upn{white-space:normal;overflow-wrap:anywhere;min-width:180px}
  input{padding:6px 8px;font:inherit;border:1px solid #d2d2d7;border-radius:6px;width:150px}
+ input[type=checkbox]{width:auto;padding:0}
  button{padding:6px 12px;font:inherit;font-weight:600;color:#fff;background:var(--accent);border:0;border-radius:6px;cursor:pointer}
  form{display:flex;gap:8px;margin:0}
  .pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:12px;font-weight:600}
@@ -122,8 +123,10 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  details.undo form{margin:8px 0 4px}details.undo p{margin:0;font-size:12px}
  button.danger{background:var(--bad)}
  details.undo form{flex-wrap:wrap}
+ details.delete-ticked{margin-top:12px}details.delete-ticked[open]{max-width:560px}
  .locked{background:#fce8e6;color:var(--bad)}.nis{background:#f3e8fd;color:#6b2fa0}.small{font-size:12px}
  td.st{white-space:normal;min-width:150px}
+ td.center{text-align:center}th.narrow{white-space:normal;width:90px}th.del{width:56px}.savebar{margin-top:12px;gap:12px}.savebar .small{max-width:560px}
  td.actions{white-space:normal;width:170px;min-width:170px}td.actions>form{margin-bottom:6px}
 </style></head><body><main>
 <header><h1>Directory admin</h1><span><a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
@@ -139,12 +142,17 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 
 <section class="panel" id="panel-link">
   <h2>POSIX accounts with no Entra identity</h2>
-  <p class="sub">From /etc/passwd. Their numbers are already published (inactive). Linking keeps uid, gid, home and shell, and activates the account.</p>
+  <p class="sub">From /etc/passwd. Their numbers are already published, inactive. Linking keeps uid, gid, home and shell, and Entra then decides whether the account is active. <b>Active without Entra</b> keeps one in the directory as a working account with no Entra identity (a service or shared account, say): its password imported from Samba or /etc/shadow works, or set one with <code>entra-ldap passwd</code>.</p>
   {% if imported %}
-  <table><tr><th>Username</th><th>UID</th><th>GID</th><th>GECOS name</th><th>Suggested Entra user</th><th>Link to UPN / object ID</th></tr>
+  {# The checkboxes belong to the form below the table (form= attribute): a form can't hold the Link forms. #}
+  <table><tr><th>Username</th><th>UID</th><th>GID</th><th>GECOS name</th><th class="wrap narrow">Active without Entra</th><th class="del">Delete</th><th>Suggested Entra user</th><th>Link to UPN / object ID</th></tr>
   {% for r in imported %}
     <tr><td>{{ r.legacy.uid }}</td><td class="num">{{ r.legacy.uid_number }}</td><td class="num">{{ r.legacy.gid_number }}</td>
       <td>{{ r.legacy.gecos.split(',')[0] }}</td>
+      <td class="center"><input type="hidden" name="uids" value="{{ r.legacy.uid }}" form="local-form">
+        <input type="checkbox" name="local" value="{{ r.legacy.uid }}" form="local-form" aria-label="{{ r.legacy.uid }} active without Entra"{% if r.legacy.local %} checked{% endif %}>
+        {% if r.legacy.local %}<br><span class="pill active">active</span>{% endif %}</td>
+      <td class="center"><input type="checkbox" name="uid" value="{{ r.legacy.uid }}" form="delete-form" aria-label="delete {{ r.legacy.uid }}"></td>
       <td class="wrap">{% for c in r.candidates %}
         <form method="post" action="{{ url_for('admin_link') }}" style="margin:2px 0">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ r.legacy.uid }}">
@@ -154,10 +162,23 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         </form>{% else %}<span class="muted">no likely match</span>{% endfor %}</td>
       <td><form method="post" action="{{ url_for('admin_link') }}">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ r.legacy.uid }}">
-        <input name="to" list="entra-users" autocomplete="off" placeholder="name or user@contoso.com" required
-          aria-label="Entra UPN or object ID" style="width:230px">
+        <input name="to" list="entra-users" autocomplete="off" placeholder="name or UPN" required
+          aria-label="Entra UPN or object ID" style="width:200px">
         <button type="submit">Link</button></form></td></tr>
   {% endfor %}</table>
+  <form method="post" action="{{ url_for('admin_local') }}" id="local-form" class="savebar">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Save Active without Entra</button>
+    <span class="muted small">Ticked accounts work now: login shell, LDAP login and Samba with the password they have. Unticked ones are inactive until linked.</span>
+  </form>
+  {# Deleting can't be undone: two clicks, like Unlink. #}
+  <details class="undo delete-ticked"><summary>Delete ticked accounts…</summary>
+    <form method="post" action="{{ url_for('admin_delete') }}" id="delete-form">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit" class="danger">Delete the accounts ticked under Delete</button>
+    </form>
+    <p class="muted">They leave the directory with their passwords. Their uid numbers are retired, never handed out again, so files they own show as a bare number, and the same uid can't be imported again.</p>
+  </details>
   {# Suggestions as you type, matching name or UPN: every unallocated Entra user. No script needed. #}
   <datalist id="entra-users">{% for u in unallocated %}
     <option value="{{ u.upn or u.oid }}">{{ u.display_name or u.upn or u.oid }}{% if u.guest %} (guest){% endif %}{% if not u.enabled %} (disabled){% endif %}</option>{% endfor %}
@@ -194,13 +215,13 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   {% for a in accounts %}
     <tr><td>{{ a.uid }}</td><td class="num">{{ a.uid_number }} / {{ a.gid_number or a.uid_number }}</td>
       <td>{{ a.display_name or '' }}{% if a.upn and not a.imported %}<br><span class="muted">{{ a.upn }}</span>{% endif %}</td>
-      <td class="st">{% if a.active %}<span class="pill active">active</span>{% elif a.locked_at %}<span class="pill locked">locked by admin</span>{% else %}<span class="pill inactive">{{ a.status }}</span>{% endif %}
+      <td class="st">{% if a.active %}<span class="pill active">active</span>{% if a.local %}<br><span class="muted small">local: no Entra identity</span>{% endif %}{% elif a.locked_at %}<span class="pill locked">locked by admin</span>{% else %}<span class="pill inactive">{{ a.status }}</span>{% endif %}
         {% if a.samba.get('locked') == '1' %}<span class="pill locked">locked out</span>{% endif %}
         {% if a.locked_at %}<br><span class="muted small">{{ a.locked_fmt }}{% if a.lock_reason %} · {{ a.lock_reason }}{% endif %}</span>{% endif %}</td>
       <td>{% if a.pw_set_fmt %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>{% elif a.unix_hash_enc %}<span class="muted">Unix password only</span>{% else %}<span class="muted">not set</span>{% endif %}
         {% if a.unix_hash_enc %}<br><span class="pill nis" title="crypt hash for NIS, {{ a.unix_via }}">NIS hash</span>{% endif %}</td>
       <td class="muted">{{ a.last_seen_fmt }}</td>
-      <td class="actions">{% if not a.imported %}
+      <td class="actions">{% if a.active or a.locked_at or a.samba.get('locked') == '1' %}
         {% if a.locked_at or a.samba.get('locked') == '1' %}
         <form method="post" action="{{ url_for('admin_unlock') }}">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
@@ -221,7 +242,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
             <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
             <button type="submit" class="danger">Unlink {{ a.uid }} from {{ a.upn or 'Entra' }}</button>
           </form>
-          <p class="muted">It goes back to POSIX accounts to link, inactive, keeping its numbers.{% if a.pw_hash or a.nt_hash_enc %} A password set since the link is removed.{% endif %}</p>
+          <p class="muted">It goes back to POSIX accounts to link, inactive, keeping its numbers.{% if a.changed_via in ('portal', 'admin') %} The password set since the link is removed.{% endif %}</p>
         </details>{% endif %}</td></tr>
   {% endfor %}</table>
   {% else %}<p class="muted">No accounts yet.</p>{% endif %}
@@ -346,8 +367,8 @@ def create_app(cfg, store=None, vlt=None):
                 >= cfg["password_policy"]["max_changes_per_hour"]:
             return render(error="Too many password changes in the last hour. Try again later.")
         unix = unixcrypt.for_new_password(cfg["shadow"], store.has_unix_hash(acct["uid"]), pw)
-        store.set_password(acct["tid"], acct["oid"], vlt.seal(nt_hash(pw)), hash_password(pw),
-                           via="portal", uid=acct["uid"], source=request.remote_addr,
+        store.set_password(acct["uid"], vlt.seal(nt_hash(pw)), hash_password(pw),
+                           via="portal", source=request.remote_addr,
                            unix_hash_enc=vlt.seal(unix) if unix else None)
         session["csrf"] = secrets.token_urlsafe(32)
         return redirect(url_for("index", done=1))
@@ -439,6 +460,38 @@ def create_app(cfg, store=None, vlt=None):
         return redirect(url_for("admin", tab="link",
                                 ok=f"Linked {r['uid']} (uid {r['uid_number']}) to {r['upn']}"))
 
+    @app.post("/admin/local")
+    def admin_local():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        ticked = set(request.form.getlist("local"))
+        on, off = [], []
+        try:
+            for uid in request.form.getlist("uids"):
+                if store.set_local(uid, uid in ticked, source=f"portal:{u['oid']}"):
+                    (on if uid in ticked else off).append(uid)
+        except ValueError as err:
+            return render_admin(error=f"Could not save: {err}", tab="link")
+        done = "; ".join(x for x in (on and f"active without Entra: {', '.join(on)}",
+                                     off and f"inactive until linked: {', '.join(off)}") if x)
+        return redirect(url_for("admin", tab="link", ok=f"Saved. {done}." if done else "Nothing changed."))
+
+    @app.post("/admin/delete")
+    def admin_delete():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        uids = request.form.getlist("uid")
+        if not uids:
+            return render_admin(error="Nothing deleted: tick the accounts to delete first.", tab="link")
+        try:
+            gone = store.delete_unlinked(uids, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Nothing deleted: {err}", tab="link")
+        return redirect(url_for("admin", tab="link",
+                                ok=f"Deleted {', '.join(gone)}. Their uid numbers are retired."))
+
     @app.post("/admin/lock")
     def admin_lock():
         u = require_admin()
@@ -473,7 +526,7 @@ def create_app(cfg, store=None, vlt=None):
             r = store.unlink(request.form.get("uid", ""), source=f"portal:{u['oid']}")
         except ValueError as err:
             return render_admin(error=f"Could not unlink: {err}", tab="directory")
-        note = {"held": " Its password imported from Samba is held for the next link.",
+        note = {"held": " Its imported password stays with it.",
                 "dropped": " The password set since the link was removed."}.get(r["password"], "")
         return redirect(url_for("admin", tab="link",
                                 ok=f"Unlinked {r['uid']} (uid {r['uid_number']}) from {r['upn']}.{note}"))

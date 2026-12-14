@@ -1,14 +1,21 @@
 """SQLite store.
 
   entra_users  - owned by the sync job: a mirror of what Entra says exists now.
-  mappings     - tid,oid -> POSIX identity. Created by *allocating* an Entra
-                 user. Never reused: uid/gid numbers stay reserved forever
-                 (see retired_ids) because files on disk reference them.
+  accounts     - every POSIX account, by username. One allocated for an Entra
+                 user, or imported from /etc/passwd, has an Entra identity
+                 (tid, oid) once linked; an imported one has none until then,
+                 and works only if an admin makes it local (active without
+                 Entra). Numbers are never reused: uid/gid numbers stay
+                 reserved forever (see retired_ids) because files on disk
+                 reference them.
+  passwords, samba_attrs, unix_hashes - by username, so any account can have
+                 them, linked or not.
 
 Directory semantics (Store.directory_rows):
-  every mapping is ALWAYS published (name service for ls -l, ACLs, quotas);
-  a mapping is ACTIVE (can log in, has Samba hash, user binds) only while it
-  is present + enabled in a fresh Entra snapshot.
+  every account is ALWAYS published (name service for ls -l, ACLs, quotas);
+  an account is ACTIVE (can log in, has its Samba hash, user binds) while it
+  is present + enabled in a fresh Entra snapshot, or while it is local; an
+  admin lock overrides both.
 """
 import json
 import os
@@ -19,16 +26,28 @@ import uuid
 from contextlib import contextmanager
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS mappings (
-    tid           TEXT NOT NULL,
-    oid           TEXT NOT NULL,
-    uid           TEXT NOT NULL UNIQUE,
+CREATE TABLE IF NOT EXISTS accounts (
+    uid           TEXT PRIMARY KEY,
     uid_number    INTEGER NOT NULL UNIQUE,
     gid_number    INTEGER,
     home          TEXT,
     shell         TEXT,
+    upg           INTEGER NOT NULL DEFAULT 1,   -- owns a user-private group
+    tid           TEXT,                         -- Entra identity; NULL: none (yet)
+    oid           TEXT,
+    last_upn      TEXT,                         -- last-known identity, kept after
+    last_display_name TEXT,                     -- the user leaves Entra
+    last_given_name TEXT,
+    last_surname  TEXT,
+    last_mail     TEXT,
+    last_seen     REAL,
+    legacy_gecos  TEXT,                         -- original GECOS if imported, else NULL
+    local         INTEGER NOT NULL DEFAULT 0,   -- no Entra identity, active anyway
+    locked_at     REAL,                         -- locked by an admin: when
+    lock_reason   TEXT,                         -- ... and why
+    source        TEXT,
     created_at    REAL NOT NULL,
-    PRIMARY KEY (tid, oid)
+    UNIQUE (tid, oid)
 );
 CREATE TABLE IF NOT EXISTS entra_users (
     tid           TEXT NOT NULL,
@@ -39,45 +58,36 @@ CREATE TABLE IF NOT EXISTS entra_users (
     surname       TEXT,
     mail          TEXT,
     enabled       INTEGER NOT NULL,
+    sam_account_name TEXT,                      -- onPremisesSamAccountName
+    user_type     TEXT,                         -- userType: Member or Guest
     PRIMARY KEY (tid, oid)
 );
+-- The account's password. nt_hash_enc is '' when only a PBKDF2 hash is known,
+-- pw_hash '' when only an NT hash is (imported from Samba: the first LDAP login
+-- with it adds the PBKDF2 hash).
 CREATE TABLE IF NOT EXISTS passwords (
-    tid           TEXT NOT NULL,
-    oid           TEXT NOT NULL,
+    uid           TEXT PRIMARY KEY,
     nt_hash_enc   TEXT NOT NULL,      -- Fernet-encrypted sambaNTPassword
     pw_hash       TEXT NOT NULL,      -- pbkdf2 for LDAP simple bind
     pwd_last_set  INTEGER NOT NULL,
-    changed_via   TEXT NOT NULL,
-    PRIMARY KEY (tid, oid)
+    changed_via   TEXT NOT NULL       -- portal, admin, pdbedit-import, shadow-import
 );
 -- Attributes Samba itself maintains (bad-password counters, lockout, logon times).
 CREATE TABLE IF NOT EXISTS samba_attrs (
-    tid TEXT NOT NULL, oid TEXT NOT NULL, attr TEXT NOT NULL, value TEXT NOT NULL,
-    PRIMARY KEY (tid, oid, attr)
-);
--- Accounts imported from /etc/passwd that are not yet linked to Entra.
-CREATE TABLE IF NOT EXISTS legacy_accounts (
-    uid TEXT PRIMARY KEY, uid_number INTEGER NOT NULL UNIQUE, gid_number INTEGER NOT NULL,
-    gecos TEXT, home TEXT, shell TEXT, source TEXT, imported_at REAL NOT NULL
-);
--- NT hashes imported (pdbedit/smbpasswd) for accounts not yet linked to Entra.
--- Moved into `passwords` when the account is linked.
-CREATE TABLE IF NOT EXISTS legacy_passwords (
-    uid TEXT PRIMARY KEY, nt_hash_enc TEXT NOT NULL, pwd_last_set INTEGER NOT NULL,
-    imported_at REAL NOT NULL
+    uid TEXT NOT NULL, attr TEXT NOT NULL, value TEXT NOT NULL,
+    PRIMARY KEY (uid, attr)
 );
 -- Groups imported from /etc/group (published as posixGroup).
 CREATE TABLE IF NOT EXISTS posix_groups (
     name TEXT PRIMARY KEY, gid_number INTEGER NOT NULL UNIQUE, members TEXT NOT NULL,
     source TEXT, imported_at REAL NOT NULL
 );
--- Numbers from deleted mappings: never handed out again.
+-- Numbers from deleted accounts: never handed out again.
 CREATE TABLE IF NOT EXISTS retired_ids (
     number INTEGER PRIMARY KEY, uid TEXT, tid TEXT, oid TEXT, retired_at REAL NOT NULL
 );
 -- crypt(3) hashes from /etc/shadow, kept only for the move from NIS (the
--- shadow settings). Keyed by username, so one follows its account through
--- link and unlink. source: shadow (imported), portal or admin (made when the
+-- shadow settings). source: shadow (imported), portal or admin (made when the
 -- password was set there).
 CREATE TABLE IF NOT EXISTS unix_hashes (
     uid TEXT PRIMARY KEY, hash_enc TEXT NOT NULL, last_change INTEGER NOT NULL, source TEXT NOT NULL
@@ -96,21 +106,12 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 """
 
-# Columns added after v1; applied to existing databases on open.
-MIGRATIONS = [
-    ("mappings", "upg", "INTEGER NOT NULL DEFAULT 1"),   # owns a user-private group
-    ("mappings", "last_upn", "TEXT"),                     # last-known identity, kept
-    ("mappings", "last_display_name", "TEXT"),            # after the user leaves Entra
-    ("mappings", "last_given_name", "TEXT"),
-    ("mappings", "last_surname", "TEXT"),
-    ("mappings", "last_mail", "TEXT"),
-    ("mappings", "last_seen", "REAL"),
-    ("mappings", "legacy_gecos", "TEXT"),                 # original GECOS if imported
-    ("entra_users", "sam_account_name", "TEXT"),          # onPremisesSamAccountName
-    ("entra_users", "user_type", "TEXT"),                 # userType: Member or Guest
-    ("mappings", "locked_at", "REAL"),                    # locked by an admin: when
-    ("mappings", "lock_reason", "TEXT"),                  # ... and why
-]
+# Columns added after this schema; applied to existing databases on open.
+MIGRATIONS = []
+
+# Passwords that belong to the account itself, not to whoever it is linked to:
+# unlink keeps them.
+OWN_PASSWORD_VIA = ("pdbedit-import", "shadow-import")
 
 UID_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 
@@ -162,6 +163,9 @@ class Store:
                     if "locked" not in str(e) or attempt == 99:
                         raise
                     time.sleep(0.1)
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mappings'").fetchone():
+                raise RuntimeError(f"{path} was made by entra-ldap 1.1 or earlier, which this version "
+                                   "can't read: move it aside and import again")
             c.executescript(SCHEMA)
             c.execute("BEGIN IMMEDIATE")
             for table, col, decl in MIGRATIONS:
@@ -194,16 +198,21 @@ class Store:
         """Lowest n in [lo,hi] unused as ANY uidNumber, gidNumber or retired id,
         so the user-private group can share the number (uid == gid)."""
         used = set(reserved)
-        for (a, b) in c.execute("SELECT uid_number, gid_number FROM mappings"):
+        for (a, b) in c.execute("SELECT uid_number, gid_number FROM accounts"):
             used.update(x for x in (a, b) if x is not None)
         used.update(r[0] for r in c.execute("SELECT number FROM retired_ids"))
-        for (a, b) in c.execute("SELECT uid_number, gid_number FROM legacy_accounts"):
-            used.update((a, b))
         used.update(r[0] for r in c.execute("SELECT gid_number FROM posix_groups"))
         for n in range(lo, hi + 1):
             if n not in used:
                 return n
         raise RuntimeError(f"id range {lo}-{hi} exhausted")
+
+    @staticmethod
+    def _account(c, uid):
+        r = c.execute("SELECT * FROM accounts WHERE uid=?", (uid,)).fetchone()
+        if not r:
+            raise ValueError(f"no account {uid!r}")
+        return r
 
     def allocate(self, tid, oid, uid=None, id_range=(1001, 59999), reserved=(),
                  home=None, shell=None, source=None):
@@ -213,19 +222,20 @@ class Store:
             e = c.execute("SELECT * FROM entra_users WHERE tid=? AND oid=?", (tid, oid)).fetchone()
             if not e:
                 raise ValueError("user is not in the latest Entra snapshot (run a sync?)")
-            if c.execute("SELECT 1 FROM mappings WHERE tid=? AND oid=?", (tid, oid)).fetchone():
+            if c.execute("SELECT 1 FROM accounts WHERE tid=? AND oid=?", (tid, oid)).fetchone():
                 raise ValueError("user is already allocated")
             uid = uid or suggest_username(e["upn"], e["display_name"])
             if not UID_RE.match(uid):
                 raise ValueError(f"invalid POSIX username: {uid!r}")
             self._check_name_free(c, uid)
             n = self._next_free_id(c, *id_range, reserved=reserved)
-            c.execute("""INSERT INTO mappings (tid, oid, uid, uid_number, gid_number, home, shell,
-                           created_at, upg, last_upn, last_display_name, last_given_name,
-                           last_surname, last_mail, last_seen)
-                         VALUES (?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)""",
-                      (tid, oid, uid, n, n, home, shell, time.time(), e["upn"], e["display_name"],
-                       e["given_name"], e["surname"], e["mail"], time.time()))
+            now = time.time()
+            c.execute("""INSERT INTO accounts (uid, uid_number, gid_number, home, shell, upg, tid, oid,
+                           last_upn, last_display_name, last_given_name, last_surname, last_mail,
+                           last_seen, source, created_at)
+                         VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?)""",
+                      (uid, n, n, home, shell, tid, oid, e["upn"], e["display_name"],
+                       e["given_name"], e["surname"], e["mail"], now, source, now))
             self._audit(c, tid, oid, uid, "allocated", source, f"uidNumber={n} gidNumber={n}")
             self._bump(c)
         return {"uid": uid, "uid_number": n, "gid_number": n}
@@ -244,52 +254,78 @@ class Store:
             e = c.execute("SELECT * FROM entra_users WHERE tid=? AND oid=?", (tid, oid)).fetchone()
             if not e and not force:
                 raise ValueError("user is not in the latest Entra snapshot (use --force to adopt anyway)")
+            if c.execute("SELECT 1 FROM accounts WHERE tid=? AND oid=?", (tid, oid)).fetchone():
+                raise ValueError("user is already mapped")
             if uid_number is None:
                 uid_number = self._next_free_id(c, *uid_range, reserved=reserved)
             upg = 0 if gid_number is not None else 1
             if gid_number is None:
                 gid_number = uid_number
             self._check_name_free(c, uid)
-            clash = c.execute("SELECT uid FROM mappings WHERE uid_number=? OR (upg=1 AND gid_number=?)",
-                              (uid_number, uid_number if upg else -1)).fetchone() \
-                or c.execute("SELECT uid FROM legacy_accounts WHERE uid_number=?", (uid_number,)).fetchone()
+            clash = c.execute("SELECT uid FROM accounts WHERE uid_number=? OR (upg=1 AND gid_number=?)",
+                              (uid_number, uid_number if upg else -1)).fetchone()
             if clash or c.execute("SELECT 1 FROM retired_ids WHERE number=?", (uid_number,)).fetchone():
                 raise ValueError(f"number {uid_number} is already used or retired")
             ident = (e["upn"], e["display_name"], e["given_name"], e["surname"], e["mail"], time.time()) \
                 if e else (None, None, None, None, None, None)
-            c.execute("""INSERT INTO mappings (tid, oid, uid, uid_number, gid_number, home, shell,
-                           created_at, upg, last_upn, last_display_name, last_given_name,
-                           last_surname, last_mail, last_seen)
-                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                      (tid, oid, uid, uid_number, gid_number, home, shell, time.time(), upg, *ident))
+            c.execute("""INSERT INTO accounts (uid, uid_number, gid_number, home, shell, upg, tid, oid,
+                           last_upn, last_display_name, last_given_name, last_surname, last_mail,
+                           last_seen, source, created_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                      (uid, uid_number, gid_number, home, shell, upg, tid, oid, *ident, source, time.time()))
             self._audit(c, tid, oid, uid, "mapped", source,
                         f"uidNumber={uid_number} gidNumber={gid_number} force={force}")
             self._bump(c)
         return uid_number
 
     def remove_mapping(self, tid=None, oid=None, uid=None, source="cli"):
-        """Delete a mapping. Its numbers are retired, never re-issued."""
+        """Delete an account. Its numbers are retired, never re-issued."""
         with self._conn() as c:
             if uid:
-                r = c.execute("SELECT * FROM mappings WHERE uid=?", (uid,)).fetchone()
+                r = c.execute("SELECT * FROM accounts WHERE uid=?", (uid,)).fetchone()
             else:
-                r = c.execute("SELECT * FROM mappings WHERE tid=? AND oid=?",
+                r = c.execute("SELECT * FROM accounts WHERE tid=? AND oid=?",
                               (norm_guid(tid), norm_guid(oid))).fetchone()
             if not r:
                 return 0
             for n in {r["uid_number"], r["gid_number"] if r["upg"] else None} - {None}:
                 c.execute("INSERT OR IGNORE INTO retired_ids VALUES (?,?,?,?,?)",
                           (n, r["uid"], r["tid"], r["oid"], time.time()))
-            c.execute("DELETE FROM mappings WHERE tid=? AND oid=?", (r["tid"], r["oid"]))
-            c.execute("DELETE FROM passwords WHERE tid=? AND oid=?", (r["tid"], r["oid"]))
-            c.execute("DELETE FROM unix_hashes WHERE uid=?", (r["uid"],))
+            for t in ("accounts", "passwords", "samba_attrs", "unix_hashes"):
+                c.execute(f"DELETE FROM {t} WHERE uid=?", (r["uid"],))
             self._audit(c, r["tid"], r["oid"], r["uid"], "unmapped", source,
                         f"retired {r['uid_number']}")
             self._bump(c)
             return 1
 
+    def delete_unlinked(self, uids, source="cli"):
+        """Delete imported accounts that have no Entra identity, with their
+        passwords. Their uid numbers are retired, as for any deleted account,
+        so they are never handed out again. All or nothing: a linked or
+        unknown name raises ValueError and nothing is deleted."""
+        uids = list(dict.fromkeys(uids))
+        with self._conn() as c:
+            rows = []
+            for uid in uids:
+                r = c.execute("SELECT * FROM accounts WHERE uid=?", (uid,)).fetchone()
+                if not r:
+                    raise ValueError(f"no account {uid!r}")
+                if r["tid"] is not None:
+                    raise ValueError(f"{uid!r} is linked to Entra: unlink it first, or use `map rm`")
+                rows.append(r)
+            for r in rows:
+                for n in {r["uid_number"], r["gid_number"] if r["upg"] else None} - {None}:
+                    c.execute("INSERT OR IGNORE INTO retired_ids VALUES (?,?,?,?,?)",
+                              (n, r["uid"], None, None, time.time()))
+                for t in ("accounts", "passwords", "samba_attrs", "unix_hashes"):
+                    c.execute(f"DELETE FROM {t} WHERE uid=?", (r["uid"],))
+                self._audit(c, None, None, r["uid"], "deleted", source, f"retired {r['uid_number']}")
+            if rows:
+                self._bump(c)
+        return [r["uid"] for r in rows]
+
     def unallocated(self, tenants, guests=None):
-        """Entra users (from the latest snapshot) that have no mapping yet.
+        """Entra users (from the latest snapshot) that have no account yet.
 
         Each has `guest`: true for a B2B guest. guests=True or False keeps
         only guests or only members of the tenant; None keeps both.
@@ -297,8 +333,8 @@ class Store:
         if not tenants:
             return []
         q = f"""SELECT e.* FROM entra_users e
-                LEFT JOIN mappings m ON m.tid=e.tid AND m.oid=e.oid
-                WHERE m.oid IS NULL AND e.tid IN ({",".join("?" * len(tenants))})
+                LEFT JOIN accounts a ON a.tid=e.tid AND a.oid=e.oid
+                WHERE a.uid IS NULL AND e.tid IN ({",".join("?" * len(tenants))})
                 ORDER BY e.enabled DESC, lower(coalesce(e.display_name, e.upn))"""
         with self._conn() as c:
             rows = [dict(r) for r in c.execute(q, list(tenants))]
@@ -307,14 +343,16 @@ class Store:
         return rows if guests is None else [r for r in rows if r["guest"] == guests]
 
     def list_mappings(self):
+        """Accounts with an Entra identity."""
         with self._conn() as c:
             return [dict(r) for r in c.execute("""
-                SELECT m.*, e.enabled, (e.oid IS NOT NULL) AS in_entra,
-                       (p.oid IS NOT NULL) AS has_password
-                FROM mappings m LEFT JOIN entra_users e
-                  ON e.tid = m.tid AND e.oid = m.oid
-                LEFT JOIN passwords p ON p.tid = m.tid AND p.oid = m.oid
-                ORDER BY m.uid_number""")]
+                SELECT a.*, e.enabled, (e.oid IS NOT NULL) AS in_entra,
+                       (p.uid IS NOT NULL) AS has_password
+                FROM accounts a LEFT JOIN entra_users e
+                  ON e.tid = a.tid AND e.oid = a.oid
+                LEFT JOIN passwords p ON p.uid = a.uid
+                WHERE a.tid IS NOT NULL
+                ORDER BY a.uid_number""")]
 
     # ---- Entra snapshot (sync side) --------------------------------------
     def replace_entra_snapshot(self, tid, users):
@@ -332,12 +370,12 @@ class Store:
                   u.get("mail"), 1 if u.get("accountEnabled", True) else 0,
                   u.get("onPremisesSamAccountName"), u.get("userType"))
                  for u in users])
-            c.execute("""UPDATE mappings SET
+            c.execute("""UPDATE accounts SET
                            last_upn = e.upn, last_display_name = e.display_name,
                            last_given_name = e.given_name, last_surname = e.surname,
                            last_mail = e.mail, last_seen = ?
                          FROM entra_users e
-                         WHERE e.tid = mappings.tid AND e.oid = mappings.oid AND mappings.tid = ?""",
+                         WHERE e.tid = accounts.tid AND e.oid = accounts.oid AND accounts.tid = ?""",
                       (now, tid))
             c.execute("""INSERT INTO sync_state VALUES (?,?,?,NULL,?)
                          ON CONFLICT(tid) DO UPDATE SET last_success=excluded.last_success,
@@ -360,10 +398,10 @@ class Store:
 
     # ---- what LDAP publishes ------------------------------------------------
     def directory_rows(self, tenants, max_staleness, require_enabled=True):
-        """ALL mappings, each with an `active` flag and a `status` string.
+        """ALL accounts, each with an `active` flag and a `status` string.
 
-        Active = present in a fresh Entra snapshot (and enabled). Inactive
-        accounts are still published so uid/gid numbers keep resolving.
+        Active = present in a fresh Entra snapshot (and enabled), or local.
+        Inactive accounts are still published so uid/gid numbers keep resolving.
         """
         states = self.sync_states()
         now = time.time()
@@ -372,41 +410,30 @@ class Store:
                  and now - states[t]["last_success"] <= max_staleness}
         with self._conn() as c:
             rows = [dict(r) for r in c.execute("""
-                SELECT m.*, (e.oid IS NOT NULL) AS in_entra, e.enabled AS entra_enabled,
-                       coalesce(e.upn, m.last_upn) AS upn,
-                       coalesce(e.display_name, m.last_display_name) AS display_name,
-                       coalesce(e.given_name, m.last_given_name) AS given_name,
-                       coalesce(e.surname, m.last_surname) AS surname,
-                       coalesce(e.mail, m.last_mail) AS mail,
+                SELECT a.*, (e.oid IS NOT NULL) AS in_entra, e.enabled AS entra_enabled,
+                       coalesce(e.upn, a.last_upn) AS upn,
+                       coalesce(e.display_name, a.last_display_name) AS display_name,
+                       coalesce(e.given_name, a.last_given_name) AS given_name,
+                       coalesce(e.surname, a.last_surname) AS surname,
+                       coalesce(e.mail, a.last_mail) AS mail,
                        p.nt_hash_enc, p.pw_hash, p.pwd_last_set, p.changed_via,
                        u.hash_enc AS unix_hash_enc, u.last_change AS unix_last_change, u.source AS unix_source,
                        (SELECT json_group_object(attr, value) FROM samba_attrs s
-                         WHERE s.tid=m.tid AND s.oid=m.oid) AS samba_json
-                FROM mappings m
-                LEFT JOIN entra_users e ON e.tid=m.tid AND e.oid=m.oid
-                LEFT JOIN passwords p ON p.tid=m.tid AND p.oid=m.oid
-                LEFT JOIN unix_hashes u ON u.uid=m.uid
-                ORDER BY m.uid_number""")]
-        with self._conn() as c:
-            legacy = [dict(r) for r in c.execute("SELECT * FROM legacy_accounts")]
-            unix = {r["uid"]: r for r in c.execute("SELECT * FROM unix_hashes")}
-        for la in legacy:
-            rows.append({"tid": None, "oid": None, "uid": la["uid"], "uid_number": la["uid_number"],
-                         "gid_number": la["gid_number"], "home": la["home"], "shell": la["shell"],
-                         "upg": 0, "legacy_gecos": la["gecos"], "upn": None, "mail": None,
-                         "display_name": la["gecos"].split(",")[0].strip() or None,
-                         "given_name": None, "surname": None, "nt_hash_enc": None, "pw_hash": None,
-                         "pwd_last_set": None, "changed_via": None, "samba_json": None, "last_seen": None, "imported": True,
-                         "unix_hash_enc": unix[la["uid"]]["hash_enc"] if la["uid"] in unix else None,
-                         "unix_last_change": unix[la["uid"]]["last_change"] if la["uid"] in unix else None,
-                         "unix_source": unix[la["uid"]]["source"] if la["uid"] in unix else None})
-        rows.sort(key=lambda r: r["uid_number"])
+                         WHERE s.uid=a.uid) AS samba_json
+                FROM accounts a
+                LEFT JOIN entra_users e ON e.tid=a.tid AND e.oid=a.oid
+                LEFT JOIN passwords p ON p.uid=a.uid
+                LEFT JOIN unix_hashes u ON u.uid=a.uid
+                ORDER BY a.uid_number""")]
         for r in rows:
             r["samba"] = json.loads(r.pop("samba_json") or "{}")
-            if r.get("imported"):
-                r["status"] = "not linked to Entra"
-            elif r.get("locked_at"):
+            r["imported"] = r["tid"] is None  # no Entra identity (yet)
+            if r["imported"] and not r["display_name"]:
+                r["display_name"] = (r["legacy_gecos"] or "").split(",")[0].strip() or None
+            if r["locked_at"]:
                 r["status"] = "locked by admin"
+            elif r["imported"]:
+                r["status"] = "local account" if r["local"] else "not linked to Entra"
             elif r["tid"] not in tenants:
                 r["status"] = "tenant not configured"
             elif r["tid"] not in fresh:
@@ -417,7 +444,7 @@ class Store:
                 r["status"] = "disabled in Entra"
             else:
                 r["status"] = "active"
-            r["active"] = r["status"] == "active"
+            r["active"] = r["status"] in ("active", "local account")
         return rows
 
     def find_active(self, tenants, max_staleness, require_enabled=True, *, tid=None, oid=None, uid=None):
@@ -430,8 +457,7 @@ class Store:
     @staticmethod
     def _check_name_free(c, name):
         """A new user's name also becomes its private group's name."""
-        for table, col, what in (("mappings", "uid", "user"), ("legacy_accounts", "uid", "imported user"),
-                                 ("posix_groups", "name", "group")):
+        for table, col, what in (("accounts", "uid", "user"), ("posix_groups", "name", "group")):
             if c.execute(f"SELECT 1 FROM {table} WHERE {col}=?", (name,)).fetchone():
                 raise ValueError(f"name {name!r} is already used by an existing {what}")
 
@@ -452,29 +478,26 @@ class Store:
                 if not (min_id <= n <= max_id) or u["uid"] in exclude:
                     report["skipped"].append((u["uid"], f"uid {n} outside {min_id}-{max_id} or excluded"))
                     continue
-                old = c.execute("SELECT * FROM legacy_accounts WHERE uid=?", (u["uid"],)).fetchone()
-                if old and old["uid_number"] == n:
-                    report["skipped"].append((u["uid"], "already imported"))
+                old = c.execute("SELECT uid, uid_number, tid FROM accounts WHERE uid=? OR uid_number=?",
+                                (u["uid"], n)).fetchone()
+                if old and old["uid"] == u["uid"] and old["uid_number"] == n:
+                    report["skipped"].append((u["uid"], "already imported and linked" if old["tid"]
+                                              else "already imported"))
                     continue
-                m = c.execute("SELECT uid, uid_number FROM mappings WHERE uid=? OR uid_number=?",
-                              (u["uid"], n)).fetchone()
-                if m and m["uid"] == u["uid"] and m["uid_number"] == n:
-                    report["skipped"].append((u["uid"], "already imported and linked"))
-                    continue
-                clash = m or old or c.execute("SELECT uid FROM legacy_accounts WHERE uid_number=?", (n,)).fetchone()
-                if clash:
-                    report["skipped"].append((u["uid"], f"CONFLICT with existing account {clash['uid']!r}"))
+                if old:
+                    report["skipped"].append((u["uid"], f"CONFLICT with existing account {old['uid']!r}"))
                     continue
                 if c.execute("SELECT 1 FROM retired_ids WHERE number=?", (n,)).fetchone():
                     report["skipped"].append((u["uid"], f"CONFLICT: uid {n} was retired"))
                     continue
-                g = c.execute("SELECT uid FROM mappings WHERE upg=1 AND gid_number=?", (u["gid_number"],)).fetchone()
+                g = c.execute("SELECT uid FROM accounts WHERE upg=1 AND gid_number=?", (u["gid_number"],)).fetchone()
                 if g:
                     report["skipped"].append((u["uid"], f"CONFLICT: gid {u['gid_number']} is {g['uid']}'s private group"))
                     continue
                 if not dry_run:
-                    c.execute("INSERT INTO legacy_accounts VALUES (?,?,?,?,?,?,?,?)",
-                              (u["uid"], n, u["gid_number"], u["gecos"], u["home"], u["shell"], source, now))
+                    c.execute("""INSERT INTO accounts (uid, uid_number, gid_number, home, shell, upg,
+                                   legacy_gecos, source, created_at) VALUES (?,?,?,?,?,0,?,?,?)""",
+                              (u["uid"], n, u["gid_number"], u["home"], u["shell"], u["gecos"] or "", source, now))
                     self._audit(c, None, None, u["uid"], "imported", source, f"uid={n} gid={u['gid_number']}")
                 report["users"].append(u)
 
@@ -493,7 +516,7 @@ class Store:
                     else:
                         report["skipped"].append((f"group {g['name']}", f"CONFLICT with group {old['name']!r}"))
                     continue
-                upg = c.execute("SELECT uid FROM mappings WHERE upg=1 AND (gid_number=? OR uid=?)",
+                upg = c.execute("SELECT uid FROM accounts WHERE upg=1 AND (gid_number=? OR uid=?)",
                                 (n, g["name"])).fetchone()
                 if upg:
                     report["skipped"].append((f"group {g['name']}", f"CONFLICT with {upg['uid']}'s private group"))
@@ -510,12 +533,14 @@ class Store:
     # ---- pdbedit / smbpasswd import -------------------------------------------
     def import_smbpasswd(self, entries, seal, overwrite=False, include_disabled=False,
                          ignore_uid_mismatch=False, source="smbpasswd", dry_run=False):
-        """Import NT hashes for accounts already in the directory (linked or imported).
+        """Import NT hashes for accounts already in the directory, linked or not.
 
         `seal` encrypts a hash for storage. A password the user has since set
         in the portal is kept unless overwrite=True. pw_hash is left empty:
         the first successful LDAP bind verifies against the NT hash and then
-        stores a PBKDF2 hash.
+        stores a PBKDF2 hash. The hash is stored either way; it is published
+        while the account is active (linked, or local), so the report puts
+        accounts with no Entra identity that aren't local apart.
         """
         rep = {"imported": [], "pending_link": [], "skipped": []}
         now = time.time()
@@ -531,9 +556,7 @@ class Store:
                 if "D" in e["flags"] and not include_disabled:
                     rep["skipped"].append((name, "disabled in old Samba (use --include-disabled)"))
                     continue
-                m = c.execute("SELECT * FROM mappings WHERE uid=?", (name,)).fetchone()
-                la = None if m else c.execute("SELECT * FROM legacy_accounts WHERE uid=?", (name,)).fetchone()
-                acct = m or la
+                acct = c.execute("SELECT * FROM accounts WHERE uid=?", (name,)).fetchone()
                 if not acct:
                     rep["skipped"].append((name, "unknown user (import /etc/passwd first)"))
                     continue
@@ -541,29 +564,16 @@ class Store:
                     rep["skipped"].append((name, f"CONFLICT: dump uid {e['uid_number']} != directory uid "
                                                  f"{acct['uid_number']} (different person?)"))
                     continue
-                lct = e["pwd_last_set"] or int(now)
-                if m:
-                    cur = c.execute("SELECT changed_via FROM passwords WHERE tid=? AND oid=?",
-                                    (m["tid"], m["oid"])).fetchone()
-                    if cur and cur["changed_via"] != "pdbedit-import" and not overwrite:
-                        rep["skipped"].append((name, f"already has a password set via {cur['changed_via']}"))
-                        continue
-                    if not dry_run:
-                        c.execute("""INSERT INTO passwords VALUES (?,?,?,?,?,?)
-                                     ON CONFLICT(tid,oid) DO UPDATE SET nt_hash_enc=excluded.nt_hash_enc,
-                                       pw_hash='', pwd_last_set=excluded.pwd_last_set,
-                                       changed_via=excluded.changed_via""",
-                                  (m["tid"], m["oid"], seal(e["nt_hash"]), "", lct, "pdbedit-import"))
-                        self._audit(c, m["tid"], m["oid"], name, "password_imported", source, None)
-                    rep["imported"].append(name)
-                else:
-                    if not dry_run:
-                        c.execute("""INSERT INTO legacy_passwords VALUES (?,?,?,?)
-                                     ON CONFLICT(uid) DO UPDATE SET nt_hash_enc=excluded.nt_hash_enc,
-                                       pwd_last_set=excluded.pwd_last_set, imported_at=excluded.imported_at""",
-                                  (name, seal(e["nt_hash"]), lct, now))
-                        self._audit(c, None, None, name, "password_imported", source, "pending link")
-                    rep["pending_link"].append(name)
+                cur = c.execute("SELECT changed_via FROM passwords WHERE uid=?", (name,)).fetchone()
+                if cur and cur["changed_via"] not in OWN_PASSWORD_VIA and not overwrite:
+                    rep["skipped"].append((name, f"already has a password set via {cur['changed_via']}"))
+                    continue
+                if not dry_run:
+                    c.execute("INSERT OR REPLACE INTO passwords VALUES (?,?,?,?,?)",
+                              (name, seal(e["nt_hash"]), "", e["pwd_last_set"] or int(now), "pdbedit-import"))
+                    self._audit(c, acct["tid"], acct["oid"], name, "password_imported", source, None)
+                held = acct["tid"] is None and not acct["local"]
+                rep["pending_link" if held else "imported"].append(name)
             if not dry_run:
                 self._bump(c)
         return rep
@@ -591,14 +601,13 @@ class Store:
                 if not usable(h):
                     rep["skipped"].append((name, "not a hash libcrypt can check"))
                     continue
-                m = c.execute("SELECT * FROM mappings WHERE uid=?", (name,)).fetchone()
-                if not m and not c.execute("SELECT 1 FROM legacy_accounts WHERE uid=?", (name,)).fetchone():
+                m = c.execute("SELECT * FROM accounts WHERE uid=?", (name,)).fetchone()
+                if not m:
                     rep["skipped"].append((name, "unknown user (import /etc/passwd first)"))
                     continue
                 if not overwrite:
                     cur = c.execute("SELECT source FROM unix_hashes WHERE uid=?", (name,)).fetchone()
-                    p = m and c.execute("SELECT changed_via FROM passwords WHERE tid=? AND oid=?",
-                                        (m["tid"], m["oid"])).fetchone()
+                    p = c.execute("SELECT changed_via FROM passwords WHERE uid=?", (name,)).fetchone()
                     newer = (cur and cur["source"] != "shadow" and cur["source"]) or \
                             (p and p["changed_via"] in ("portal", "admin") and p["changed_via"])
                     if newer:
@@ -607,7 +616,7 @@ class Store:
                 if not dry_run:
                     c.execute("INSERT OR REPLACE INTO unix_hashes VALUES (?,?,?,?)",
                               (name, seal(h), int(e.get("last_change") or now), "shadow"))
-                    self._audit(c, m["tid"] if m else None, m["oid"] if m else None, name,
+                    self._audit(c, m["tid"], m["oid"], name,
                                 "unix_hash_imported", source, h.split("$")[1] if h.startswith("$") else "des")
                 rep["imported"].append(name)
             if not dry_run:
@@ -626,29 +635,33 @@ class Store:
             self._bump(c)
         return n
 
-    def learn_password(self, tid, oid, pw_hash, nt_hash_enc, pwd_last_set, via):
+    def learn_password(self, uid, pw_hash, nt_hash_enc, pwd_last_set, via):
         """After a login checked against an imported hash: keep the password as the
         gateway's own. Adds the PBKDF2 hash, and the NT hash if there is none yet."""
         with self._conn() as c:
-            n = c.execute("""INSERT INTO passwords VALUES (?,?,?,?,?,?)
-                             ON CONFLICT(tid,oid) DO UPDATE SET pw_hash=excluded.pw_hash
+            n = c.execute("""INSERT INTO passwords VALUES (?,?,?,?,?)
+                             ON CONFLICT(uid) DO UPDATE SET pw_hash=excluded.pw_hash
                              WHERE passwords.pw_hash=''""",
-                          (tid, oid, nt_hash_enc, pw_hash, int(pwd_last_set or time.time()), via)).rowcount
+                          (uid, nt_hash_enc, pw_hash, int(pwd_last_set or time.time()), via)).rowcount
             if n:
-                self._audit(c, tid, oid, None, "password_learned", "ldap-bind", via)
+                a = self._account(c, uid)
+                self._audit(c, a["tid"], a["oid"], uid, "password_learned", "ldap-bind", via)
                 self._bump(c)
 
-    def set_bind_hash_if_empty(self, tid, oid, pw_hash):
+    def set_bind_hash_if_empty(self, uid, pw_hash):
         """After an NT-hash-verified bind, add a PBKDF2 hash (transparent upgrade)."""
         with self._conn() as c:
-            n = c.execute("UPDATE passwords SET pw_hash=? WHERE tid=? AND oid=? AND pw_hash=''",
-                          (pw_hash, tid, oid)).rowcount
+            n = c.execute("UPDATE passwords SET pw_hash=? WHERE uid=? AND pw_hash=''",
+                          (pw_hash, uid)).rowcount
             if n:
                 self._bump(c)
 
     def legacy_accounts(self):
+        """Accounts with no Entra identity: imported, and not linked (yet).
+        `local` is true for those an admin has made active without Entra."""
         with self._conn() as c:
-            return [dict(r) for r in c.execute("SELECT * FROM legacy_accounts ORDER BY uid_number")]
+            return [dict(r) | {"gecos": r["legacy_gecos"] or ""} for r in c.execute(
+                "SELECT * FROM accounts WHERE tid IS NULL ORDER BY uid_number")]
 
     def posix_groups(self):
         with self._conn() as c:
@@ -657,39 +670,46 @@ class Store:
             r["members"] = json.loads(r["members"])
         return rows
 
+    def set_local(self, uid, local, source=None):
+        """Make an account with no Entra identity active anyway (local=True), or
+        not. Its password, if it has one (imported from Samba, from /etc/shadow,
+        or set by an admin), works while it is. Returns False if unchanged."""
+        with self._conn() as c:
+            a = self._account(c, uid)
+            if a["tid"] is not None:
+                raise ValueError(f"{uid!r} is linked to Entra: Entra decides whether it is active")
+            if bool(a["local"]) == bool(local):
+                return False
+            c.execute("UPDATE accounts SET local=? WHERE uid=?", (1 if local else 0, uid))
+            self._audit(c, None, None, uid, "made_local" if local else "local_ended", source, None)
+            self._bump(c)
+        return True
+
     def link(self, uid, tid, oid, source=None):
-        """Attach an imported account to an Entra identity, keeping its numbers."""
+        """Attach an account with no Entra identity to one, keeping its numbers.
+        From then on Entra decides whether it is active (local is cleared)."""
         tid, oid = norm_guid(tid), norm_guid(oid)
         with self._conn() as c:
-            la = c.execute("SELECT * FROM legacy_accounts WHERE uid=?", (uid,)).fetchone()
-            if not la:
+            a = c.execute("SELECT * FROM accounts WHERE uid=? AND tid IS NULL", (uid,)).fetchone()
+            if not a:
                 raise ValueError(f"no unlinked imported account {uid!r}")
             e = c.execute("SELECT * FROM entra_users WHERE tid=? AND oid=?", (tid, oid)).fetchone()
             if not e:
                 raise ValueError("that Entra user is not in the latest snapshot")
-            m = c.execute("SELECT uid FROM mappings WHERE tid=? AND oid=?", (tid, oid)).fetchone()
+            m = c.execute("SELECT uid FROM accounts WHERE tid=? AND oid=?", (tid, oid)).fetchone()
             if m:
                 raise ValueError(f"that Entra user is already mapped to {m['uid']!r}")
             # The imported primary group stays in posix_groups (or is just a number);
             # the linked user does not get a second, private group.
-            c.execute("""INSERT INTO mappings (tid, oid, uid, uid_number, gid_number, home, shell,
-                           created_at, upg, last_upn, last_display_name, last_given_name,
-                           last_surname, last_mail, last_seen, legacy_gecos)
-                         VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,?)""",
-                      (tid, oid, la["uid"], la["uid_number"], la["gid_number"], la["home"], la["shell"],
-                       time.time(), e["upn"], e["display_name"], e["given_name"], e["surname"],
-                       e["mail"], time.time(), la["gecos"]))
-            c.execute("DELETE FROM legacy_accounts WHERE uid=?", (uid,))
-            lp = c.execute("SELECT * FROM legacy_passwords WHERE uid=?", (uid,)).fetchone()
-            if lp:  # imported NT hash becomes the live Samba password
-                c.execute("""INSERT INTO passwords VALUES (?,?,?,?,?,?)
-                             ON CONFLICT(tid,oid) DO NOTHING""",
-                          (tid, oid, lp["nt_hash_enc"], "", lp["pwd_last_set"], "pdbedit-import"))
-                c.execute("DELETE FROM legacy_passwords WHERE uid=?", (uid,))
-            self._audit(c, tid, oid, uid, "linked", source, f"upn={e['upn']} uid={la['uid_number']}"
-                        + (" +imported NT hash" if lp else ""))
+            c.execute("""UPDATE accounts SET tid=?, oid=?, local=0, last_upn=?, last_display_name=?,
+                           last_given_name=?, last_surname=?, last_mail=?, last_seen=? WHERE uid=?""",
+                      (tid, oid, e["upn"], e["display_name"], e["given_name"], e["surname"], e["mail"],
+                       time.time(), uid))
+            pw = c.execute("SELECT changed_via FROM passwords WHERE uid=?", (uid,)).fetchone()
+            self._audit(c, tid, oid, uid, "linked", source, f"upn={e['upn']} uid={a['uid_number']}"
+                        + (f" +password ({pw['changed_via']})" if pw else ""))
             self._bump(c)
-        return {"uid": uid, "uid_number": la["uid_number"], "gid_number": la["gid_number"], "upn": e["upn"]}
+        return {"uid": uid, "uid_number": a["uid_number"], "gid_number": a["gid_number"], "upn": e["upn"]}
 
     def lock(self, uid, reason=None, source=None):
         """Lock an account: it stops working everywhere, like one disabled in Entra.
@@ -699,40 +719,35 @@ class Store:
         The user can't undo it, unlike a lockout after failed logins.
         """
         with self._conn() as c:
-            m = c.execute("SELECT * FROM mappings WHERE uid=?", (uid,)).fetchone()
-            if not m:
-                raise ValueError(f"no account {uid!r} is linked to Entra")
-            if m["locked_at"]:
+            a = self._account(c, uid)
+            if a["locked_at"]:
                 raise ValueError(f"{uid!r} is already locked")
             reason = (reason or "").strip()[:200] or None
-            c.execute("UPDATE mappings SET locked_at=?, lock_reason=? WHERE uid=?", (time.time(), reason, uid))
-            self._audit(c, m["tid"], m["oid"], uid, "admin_locked", source, reason)
+            c.execute("UPDATE accounts SET locked_at=?, lock_reason=? WHERE uid=?", (time.time(), reason, uid))
+            self._audit(c, a["tid"], a["oid"], uid, "admin_locked", source, reason)
             self._bump(c)
 
     def is_locked(self, tid, oid):
         """True if an admin has locked the account mapped to this Entra user."""
         with self._conn() as c:
-            r = c.execute("SELECT locked_at FROM mappings WHERE tid=? AND oid=?",
+            r = c.execute("SELECT locked_at FROM accounts WHERE tid=? AND oid=?",
                           (norm_guid(tid), norm_guid(oid))).fetchone()
         return bool(r and r["locked_at"])
 
     def unlock(self, uid, source=None):
         """Clear an admin lock and a lockout after failed logins. Returns what was cleared."""
         with self._conn() as c:
-            m = c.execute("SELECT * FROM mappings WHERE uid=?", (uid,)).fetchone()
-            if not m:
-                raise ValueError(f"no account {uid!r} is linked to Entra")
+            a = self._account(c, uid)
             cleared = []
-            if m["locked_at"]:
-                c.execute("UPDATE mappings SET locked_at=NULL, lock_reason=NULL WHERE uid=?", (uid,))
-                self._audit(c, m["tid"], m["oid"], uid, "admin_unlocked", source, None)
+            if a["locked_at"]:
+                c.execute("UPDATE accounts SET locked_at=NULL, lock_reason=NULL WHERE uid=?", (uid,))
+                self._audit(c, a["tid"], a["oid"], uid, "admin_unlocked", source, None)
                 cleared.append("admin lock")
-            locked_out = c.execute("SELECT 1 FROM samba_attrs WHERE tid=? AND oid=? AND attr='locked'",
-                                   (m["tid"], m["oid"])).fetchone()
-            c.execute("DELETE FROM samba_attrs WHERE tid=? AND oid=? AND attr IN "
-                      "('locked','sambaBadPasswordCount','sambaBadPasswordTime')", (m["tid"], m["oid"]))
+            locked_out = c.execute("SELECT 1 FROM samba_attrs WHERE uid=? AND attr='locked'", (uid,)).fetchone()
+            c.execute("DELETE FROM samba_attrs WHERE uid=? AND attr IN "
+                      "('locked','sambaBadPasswordCount','sambaBadPasswordTime')", (uid,))
             if locked_out:
-                self._audit(c, m["tid"], m["oid"], uid, "account_unlocked", source, None)
+                self._audit(c, a["tid"], a["oid"], uid, "account_unlocked", source, None)
                 cleared.append("failed-login lockout")
             if not cleared:
                 raise ValueError(f"{uid!r} isn't locked")
@@ -740,40 +755,38 @@ class Store:
         return cleared
 
     def unlink(self, uid, source=None):
-        """Undo link(): the account goes back to imported, awaiting an Entra identity.
+        """Undo link(): the account goes back to having no Entra identity.
 
         It keeps its uid, gid, home and shell, and gets its original GECOS
-        back. Its numbers stay published (inactive), so files keep their
-        owner, and nothing is retired. A password set since the link (in the
-        portal, or by an admin) belongs to whoever the account was linked to,
-        so it is dropped; a hash imported from the old Samba server that is
-        still the current password is held again, for the next link.
+        back. Its numbers stay published (inactive, unless made local again),
+        so files keep their owner, and nothing is retired. A password set
+        since the link (in the portal, or by an admin) belongs to whoever the
+        account was linked to, so it is dropped; one imported from the old
+        Samba server or /etc/shadow is the account's own, and stays.
         """
         with self._conn() as c:
-            m = c.execute("SELECT * FROM mappings WHERE uid=?", (uid,)).fetchone()
-            if not m:
+            a = c.execute("SELECT * FROM accounts WHERE uid=? AND tid IS NOT NULL", (uid,)).fetchone()
+            if not a:
                 raise ValueError(f"no account {uid!r} is linked to Entra")
-            if m["legacy_gecos"] is None:
+            if a["legacy_gecos"] is None:
                 raise ValueError(f"{uid!r} wasn't imported and then linked, so there is nothing to unlink "
                                  f"to (its numbers were allocated for that Entra user)")
-            p = c.execute("SELECT * FROM passwords WHERE tid=? AND oid=?", (m["tid"], m["oid"])).fetchone()
-            kept = bool(p and p["changed_via"] == "pdbedit-import")
-            c.execute("INSERT INTO legacy_accounts VALUES (?,?,?,?,?,?,?,?)",
-                      (m["uid"], m["uid_number"], m["gid_number"], m["legacy_gecos"], m["home"], m["shell"],
-                       "unlinked", time.time()))
-            if kept:
-                c.execute("INSERT OR REPLACE INTO legacy_passwords VALUES (?,?,?,?)",
-                          (m["uid"], p["nt_hash_enc"], p["pwd_last_set"], time.time()))
-            for t in ("passwords", "samba_attrs", "mappings"):
-                c.execute(f"DELETE FROM {t} WHERE tid=? AND oid=?", (m["tid"], m["oid"]))
+            p = c.execute("SELECT * FROM passwords WHERE uid=?", (uid,)).fetchone()
+            kept = bool(p and p["changed_via"] in OWN_PASSWORD_VIA)
+            if p and not kept:
+                c.execute("DELETE FROM passwords WHERE uid=?", (uid,))
+            c.execute("""UPDATE accounts SET tid=NULL, oid=NULL, local=0, last_upn=NULL,
+                           last_display_name=NULL, last_given_name=NULL, last_surname=NULL,
+                           last_mail=NULL, last_seen=NULL WHERE uid=?""", (uid,))
+            c.execute("DELETE FROM samba_attrs WHERE uid=?", (uid,))
             # A crypt hash made when a password was set since the link goes with it;
             # one imported from /etc/shadow is the account's own and stays.
             c.execute("DELETE FROM unix_hashes WHERE uid=? AND source!='shadow'", (uid,))
-            self._audit(c, m["tid"], m["oid"], uid, "unlinked", source,
-                        f"upn={m['last_upn']} uid={m['uid_number']}"
-                        + (" imported NT hash held again" if kept else " password dropped" if p else ""))
+            self._audit(c, a["tid"], a["oid"], uid, "unlinked", source,
+                        f"upn={a['last_upn']} uid={a['uid_number']}"
+                        + (" imported password kept" if kept else " password dropped" if p else ""))
             self._bump(c)
-        return {"uid": uid, "uid_number": m["uid_number"], "upn": m["last_upn"],
+        return {"uid": uid, "uid_number": a["uid_number"], "upn": a["last_upn"],
                 "password": "held" if kept else "dropped" if p else None}
 
     def entra_user_by(self, tenants, upn_or_oid):
@@ -786,8 +799,9 @@ class Store:
         return None
 
     def get_mapping(self, uid):
+        """The account named uid, linked or not, or None."""
         with self._conn() as c:
-            r = c.execute("SELECT * FROM mappings WHERE uid=?", (uid,)).fetchone()
+            r = c.execute("SELECT * FROM accounts WHERE uid=?", (uid,)).fetchone()
             return dict(r) if r else None
 
     # ---- change counter: lets the LDAP process republish promptly ----------
@@ -824,49 +838,43 @@ class Store:
         return sid
 
     # ---- password store -----------------------------------------------------
-    def set_password(self, tid, oid, nt_hash_enc, pw_hash, via, uid=None, source=None, unix_hash_enc=None):
+    def set_password(self, uid, nt_hash_enc, pw_hash, via, source=None, unix_hash_enc=None):
         """Set a new password. unix_hash_enc is its crypt hash for NIS, or None:
         then any older crypt hash is removed, so the old password stops working there."""
-        tid, oid = norm_guid(tid), norm_guid(oid)
         with self._conn() as c:
-            m = c.execute("SELECT uid FROM mappings WHERE tid=? AND oid=?", (tid, oid)).fetchone()
-            if m:
-                if unix_hash_enc:
-                    c.execute("INSERT OR REPLACE INTO unix_hashes VALUES (?,?,?,?)",
-                              (m["uid"], unix_hash_enc, int(time.time()), via))
-                else:
-                    c.execute("DELETE FROM unix_hashes WHERE uid=?", (m["uid"],))
-            c.execute("""INSERT INTO passwords VALUES (?,?,?,?,?,?)
-                         ON CONFLICT(tid,oid) DO UPDATE SET nt_hash_enc=excluded.nt_hash_enc,
-                           pw_hash=excluded.pw_hash, pwd_last_set=excluded.pwd_last_set,
-                           changed_via=excluded.changed_via""",
-                      (tid, oid, nt_hash_enc, pw_hash, int(time.time()), via))
+            a = self._account(c, uid)
+            if unix_hash_enc:
+                c.execute("INSERT OR REPLACE INTO unix_hashes VALUES (?,?,?,?)",
+                          (uid, unix_hash_enc, int(time.time()), via))
+            else:
+                c.execute("DELETE FROM unix_hashes WHERE uid=?", (uid,))
+            c.execute("INSERT OR REPLACE INTO passwords VALUES (?,?,?,?,?)",
+                      (uid, nt_hash_enc, pw_hash, int(time.time()), via))
             # A fresh password clears Samba lockout state.
-            c.execute("DELETE FROM samba_attrs WHERE tid=? AND oid=? AND attr IN "
-                      "('sambaBadPasswordCount','sambaBadPasswordTime','locked')", (tid, oid))
-            self._audit(c, tid, oid, uid, "password_set", source, via)
+            c.execute("DELETE FROM samba_attrs WHERE uid=? AND attr IN "
+                      "('sambaBadPasswordCount','sambaBadPasswordTime','locked')", (uid,))
+            self._audit(c, a["tid"], a["oid"], uid, "password_set", source, via)
             self._bump(c)
 
-    def clear_password(self, tid, oid, uid=None, source=None):
-        tid, oid = norm_guid(tid), norm_guid(oid)
+    def clear_password(self, uid, source=None):
         with self._conn() as c:
-            n = c.execute("DELETE FROM passwords WHERE tid=? AND oid=?", (tid, oid)).rowcount
-            c.execute("DELETE FROM unix_hashes WHERE uid=(SELECT uid FROM mappings WHERE tid=? AND oid=?)",
-                      (tid, oid))
-            self._audit(c, tid, oid, uid, "password_cleared", source, None)
+            a = self._account(c, uid)
+            n = c.execute("DELETE FROM passwords WHERE uid=?", (uid,)).rowcount
+            c.execute("DELETE FROM unix_hashes WHERE uid=?", (uid,))
+            self._audit(c, a["tid"], a["oid"], uid, "password_cleared", source, None)
             self._bump(c)
             return n
 
-    def set_samba_attrs(self, tid, oid, changes):
+    def set_samba_attrs(self, uid, changes):
         """changes: {attr: value-or-None}. None deletes."""
         with self._conn() as c:
             for attr, val in changes.items():
                 if val is None:
-                    c.execute("DELETE FROM samba_attrs WHERE tid=? AND oid=? AND attr=?", (tid, oid, attr))
+                    c.execute("DELETE FROM samba_attrs WHERE uid=? AND attr=?", (uid, attr))
                 else:
-                    c.execute("""INSERT INTO samba_attrs VALUES (?,?,?,?)
-                                 ON CONFLICT(tid,oid,attr) DO UPDATE SET value=excluded.value""",
-                              (tid, oid, attr, str(val)))
+                    c.execute("""INSERT INTO samba_attrs VALUES (?,?,?)
+                                 ON CONFLICT(uid,attr) DO UPDATE SET value=excluded.value""",
+                              (uid, attr, str(val)))
             self._bump(c)
 
     # ---- audit --------------------------------------------------------------

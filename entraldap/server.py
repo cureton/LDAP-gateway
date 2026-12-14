@@ -86,7 +86,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
             gecos = posix["gecos_template"].format(
                 displayName=gecos_safe(display), tid=r["tid"], oid=r["oid"],
                 upn=gecos_safe(r["upn"]), uid=uid)
-        else:  # imported, not yet linked: keep the original /etc/passwd GECOS
+        else:  # no Entra identity (imported): keep the original /etc/passwd GECOS
             gecos = (r.get("legacy_gecos") or uid).replace(":", "")
         attrs = {
             "objectClass": ["top", "inetOrgPerson", "posixAccount"],
@@ -246,7 +246,7 @@ class Gateway:
                     upd["locked"] = "1" if "L" in vals[0] else None
                 continue
             upd[SAMBA_USER_WRITABLE[a]] = None if (op == 1 or not vals) else vals[0]
-        self.store.set_samba_attrs(row["tid"], row["oid"], upd)
+        self.store.set_samba_attrs(row["uid"], upd)
         if "locked" in upd:
             self.store.audit("account_locked" if upd["locked"] else "account_unlocked",
                              row["tid"], row["oid"], row["uid"], "samba")
@@ -258,7 +258,7 @@ class Gateway:
         if row.get("nt_hash_enc") and self.vault:
             # Imported via pdbedit: check the NT hash, then store a PBKDF2 hash for next time.
             if hmac.compare_digest(nt_hash(pw), self.vault.open(row["nt_hash_enc"])):
-                self.store.set_bind_hash_if_empty(row["tid"], row["oid"], hash_password(pw))
+                self.store.set_bind_hash_if_empty(row["uid"], hash_password(pw))
                 return True
             # The Unix password may differ from the Samba one: try the shadow hash too.
         if row.get("unix_hash_enc") and self.vault and self.cfg["shadow"]["enabled"]:
@@ -267,7 +267,7 @@ class Gateway:
             if not unixcrypt.verify(pw, self.vault.open(row["unix_hash_enc"])):
                 return False
             nt = "" if row.get("nt_hash_enc") else self.vault.seal(nt_hash(pw))
-            self.store.learn_password(row["tid"], row["oid"], hash_password(pw), nt,
+            self.store.learn_password(row["uid"], hash_password(pw), nt,
                                       row.get("unix_last_change"), "shadow-import")
             return True
         return False

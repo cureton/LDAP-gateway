@@ -165,7 +165,12 @@ def main(argv=None):
     sh.add_argument("--dry-run", action="store_true")
     ps = sub.add_parser("purge-shadow", help="end of the move from NIS: delete every imported crypt hash")
     ps.add_argument("--yes", action="store_true", help="really delete them")
-    sub.add_parser("imported", help="list imported accounts not yet linked to Entra")
+    sub.add_parser("imported", help="list imported accounts not linked to Entra")
+    dl = sub.add_parser("delete", help="delete imported accounts not linked to Entra (numbers are retired)")
+    dl.add_argument("--uid", required=True, action="append", help="username; repeat for several")
+    lc = sub.add_parser("local", help="keep an account with no Entra identity active anyway (or stop)")
+    lc.add_argument("--uid", required=True, help="imported username")
+    lc.add_argument("--off", action="store_true", help="inactive again, until linked")
     mt = sub.add_parser("match", help="propose Entra identities for imported accounts")
     mt.add_argument("--apply", action="store_true", help="link the unambiguous strong matches")
     ln = sub.add_parser("link", help="link an imported account to an Entra user")
@@ -305,10 +310,10 @@ def main(argv=None):
         for n in rep["imported"]:
             print(f"{tag}  {n}: NT hash (live)")
         for n in rep["pending_link"]:
-            print(f"{tag}  {n}: NT hash (held until the account is linked to Entra)")
+            print(f"{tag}  {n}: NT hash (works once the account is linked to Entra or made local)")
         for n, why in rep["skipped"]:
             print(f"SKIP  {n}: {why}")
-        print(f"{len(rep['imported'])} live, {len(rep['pending_link'])} pending link, "
+        print(f"{len(rep['imported'])} live, {len(rep['pending_link'])} waiting for a link or `local`, "
               f"{len(rep['skipped'])} skipped")
         if not args.dry_run and (rep["imported"] or rep["pending_link"]):
             print(f"the dump is password-equivalent: securely delete it (shred -u {args.file})")
@@ -346,7 +351,23 @@ def main(argv=None):
 
     elif args.cmd == "imported":
         for la in store.legacy_accounts():
-            print(f"{la['uid']:<16} uid={la['uid_number']:<6} gid={la['gid_number']:<6} {la['gecos']}")
+            print(f"{la['uid']:<16} uid={la['uid_number']:<6} gid={la['gid_number']:<6} "
+                  f"{'local ' if la['local'] else ''}{la['gecos']}")
+
+    elif args.cmd == "delete":
+        try:
+            gone = store.delete_unlinked(args.uid, source="cli")
+        except ValueError as err:
+            sys.exit(f"nothing deleted: {err}")
+        print(f"deleted {', '.join(gone)}; their uid numbers are retired and will not be reissued")
+
+    elif args.cmd == "local":
+        try:
+            changed = store.set_local(args.uid, not args.off, source="cli")
+        except ValueError as err:
+            sys.exit(str(err))
+        state = "inactive until linked to Entra" if args.off else "active without Entra"
+        print(f"{args.uid}: {state}" + ("" if changed else " (already)"))
 
     elif args.cmd == "match":
         from .legacy import match
@@ -386,7 +407,7 @@ def main(argv=None):
         print(f"unlinked {res['uid']} (uid {res['uid_number']}) from {res['upn']}; "
               "it is inactive until linked again")
         if res["password"] == "held":
-            print("its password imported from Samba is held for the next link")
+            print("its imported password stays with it")
         elif res["password"] == "dropped":
             print("the password set since the link was removed; set one after linking again")
 
@@ -408,13 +429,13 @@ def main(argv=None):
         from .passwords import hash_password, nt_hash, policy_errors
         mp = store.get_mapping(args.uid)
         if not mp:
-            sys.exit(f"no mapping for {args.uid}")
+            sys.exit(f"no account {args.uid}")
         if args.unlock:
-            store.set_samba_attrs(mp["tid"], mp["oid"], {"locked": None, "sambaBadPasswordCount": None})
+            store.set_samba_attrs(args.uid, {"locked": None, "sambaBadPasswordCount": None})
             store.audit("account_unlocked", mp["tid"], mp["oid"], args.uid, "cli")
             print("unlocked")
         elif args.clear:
-            store.clear_password(mp["tid"], mp["oid"], args.uid, "cli")
+            store.clear_password(args.uid, "cli")
             print("password cleared")
         else:
             pw = getpass.getpass("New password: ")
@@ -426,10 +447,11 @@ def main(argv=None):
             from . import unixcrypt
             vlt = config_mod.vault(cfg)
             unix = unixcrypt.for_new_password(cfg["shadow"], store.has_unix_hash(args.uid), pw)
-            store.set_password(mp["tid"], mp["oid"], vlt.seal(nt_hash(pw)),
-                               hash_password(pw), via="admin", uid=args.uid, source="cli",
+            store.set_password(args.uid, vlt.seal(nt_hash(pw)),
+                               hash_password(pw), via="admin", source="cli",
                                unix_hash_enc=vlt.seal(unix) if unix else None)
-            print("password set")
+            print("password set" + ("" if mp["tid"] or mp["local"] else
+                                    "; it works once the account is linked to Entra or made local"))
 
     elif args.cmd == "sync":
         from .server import Gateway

@@ -100,8 +100,10 @@ shred -u smbpasswd.txt
 
 - Already linked to Entra: the NT hash goes live immediately, so the user's
   old password works on the new Samba server straight away.
-- Imported but not yet linked: the hash is encrypted and held. It goes live
-  when the account is linked (by `match --apply`, `link`, or the admin page).
+- Not linked to Entra: the hash is encrypted and stored with the account. It
+  goes live when the account is linked (by `match --apply`, `link`, or the
+  admin page), or made active without Entra (see below). Nothing is refused
+  for lack of a link.
 - **LDAP logins** also accept the old password. The first successful login
   quietly stores a PBKDF2 hash as well. The NT hash isn't changed.
 
@@ -131,14 +133,39 @@ users over NTLM. Treat it like the passwords themselves.
 **Undoing a link**
 
 `unlink --uid mlee`, or **Unlink…** on the Directory tab of `/admin`, puts a
-linked account back to imported, awaiting an Entra identity. It keeps its
-uid, gid, home and shell, gets its original GECOS back, and is inactive until
-linked again. No number is retired, so files keep their owner. A password
-set since the link belonged to whoever it was linked to, so it is removed; an
-NT hash imported from the old Samba server that is still current is held for
-the next link. Only accounts that were imported and then linked can be
-unlinked: for an allocated account, `map rm` is the only way, and it retires
-the numbers.
+linked account back to having no Entra identity. It keeps its uid, gid, home
+and shell, gets its original GECOS back, and is inactive until linked again
+(or made active without Entra). No number is retired, so files keep their
+owner. A password set since the link belonged to whoever it was linked to, so
+it is removed; one imported from the old Samba server or `/etc/shadow` that
+is still current stays with the account. Only accounts that were imported
+and then linked can be unlinked: for an allocated account, `map rm` is the
+only way, and it retires the numbers.
+
+**Accounts with no Entra equivalent**
+
+Some imported accounts have no person in Entra: service, shared or
+application accounts. Tick **Active without Entra** for them on the **POSIX
+accounts to link** tab and **Save**, or run `entra-ldap local --uid backup`
+(`--off` undoes it). Such an account is *local*: published as active with its
+own shell and GECOS, it can log in over LDAP and Samba with its password, and
+it appears as active (local) on the Directory tab. Its password is the one
+imported with `import-smbpasswd` or `import-shadow`, or one an admin sets with
+`entra-ldap passwd --uid backup`; it can't use the portal, which needs an
+Entra sign-in. Lock and unlock work as for any account. Linking it to an Entra
+user later clears the flag: from then on Entra decides.
+
+**Deleting imported accounts you don't want**
+
+An import can bring in accounts you don't need. Delete them, as long as they
+aren't linked to Entra: tick **Delete** on their rows of the **POSIX accounts
+to link** tab, then **Delete ticked accounts…** and confirm; or run
+`entra-ldap delete --uid olduser --uid svc2`. They leave the directory with
+their passwords (imported NT and crypt hashes included). Their uid numbers
+are retired like any deleted account's: never handed out again, and the same
+uid can't be imported again. It is all or nothing: if one name is linked or
+unknown, nothing is deleted. A linked account must be unlinked first (or
+removed with `map rm`).
 
 ### Bringing Unix passwords across (/etc/shadow)
 
@@ -206,7 +233,7 @@ The `/admin` page has three tabs:
 
 | Tab | Lists | CLI |
 |---|---|---|
-| **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity yet | `imported` |
+| **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity: link, keep **Active without Entra**, or delete | `imported`, `local`, `delete` |
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
 | **Directory** | every POSIX account published, linked or not | `map ls` |
 
@@ -224,7 +251,7 @@ resolving for files on disk. Each account is in one of two states:
 
 | | Active | Inactive |
 |---|---|---|
-| When | In a fresh Entra sync and enabled | Removed or disabled in Entra, the sync is older than `max_staleness_seconds`, or imported and not yet linked |
+| When | In a fresh Entra sync and enabled, or local (active without Entra) | Removed or disabled in Entra, the sync is older than `max_staleness_seconds`, locked by an admin, or imported, not linked and not local |
 | uid/gid, name, gecos, group | published | published, using the last-known name |
 | `loginShell` | configured shell | `/usr/sbin/nologin` |
 | `description` | — | `inactive: not in Entra` (or the reason) |
@@ -323,8 +350,8 @@ publishes it, not only those linked to Entra:
 
 - every allocated account, active or not: one disabled in Entra, gone from
   it, or locked keeps its numbers and gets the `inactive_shell`
-- imported accounts not yet linked to Entra, inactive, with their original
-  GECOS
+- imported accounts not linked to Entra, with their original GECOS:
+  inactive, or active if made local
 - user private groups, and the groups imported from `/etc/group` with their
   members
 
@@ -550,6 +577,31 @@ ldap_default_authtok = <password>
 ldap_schema = rfc2307
 # optional: auth_provider = ldap   → Linux logins use the portal password via user binds
 ```
+
+## Upgrading from 1.1
+
+The database layout changed in 1.2 (one table of accounts, with passwords by
+username), and 1.2 refuses a 1.1 database instead of guessing. Move it aside
+and build it again:
+
+```
+systemctl stop entra-ldap
+mv /var/lib/entra-ldap/entraldap.db /var/lib/entra-ldap/entraldap.db.1.1
+systemctl start entra-ldap        # a new, empty database
+entra-ldap sync
+entra-ldap import-passwd --passwd passwd.txt --group group.txt
+entra-ldap match --apply          # then link or allocate the rest on /admin
+cat smbpasswd.txt | entra-ldap import-smbpasswd --file /dev/stdin
+```
+
+Keep in mind:
+- **Domain SID.** A new database makes a new Samba domain SID unless
+  `samba.domain_sid` is set in the configuration: copy it from the old one
+  first (`sqlite3 /var/lib/entra-ldap/entraldap.db.1.1 "SELECT value FROM meta WHERE key='domain_sid'"`).
+- **Allocated numbers.** Accounts allocated for Entra users get the lowest
+  free number again, which may differ from before: allocate them in the same
+  order, or pin each with `map add --uid-number`.
+- **Passwords set in the portal** are gone: users set them again.
 
 ## Security notes
 

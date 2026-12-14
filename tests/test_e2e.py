@@ -533,13 +533,13 @@ def test_end_to_end():
 
         # --- Import NT hashes from a pdbedit dump ---
         dump = make_pdbedit_dump(tmp)
-        assert "1 live, 1 pending link" in cli("import-smbpasswd", "--file", dump, "--dry-run")
+        assert "1 live, 1 waiting for a link or `local`" in cli("import-smbpasswd", "--file", dump, "--dry-run")
         assert entry("mlee", Connection(srv, f"cn=samba,{base}", smb_admin_pw, auto_bind=True)) \
             .sambaAcctFlags.value.startswith("[D"), "dry run must not write"
         out = cli("import-smbpasswd", "--file", dump)
         print(out)
         assert "imported  mlee: NT hash (live)" in out
-        assert "imported  olduser: NT hash (held until the account is linked" in out
+        assert "imported  olduser: NT hash (works once the account is linked to Entra or made local)" in out
         assert "SKIP  jsmith: disabled" in out and "SKIP  WS01$: machine" in out
         assert "SKIP  ghost: unknown user" in out and "SKIP  alice: CONFLICT: dump uid 4242" in out
         assert "shred -u" in out
@@ -555,14 +555,13 @@ def test_end_to_end():
         assert not Connection(srv, f"uid=mlee,ou=people,{base}", "nope-Nope-1").bind()
         import sqlite3
         db = sqlite3.connect(cfg["db_path"])
-        assert wait_for(lambda: db.execute("SELECT pw_hash FROM passwords p JOIN mappings m USING (tid, oid) "
-                                           "WHERE m.uid='mlee'").fetchone()[0].startswith("pbkdf2"))
+        assert wait_for(lambda: db.execute("SELECT pw_hash FROM passwords WHERE uid='mlee'").fetchone()[0].startswith("pbkdf2"))
         assert Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind()
         # Re-import does not clobber; portal-set passwords are protected (checked for alice below).
 
         # --- Unlink undoes a link: back to imported, numbers kept, nothing retired ---
         out = cli("unlink", "--uid", "mlee")
-        assert "unlinked mlee (uid 1005) from mary.lee@contoso.com" in out and "held for the next link" in out, out
+        assert "unlinked mlee (uid 1005) from mary.lee@contoso.com" in out and "its imported password stays with it" in out, out
         m_ = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/usr/sbin/nologin" else None)(entry("mlee")))
         assert (int(m_.uidNumber.value), int(m_.gidNumber.value)) == (1005, 100), "files keep their owner"
         assert m_.gecos.value == "Mary Lee,Room 4,," and "not linked to Entra" in m_.description.value
@@ -655,7 +654,76 @@ def test_end_to_end():
         assert "lost laptop" in admin.get("/admin?tab=directory").data.decode()
         assert "cleared: admin lock" in cli("unlock", "--uid", "mlee")
         assert wait_for(lambda: Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
-        assert "Could not lock" in admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "olduser"}).data.decode()
+        assert "Could not lock" in admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "nobody"}).data.decode()
+
+        from urllib.parse import unquote_plus
+        # --- Active without Entra: an imported account kept working with no Entra identity ---
+        # Its Samba password is imported like any other (the unlink above dropped the guest's).
+        out = cli("import-smbpasswd", "--file", dump)
+        assert "imported  olduser: NT hash (works once the account is linked to Entra or made local)" in out, out
+        assert not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind(), "inactive"
+        page = admin.get("/admin?tab=link").data.decode()
+        link_tab = page.split('id="panel-link"')[1].split("</section>")[0]
+        assert 'name="local" value="olduser" form="local-form"' in link_tab and 'id="local-form"' in link_tab
+        assert 'value="olduser" form="local-form" aria-label="olduser active without Entra" checked' not in link_tab
+        r = admin.post("/admin/local", data={"csrf": "nope", "uids": "olduser", "local": "olduser"})
+        assert r.status_code == 400
+        r = admin.post("/admin/local", data={"csrf": csrf_of(page), "uids": ["olduser"], "local": ["olduser"]})
+        assert r.status_code == 302 and "active without Entra: olduser" in unquote_plus(r.headers["Location"]), r.headers["Location"]
+        o = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/bin/bash" else None)(entry("olduser")))
+        assert "description" not in o and o.gecos.value == "Old Contractor,,,", "active, original GECOS"
+        assert Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind()
+        so = samba_view("olduser")
+        assert so.sambaNTPassword.value == nt_hash("Contractor-Pw-1") and so.sambaAcctFlags.value.startswith("[U")
+        page = admin.get("/admin?tab=link").data.decode()
+        assert 'aria-label="olduser active without Entra" checked' in page, "still on the link tab, ticked"
+        directory = page.split('id="panel-directory"')[1]
+        olduser_row = directory.split("<tr><td>olduser</td>")[1].split("</tr>")[0]
+        assert "local: no Entra identity" in olduser_row and "Lock olduser" in olduser_row
+        assert "Unlink olduser" not in olduser_row
+        # An admin lock overrides it; unlock restores it.
+        cli("lock", "--uid", "olduser", "--reason", "test")
+        assert wait_for(lambda: not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind())
+        cli("unlock", "--uid", "olduser")
+        assert wait_for(lambda: Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind())
+        # Only for accounts with no Entra identity; unticking (or `local --off`) makes it inactive again.
+        assert "linked to Entra" in run_cli_err(cfg_path, env, "local", "--uid", "mlee")
+        assert "local Old Contractor" in cli("imported")
+        r = admin.post("/admin/local", data={"csrf": csrf_of(page), "uids": ["olduser"]})
+        assert "inactive until linked: olduser" in unquote_plus(r.headers["Location"]), r.headers["Location"]
+        assert wait_for(lambda: not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind())
+        assert "active without Entra" in cli("local", "--uid", "olduser")
+        assert "(already)" in cli("local", "--uid", "olduser")
+        assert "inactive until linked" in cli("local", "--uid", "olduser", "--off")
+        o = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/usr/sbin/nologin" else None)(entry("olduser")))
+        assert "sambaNTPassword" not in samba_view("olduser"), "inactive: hash held back, but kept"
+
+        # --- Deleting imported accounts you don't want (not linked to Entra) ---
+        extra = os.path.join(tmp, "extra-passwd")
+        with open(extra, "w") as f:
+            f.write("svc1:x:1030:1030:Service one,,,:/srv/svc1:/bin/sh\n"
+                    "svc2:x:1031:1031:Service two,,,:/srv/svc2:/bin/sh\n")
+        cli("import-passwd", "--passwd", extra, "--group", "")
+        assert wait_for(lambda: entry("svc1") and entry("svc2"))
+        page = admin.get("/admin?tab=link").data.decode()
+        link_tab = page.split('id="panel-link"')[1].split("</section>")[0]
+        assert 'name="uid" value="svc1" form="delete-form"' in link_tab and "Delete ticked accounts" in link_tab
+        assert 'value="mlee" form="delete-form"' not in page, "linked accounts aren't offered"
+        r = admin.post("/admin/delete", data={"csrf": csrf_of(page)})
+        assert "tick the accounts" in r.data.decode()
+        r = admin.post("/admin/delete", data={"csrf": csrf_of(page), "uid": ["svc1", "mlee"]})
+        assert "Nothing deleted" in r.data.decode() and "linked to Entra" in r.data.decode(), "all or nothing"
+        assert entry("svc1"), "nothing deleted"
+        r = admin.post("/admin/delete", data={"csrf": "nope", "uid": ["svc1"]})
+        assert r.status_code == 400
+        r = admin.post("/admin/delete", data={"csrf": csrf_of(page), "uid": ["svc1"]})
+        assert r.status_code == 302 and "Deleted svc1" in unquote_plus(r.headers["Location"]), r.headers["Location"]
+        assert wait_for(lambda: not entry("svc1"))
+        assert "nothing deleted" in run_cli_err(cfg_path, env, "delete", "--uid", "jsmith")
+        assert "deleted svc2" in cli("delete", "--uid", "svc2")
+        assert wait_for(lambda: not entry("svc2"))
+        out = cli("import-passwd", "--passwd", extra, "--group", "")
+        assert "SKIP  svc1: CONFLICT: uid 1030 was retired" in out, out
         with open(os.path.join(tmp, "alice.txt"), "w") as f:
             f.write(f"alice:1001:{'X' * 32}:{nt_hash('Alice-Old-1')}:[U          ]:LCT-675C9A2B:\n")
         assert "already has a password set via portal" in cli("import-smbpasswd", "--file", os.path.join(tmp, "alice.txt"))

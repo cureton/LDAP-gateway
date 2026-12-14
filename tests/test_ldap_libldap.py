@@ -479,8 +479,7 @@ def main():
         store.replace_entra_snapshot(TID, USERS)
         for oid, uid in ((ALICE, "alice"), (BOB, "bob"), (CAROL, "carol")):
             store.allocate(TID, oid, uid, (1001, 59999), [], source="test")
-        store.set_password(TID, ALICE, Vault(key).seal(nt_hash(ALICE_PW)), hash_password(ALICE_PW),
-                           via="test", uid="alice")
+        store.set_password("alice", Vault(key).seal(nt_hash(ALICE_PW)), hash_password(ALICE_PW), via="test")
         proc, uri, port = start(tmp, env, graph_url, tls)
         try:
             check(uri, port)

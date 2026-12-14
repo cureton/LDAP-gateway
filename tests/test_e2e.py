@@ -435,14 +435,19 @@ def test_end_to_end():
             return re.findall(r'<input type="radio" name="tab" class="tab" id="tab-(\w+)" checked>', page)
 
         # Three tabs, switched in the browser; the server picks the one that opens.
-        assert (tab_count(page, "imported"), tab_count(page, "unallocated"), tab_count(page, "allocated")) \
+        assert (tab_count(page, "link"), tab_count(page, "setup"), tab_count(page, "directory")) \
             == (2, 5, 3), page
-        assert open_tab(page) == ["imported"], "imported accounts waiting: that tab opens first"
-        assert open_tab(admin.get("/admin?tab=allocated").data.decode()) == ["allocated"]
-        assert open_tab(admin.get("/admin?tab=bogus").data.decode()) == ["imported"]
-        assert all(f'id="panel-{t}"' in page for t in ("imported", "unallocated", "allocated"))
+        assert open_tab(page) == ["link"], "imported accounts waiting: that tab opens first"
+        assert open_tab(admin.get("/admin?tab=directory").data.decode()) == ["directory"]
+        assert open_tab(admin.get("/admin?tab=bogus").data.decode()) == ["link"]
+        for old, new in (("imported", "link"), ("unallocated", "setup"), ("allocated", "directory")):
+            assert open_tab(admin.get(f"/admin?tab={old}").data.decode()) == [new], "old links still work"
+        for label in ("POSIX accounts to link", "Entra users to set up", "Directory"):
+            assert f">{label} <span class=\"count\">" in page, label
+        assert "Imported" not in page and "Unallocated" not in page, "the old tab names are gone"
+        assert all(f'id="panel-{t}"' in page for t in ("link", "setup", "directory"))
         assert "<script" not in page, "the CSP allows no script: the tabs are CSS"
-        assert 'may be imported account mlee' in page and '<label for="tab-imported" class="pill' in page, \
+        assert 'may be POSIX account mlee' in page and '<label for="tab-link" class="pill' in page, \
             "the hint jumps to the Imported tab"
         # Link to: a datalist of unallocated Entra users completes the UPN by name or UPN.
         assert 'list="entra-users"' in page and '<datalist id="entra-users">' in page, page
@@ -456,20 +461,20 @@ def test_end_to_end():
         assert 'id="who-guests" checked' in guests and 'id="who-all" checked' not in guests, guests
         r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "mlee", "to": "mary.lee@contoso.com"})
         assert r.status_code == 302 and "uid+1005" in r.headers["Location"], r.headers.get("Location")
-        assert "tab=imported" in r.headers["Location"], "back to the tab the link was made on"
+        assert "tab=link" in r.headers["Location"], "back to the tab the link was made on"
         page = admin.get(r.headers["Location"]).data.decode()
-        assert open_tab(page) == ["imported"] and "Linked mlee" in page, page
-        assert (tab_count(page, "imported"), tab_count(page, "unallocated")) == (1, 4), page
+        assert open_tab(page) == ["link"] and "Linked mlee" in page, page
+        assert (tab_count(page, "link"), tab_count(page, "setup")) == (1, 4), page
         assert 'value="alice"' in page
         r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "olduser", "to": "nobody@contoso.com"})
-        assert "No Entra user" in r.data.decode() and open_tab(r.data.decode()) == ["imported"]
+        assert "No Entra user" in r.data.decode() and open_tab(r.data.decode()) == ["link"]
         r = admin.post("/admin/allocate", data={"csrf": csrf_of(page), "tid": TID, "oid": ALICE, "uid": "alice"})
         assert r.status_code == 302 and "uid+1001" in r.headers["Location"], r.headers.get("Location")
-        assert "tab=unallocated" in r.headers["Location"], "back to the tab the allocation was made on"
+        assert "tab=setup" in r.headers["Location"], "back to the tab the allocation was made on"
         page = admin.get(r.headers["Location"]).data.decode()
-        assert open_tab(page) == ["unallocated"] and tab_count(page, "unallocated") == 3, page
+        assert open_tab(page) == ["setup"] and tab_count(page, "setup") == 3, page
         r = admin.post("/admin/allocate", data={"csrf": csrf_of(page), "tid": TID, "oid": ALICE, "uid": "alice2"})
-        assert "already allocated" in r.data.decode() and open_tab(r.data.decode()) == ["unallocated"]
+        assert "already allocated" in r.data.decode() and open_tab(r.data.decode()) == ["setup"]
 
         # --- A later import that collides with allocated alice is refused ---
         with open(os.path.join(tmp, "passwd2"), "w") as f:
@@ -575,16 +580,16 @@ def test_end_to_end():
         r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "olduser", "to": "gita@partner.example"})
         assert r.status_code == 302, r.data.decode()[:500]
         assert "Password updated" in portal_set_password(cfg_path, GUEST, PASSWORD)
-        page = admin.get("/admin?tab=allocated").data.decode()
-        assert '<input type="hidden" name="uid" value="olduser">' in page.split('id="panel-allocated"')[1], \
+        page = admin.get("/admin?tab=directory").data.decode()
+        assert '<input type="hidden" name="uid" value="olduser">' in page.split('id="panel-directory"')[1], \
             "linked imports can be unlinked from the Allocated tab"
-        allocated = page.split('id="panel-allocated"')[1]
+        allocated = page.split('id="panel-directory"')[1]
         assert "Unlink olduser from" in allocated and "Unlink alice" not in allocated, \
             "only imported-then-linked accounts offer Unlink"
         r = admin.post("/admin/unlink", data={"csrf": "nope", "uid": "olduser"})
         assert r.status_code == 400
         r = admin.post("/admin/unlink", data={"csrf": csrf_of(page), "uid": "olduser"})
-        assert r.status_code == 302 and "tab=imported" in r.headers["Location"], r.headers.get("Location")
+        assert r.status_code == 302 and "tab=link" in r.headers["Location"], r.headers.get("Location")
         page = admin.get(r.headers["Location"]).data.decode()
         assert "Unlinked olduser (uid 1010)" in page and "password set since the link was removed" in page, page
         o = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/usr/sbin/nologin" else None)(entry("olduser")))
@@ -613,7 +618,7 @@ def test_end_to_end():
         print("portal -> LDAP: sambaNTPassword published to samba role")
 
         # --- Allocated tab: when each password was set, and how ---
-        allocated = admin.get("/admin?tab=allocated").data.decode().split('id="panel-allocated"')[1]
+        allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
         row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
         assert "by the user" in row("alice") and time.strftime("%Y-%m-%d") in row("alice"), row("alice")
         assert "imported from Samba" in row("mlee"), row("mlee")
@@ -629,13 +634,13 @@ def test_end_to_end():
         assert "already locked" in run_cli_err(cfg_path, env, "lock", "--uid", "alice")
         page = portal_login(cfg_path, ALICE).get("/").data.decode()
         assert "locked by an administrator" in page and 'name="password"' not in page, page
-        allocated = admin.get("/admin?tab=allocated").data.decode().split('id="panel-allocated"')[1]
+        allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
         assert "locked by admin" in row("alice") and "left the company" in row("alice"), row("alice")
         assert "Unlock</button>" in row("alice") and "Lock…" not in row("alice")
         assert "Lock…" in row("mlee") and "Unlock</button>" not in row("mlee")
-        page = admin.get("/admin?tab=allocated").data.decode()
+        page = admin.get("/admin?tab=directory").data.decode()
         r = admin.post("/admin/unlock", data={"csrf": csrf_of(page), "uid": "alice"})
-        assert r.status_code == 302 and "tab=allocated" in r.headers["Location"], r.headers.get("Location")
+        assert r.status_code == 302 and "tab=directory" in r.headers["Location"], r.headers.get("Location")
         assert "Unlocked alice" in admin.get(r.headers["Location"]).data.decode()
         e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("alice")))
         assert e.sambaNTPassword.value == nt_hash(PASSWORD), "the password survives the lock"
@@ -647,7 +652,7 @@ def test_end_to_end():
         r = admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "mlee", "reason": "lost laptop"})
         assert r.status_code == 302 and "Locked+mlee" in r.headers["Location"], r.headers.get("Location")
         assert wait_for(lambda: not Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
-        assert "lost laptop" in admin.get("/admin?tab=allocated").data.decode()
+        assert "lost laptop" in admin.get("/admin?tab=directory").data.decode()
         assert "cleared: admin lock" in cli("unlock", "--uid", "mlee")
         assert wait_for(lambda: Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
         assert "Could not lock" in admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "olduser"}).data.decode()
@@ -710,7 +715,7 @@ carol:garbage$$:19000::::::
         os.chmod(shadow_src, 0o600)
         out = cli("import-shadow", "--file", shadow_src, "--dry-run")
         assert "would import  jsmith: crypt hash" in out and "3 imported, 6 skipped" in out, out
-        assert "NIS hash" not in admin.get("/admin?tab=allocated").data.decode(), "dry run must not write"
+        assert "NIS hash" not in admin.get("/admin?tab=directory").data.decode(), "dry run must not write"
         out = cli("import-shadow", "--file", shadow_src)
         print(out)
         for name in ("jsmith", "dave", "olduser"):
@@ -727,7 +732,7 @@ carol:garbage$$:19000::::::
         assert e.sambaNTPassword.value == nt_hash(JS_UNIX), "learned at login"
         assert int(e.sambaPwdLastSet.value) == 19500 * 86400, "keeps the shadow change date"
         row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
-        allocated = admin.get("/admin?tab=allocated").data.decode().split('id="panel-allocated"')[1]
+        allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
         assert "NIS hash" in row("jsmith") and "learned at login" in row("jsmith"), row("jsmith")
         assert "Unix password only" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
         # export-nis --shadow: the hashes of active accounts, "!" for inactive ones.

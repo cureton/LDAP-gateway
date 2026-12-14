@@ -76,6 +76,9 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 PASSWORD_VIA = {"portal": "by the user", "admin": "by an admin", "pdbedit-import": "imported from Samba",
                 "shadow-import": "Unix password, learned at login"}
 
+# The admin page's tabs used to be ?tab=imported|unallocated|allocated: keep old links working.
+OLD_TAB_KEYS = {"imported": "link", "unallocated": "setup", "allocated": "directory"}
+
 ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Directory admin</title>
 <style>
@@ -104,12 +107,12 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .tabbar label:hover{color:var(--fg)}
  .count{display:inline-block;min-width:22px;padding:0 6px;margin-left:4px;border-radius:99px;background:#e8e8ed;font-size:12px;text-align:center}
  .panel{display:none;border-top-left-radius:0}
- #tab-imported:checked~.tabbar label[for=tab-imported],#tab-unallocated:checked~.tabbar label[for=tab-unallocated],
- #tab-allocated:checked~.tabbar label[for=tab-allocated]{color:var(--fg);background:#fff;border-color:var(--line);border-bottom-color:#fff}
- #tab-imported:checked~#panel-imported,#tab-unallocated:checked~#panel-unallocated,
- #tab-allocated:checked~#panel-allocated{display:block}
- #tab-imported:focus-visible~.tabbar label[for=tab-imported],#tab-unallocated:focus-visible~.tabbar label[for=tab-unallocated],
- #tab-allocated:focus-visible~.tabbar label[for=tab-allocated]{outline:2px solid var(--accent)}
+ #tab-link:checked~.tabbar label[for=tab-link],#tab-setup:checked~.tabbar label[for=tab-setup],
+ #tab-directory:checked~.tabbar label[for=tab-directory]{color:var(--fg);background:#fff;border-color:var(--line);border-bottom-color:#fff}
+ #tab-link:checked~#panel-link,#tab-setup:checked~#panel-setup,
+ #tab-directory:checked~#panel-directory{display:block}
+ #tab-link:focus-visible~.tabbar label[for=tab-link],#tab-setup:focus-visible~.tabbar label[for=tab-setup],
+ #tab-directory:focus-visible~.tabbar label[for=tab-directory]{outline:2px solid var(--accent)}
  .filter{margin:0 0 12px;color:var(--muted)}.filter label{margin-left:12px;color:var(--accent);cursor:pointer}
  #who-all:checked~.filter label[for=who-all],#who-members:checked~.filter label[for=who-members],
  #who-guests:checked~.filter label[for=who-guests]{color:var(--fg);font-weight:600;cursor:default}
@@ -134,8 +137,8 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 {% for key, label, n in tabs %}<input type="radio" name="tab" class="tab" id="tab-{{ key }}"{% if key == tab %} checked{% endif %}>{% endfor %}
 <nav class="tabbar">{% for key, label, n in tabs %}<label for="tab-{{ key }}">{{ label }} <span class="count">{{ n }}</span></label>{% endfor %}</nav>
 
-<section class="panel" id="panel-imported">
-  <h2>Imported accounts awaiting an Entra identity</h2>
+<section class="panel" id="panel-link">
+  <h2>POSIX accounts with no Entra identity</h2>
   <p class="sub">From /etc/passwd. Their numbers are already published (inactive). Linking keeps uid, gid, home and shell, and activates the account.</p>
   {% if imported %}
   <table><tr><th>Username</th><th>UID</th><th>GID</th><th>GECOS name</th><th>Suggested Entra user</th><th>Link to UPN / object ID</th></tr>
@@ -159,11 +162,11 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   <datalist id="entra-users">{% for u in unallocated %}
     <option value="{{ u.upn or u.oid }}">{{ u.display_name or u.upn or u.oid }}{% if u.guest %} (guest){% endif %}{% if not u.enabled %} (disabled){% endif %}</option>{% endfor %}
   </datalist>
-  {% else %}<p class="muted">No imported accounts are waiting: every one has been linked, or none were imported.</p>{% endif %}
+  {% else %}<p class="muted">No POSIX accounts are waiting for an Entra identity: every imported one has been linked, or none were imported.</p>{% endif %}
 </section>
 
-<section class="panel" id="panel-unallocated">
-  <h2>Unallocated Entra users</h2>
+<section class="panel" id="panel-setup">
+  <h2>Entra users with no POSIX account</h2>
   <p class="sub">In Entra but with no uid/gid yet. Allocating gives the next free number from {{ id_lo }} upward, used as both uid and gid.</p>
   {% if unallocated %}
   {# Members / guests filter, also without script: rows carry their kind, CSS hides the others. #}
@@ -171,7 +174,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   <p class="filter">Show:{% for key, label, n in who_tabs %} <label for="who-{{ key or 'all' }}">{{ label }} ({{ n }})</label>{% endfor %}</p>
   <table><tr><th>Name</th><th>UPN</th><th>Entra</th><th>Username</th></tr>
   {% for u in unallocated %}
-    <tr class="{{ 'guest-row' if u.guest else 'member-row' }}"><td>{{ u.display_name or '' }}{% if u.maybe %}<br><label for="tab-imported" class="pill inactive jump">may be imported account {{ u.maybe }} — link instead</label>{% endif %}</td><td class="upn">{{ u.upn or '' }}</td>
+    <tr class="{{ 'guest-row' if u.guest else 'member-row' }}"><td>{{ u.display_name or '' }}{% if u.maybe %}<br><label for="tab-link" class="pill inactive jump">may be POSIX account {{ u.maybe }} — link instead</label>{% endif %}</td><td class="upn">{{ u.upn or '' }}</td>
       <td>{% if u.enabled %}<span class="pill active">enabled</span>{% else %}<span class="pill dis">disabled</span>{% endif %}
         {% if u.guest %}<span class="pill guest">guest</span>{% endif %}</td>
       <td><form method="post" action="{{ url_for('admin_allocate') }}">
@@ -180,11 +183,11 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         <input name="uid" value="{{ u.suggested }}" pattern="[a-z_][a-z0-9_.\\-]{0,31}" required aria-label="username">
         <button type="submit">Allocate</button></form></td></tr>
   {% endfor %}</table>
-  {% else %}<p class="muted">Everyone in Entra has been allocated.</p>{% endif %}
+  {% else %}<p class="muted">Every Entra user has a POSIX account.</p>{% endif %}
 </section>
 
-<section class="panel" id="panel-allocated">
-  <h2>Allocated accounts</h2>
+<section class="panel" id="panel-directory">
+  <h2>All POSIX accounts in the directory</h2>
   <p class="sub">Always published, so file ownership keeps resolving. Inactive accounts can't log in and have no Samba password.</p>
   {% if accounts %}
   <table><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Status</th><th>Password</th><th>Last seen in Entra</th><th></th></tr>
@@ -218,7 +221,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
             <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
             <button type="submit" class="danger">Unlink {{ a.uid }} from {{ a.upn or 'Entra' }}</button>
           </form>
-          <p class="muted">It goes back to Imported, inactive, keeping its numbers.{% if a.pw_hash or a.nt_hash_enc %} A password set since the link is removed.{% endif %}</p>
+          <p class="muted">It goes back to POSIX accounts to link, inactive, keeping its numbers.{% if a.pw_hash or a.nt_hash_enc %} A password set since the link is removed.{% endif %}</p>
         </details>{% endif %}</td></tr>
   {% endfor %}</table>
   {% else %}<p class="muted">No accounts yet.</p>{% endif %}
@@ -386,12 +389,13 @@ def create_app(cfg, store=None, vlt=None):
             u["suggested"] = suggest_username(u["upn"], u["display_name"])
             u["maybe"] = maybe.get(u["oid"])
         # The tab and the members/guests filter switch in the browser; these set how the
-        # page opens: ?tab=imported|unallocated|allocated, ?who=members|guests.
-        tabs = [("imported", "Imported", len(imported)), ("unallocated", "Unallocated", len(unalloc)),
-                ("allocated", "Allocated", len(accounts))]
+        # page opens: ?tab=link|setup|directory, ?who=members|guests.
+        tabs = [("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
+                ("directory", "Directory", len(accounts))]
         tab = kw.pop("tab", None) or request.args.get("tab")
+        tab = OLD_TAB_KEYS.get(tab, tab)
         if tab not in [t[0] for t in tabs]:
-            tab = "imported" if imported else "unallocated" if unalloc else "allocated"
+            tab = "link" if imported else "setup" if unalloc else "directory"
         who = request.args.get("who")
         who = who if who in ("members", "guests") else ""
         n_guests = sum(u["guest"] for u in unalloc)
@@ -415,8 +419,8 @@ def create_app(cfg, store=None, vlt=None):
                                tuple(cfg["posix"]["id_range"]), cfg["posix"]["reserved_ids"],
                                source=f"portal:{u['oid']}")
         except (ValueError, KeyError) as e:
-            return render_admin(error=f"Could not allocate: {e}", tab="unallocated")
-        return redirect(url_for("admin", tab="unallocated",
+            return render_admin(error=f"Could not allocate: {e}", tab="setup")
+        return redirect(url_for("admin", tab="setup",
                                 ok=f"Allocated {r['uid']}: uid {r['uid_number']}, gid {r['gid_number']}"))
 
     @app.post("/admin/link")
@@ -427,12 +431,12 @@ def create_app(cfg, store=None, vlt=None):
         e = store.entra_user_by(tenants, request.form.get("to", ""))
         if not e:
             return render_admin(error=f"No Entra user {request.form.get('to', '')!r} in the latest sync.",
-                                tab="imported")
+                                tab="link")
         try:
             r = store.link(request.form.get("uid", ""), e["tid"], e["oid"], source=f"portal:{u['oid']}")
         except ValueError as err:
-            return render_admin(error=f"Could not link: {err}", tab="imported")
-        return redirect(url_for("admin", tab="imported",
+            return render_admin(error=f"Could not link: {err}", tab="link")
+        return redirect(url_for("admin", tab="link",
                                 ok=f"Linked {r['uid']} (uid {r['uid_number']}) to {r['upn']}"))
 
     @app.post("/admin/lock")
@@ -444,8 +448,8 @@ def create_app(cfg, store=None, vlt=None):
         try:
             store.lock(uid, request.form.get("reason"), source=f"portal:{u['oid']}")
         except ValueError as err:
-            return render_admin(error=f"Could not lock: {err}", tab="allocated")
-        return redirect(url_for("admin", tab="allocated",
+            return render_admin(error=f"Could not lock: {err}", tab="directory")
+        return redirect(url_for("admin", tab="directory",
                                 ok=f"Locked {uid}: no login, LDAP bind or Samba until it is unlocked."))
 
     @app.post("/admin/unlock")
@@ -457,8 +461,8 @@ def create_app(cfg, store=None, vlt=None):
         try:
             cleared = store.unlock(uid, source=f"portal:{u['oid']}")
         except ValueError as err:
-            return render_admin(error=f"Could not unlock: {err}", tab="allocated")
-        return redirect(url_for("admin", tab="allocated", ok=f"Unlocked {uid} (cleared: {', '.join(cleared)})."))
+            return render_admin(error=f"Could not unlock: {err}", tab="directory")
+        return redirect(url_for("admin", tab="directory", ok=f"Unlocked {uid} (cleared: {', '.join(cleared)})."))
 
     @app.post("/admin/unlink")
     def admin_unlink():
@@ -468,10 +472,10 @@ def create_app(cfg, store=None, vlt=None):
         try:
             r = store.unlink(request.form.get("uid", ""), source=f"portal:{u['oid']}")
         except ValueError as err:
-            return render_admin(error=f"Could not unlink: {err}", tab="allocated")
+            return render_admin(error=f"Could not unlink: {err}", tab="directory")
         note = {"held": " Its password imported from Samba is held for the next link.",
                 "dropped": " The password set since the link was removed."}.get(r["password"], "")
-        return redirect(url_for("admin", tab="imported",
+        return redirect(url_for("admin", tab="link",
                                 ok=f"Unlinked {r['uid']} (uid {r['uid_number']}) from {r['upn']}.{note}"))
 
     @app.get("/logout")

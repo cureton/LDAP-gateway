@@ -130,7 +130,7 @@ users over NTLM. Treat it like the passwords themselves.
 
 **Undoing a link**
 
-`unlink --uid mlee`, or **Unlink…** on the Allocated tab of `/admin`, puts a
+`unlink --uid mlee`, or **Unlink…** on the Directory tab of `/admin`, puts a
 linked account back to imported, awaiting an Entra identity. It keeps its
 uid, gid, home and shell, gets its original GECOS back, and is inactive until
 linked again. No number is retired, so files keep their owner. A password
@@ -173,7 +173,7 @@ While `shadow.enabled` is true (the default):
   one.
 - Unlinking keeps an imported hash and drops one made since the link.
   Clearing a password, or `map rm`, drops it.
-- The Allocated tab of `/admin` marks accounts that have a crypt hash.
+- The Directory tab of `/admin` marks accounts that have a crypt hash.
 
 To end the move: set `shadow.enabled: false` (no hashes are exported,
 checked or made any more; the next password change removes an account's),
@@ -186,7 +186,7 @@ then `entra-ldap purge-shadow --yes` to delete them all, and stop exporting
 2. At the next sync they appear as **unallocated**. You can see them in the
    portal's `/admin` page or with `python -m entraldap unallocated`. Both can
    show only members of the tenant or only B2B guests (Entra's `userType`):
-   **Show: Members / Guests** on the `/admin` page's **Unallocated** tab, or
+   **Show: Members / Guests** on the `/admin` page's **Entra users to set up** tab, or
    `unallocated --members` and `unallocated --guests`.
 3. Click **Allocate**, or run `allocate --oid <oid>`. The user gets the lowest
    free number at or above `id_range[0]` (1001 by default). The same number is
@@ -202,10 +202,16 @@ then `entra-ldap purge-shadow --yes` to delete them all, and stop exporting
 `allocate --all` allocates every enabled user that is still unallocated,
 guests included.
 
-The `/admin` page has three tabs: **Imported** (accounts from `/etc/passwd`
-awaiting an Entra identity), **Unallocated** and **Allocated**. To link an
-imported account, type in its **Link to** box: it suggests unallocated Entra
-users by name or UPN as you type.
+The `/admin` page has three tabs:
+
+| Tab | Lists | CLI |
+|---|---|---|
+| **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity yet | `imported` |
+| **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
+| **Directory** | every POSIX account published, linked or not | `map ls` |
+
+To link an imported account, type in its **Link to** box: it suggests Entra
+users with no POSIX account, by name or UPN, as you type.
 
 To adopt numbers that already own files, use
 `map add --uid-number N [--gid-number G] [--force]`. This is for migrations.
@@ -458,7 +464,7 @@ install, either reuse it or make two:
    `passwd --uid alice --clear`.
 
 **Locking an account.** `lock --uid alice [--reason "left the company"]`, or
-**Lock…** on the Allocated tab of `/admin`, stops an account everywhere, as
+**Lock…** on the Directory tab of `/admin`, stops an account everywhere, as
 if it were disabled in Entra: no LDAP bind, no Samba password, and the
 `inactive_shell` as its login shell. It stays published, so files keep their
 owner, and it keeps its password. The user can't undo it by setting a new
@@ -466,7 +472,7 @@ password, as they can a lockout after failed logins. `unlock --uid alice`, or
 **Unlock**, clears both kinds of lock. Each lock and unlock is in the audit
 log, with who did it and the reason.
 
-The Allocated tab also shows when each password was last set, and how: by
+The Directory tab also shows when each password was last set, and how: by
 the user (in the portal), by an admin, or imported from Samba.
 
 ## Signing in to the portal

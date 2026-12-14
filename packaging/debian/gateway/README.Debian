@@ -4,11 +4,13 @@ entra-ldap for Debian
 Two packages:
 
   entra-ldap      the LDAP gateway (service entra-ldap, LDAPS on port 636),
-                  the password portal's code (service entra-ldap-portal),
-                  and the admin command /usr/sbin/entra-ldap.
-  entra-ldap-web  Apache with mod_auth_openidc in front of the portal. It
-                  asks for the Entra tenant ID, the app's client ID and
-                  secret, the domain name and the portal's host name.
+                  the password portal's code, and the admin command
+                  /usr/sbin/entra-ldap.
+  entra-ldap-web  Apache with mod_auth_openidc, which signs people in and
+                  runs the portal through mod_wsgi (as the entra-ldap user,
+                  with no port of its own). It asks for the Entra tenant ID,
+                  the app's client ID and secret, the domain name and the
+                  portal's host name.
 
 Files
 -----
@@ -24,6 +26,8 @@ Files
                                        be decrypted.
   /etc/entra-ldap/web.env              the client secret and the secret
                                        Apache sends to the portal
+                                       (both .env files: root, group
+                                       entra-ldap, mode 640)
   /var/lib/entra-ldap/entraldap.db     the directory: uid/gid numbers,
                                        passwords (kept on purge)
 
@@ -66,6 +70,13 @@ After installing
    or on https://<host name>/admin.
 
 4. Users set their password on https://<host name>/.
+
+The portal's errors are in Apache's error log (/var/log/apache2/error.log).
+A reload of Apache restarts it.
+
+The entra-ldap package still ships the service entra-ldap-portal, which runs
+the portal on 127.0.0.1:8080 for use behind another web server. entra-ldap-web
+doesn't use it and turns it off.
 
 The admin command runs "python3 -m entraldap" with this host's config and
 secrets, as the entra-ldap user; see /usr/share/doc/entra-ldap/README.md

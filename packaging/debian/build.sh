@@ -2,9 +2,9 @@
 # Build the entra-ldap Debian packages (both architecture all):
 #   entra-ldap      the LDAP gateway, the password portal's code, their
 #                   systemd services and the admin command entra-ldap
-#   entra-ldap-web  Apache with mod_auth_openidc in front of the portal; asks
-#                   for the tenant ID, client ID and secret, domain name and
-#                   the portal's host name
+#   entra-ldap-web  Apache with mod_auth_openidc, running the portal through
+#                   mod_wsgi; asks for the tenant ID, client ID and secret,
+#                   domain name and the portal's host name
 #
 # Usage: packaging/debian/build.sh
 # Needs dpkg-deb; no root. Packages are written to
@@ -98,7 +98,8 @@ echo "$dist/entra-ldap_${VERSION}_all.deb"
 # ---- entra-ldap-web -----------------------------------------------------------
 w=$here/web
 root=$work/entra-ldap-web
-install -d -m 755 "$root/DEBIAN"
+install -d -m 755 "$root/DEBIAN" "$root/usr/share/entra-ldap-web"
+install -m 644 "$w/portal.wsgi" "$root/usr/share/entra-ldap-web/portal.wsgi"
 docs entra-ldap-web "$root"
 for f in config postinst prerm postrm; do
 	install -m 755 "$w/$f" "$root/DEBIAN/$f"
@@ -111,14 +112,14 @@ Version: $VERSION
 Architecture: all
 Maintainer: $maintainer
 Installed-Size: $size
-Depends: entra-ldap (= $VERSION), apache2, libapache2-mod-auth-openidc, ssl-cert,
- debconf (>= 0.5) | debconf-2.0, init-system-helpers
+Depends: entra-ldap (= $VERSION), apache2, libapache2-mod-auth-openidc,
+ libapache2-mod-wsgi-py3, ssl-cert, debconf (>= 0.5) | debconf-2.0, init-system-helpers
 Section: net
 Priority: optional
 Homepage: https://github.com/cureton/LDAP-gateway
 Description: Apache sign-in with Microsoft Entra ID for the entra-ldap portal
  Sets up Apache with mod_auth_openidc in front of entra-ldap's password
- portal. It asks for the Entra tenant ID, the app registration's client ID
+ portal, which Apache runs through mod_wsgi. It asks for the Entra tenant ID, the app registration's client ID
  and secret, the domain name (which gives the LDAP base DN) and the
  portal's host name. It writes the Apache site, enables it over HTTPS, and
  configures the gateway's tenant, which it reads users from with the same

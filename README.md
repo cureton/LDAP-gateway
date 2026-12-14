@@ -328,9 +328,19 @@ install, either reuse it or make two:
 
 The portal doesn't talk to Entra itself. Apache's
 [mod_auth_openidc](https://github.com/OpenIDC/mod_auth_openidc) signs people in
-with Entra, checks the ID token, and proxies to the portal on `127.0.0.1:8080`.
-[`apache-entra-ldap-portal.conf`](apache-entra-ldap-portal.conf) is a complete
-example.
+with Entra, checks the ID token, and hands the request to the portal in one
+of two ways:
+
+- **mod_wsgi**, as the `entra-ldap-web` Debian package sets it up. Apache runs
+  the portal in a daemon process as the `entra-ldap` user, through
+  `entraldap/wsgi.py`, which reads `secrets.env` and `web.env` itself. The
+  portal has no port of its own.
+- **A reverse proxy** to the standalone portal (`python -m entraldap portal`,
+  which uses waitress) on `127.0.0.1:8080`, set by `portal.listen_port`.
+  [`apache-entra-ldap-portal.conf`](apache-entra-ldap-portal.conf) is a
+  complete example.
+
+The headers below are the same either way.
 
 ```
  browser ──HTTPS──► Apache + mod_auth_openidc ──HTTP, 127.0.0.1──► portal
@@ -345,8 +355,8 @@ example.
   `tenants` is refused.
 - **Proxy secret.** Apache also sends `X-EntraLDAP-Proxy-Secret`, which the
   portal compares with `ENTRALDAP_PORTAL_PROXY_SECRET`. A request without it
-  gets 403. This stops a local user from connecting to port 8080 directly
-  and sending made-up claims. Apache first removes both headers from what the
+  gets 403. Behind a reverse proxy, this stops a local user from connecting
+  to port 8080 directly and sending made-up claims. Apache first removes both headers from what the
   browser sent.
 - **Signing in again.** A password change needs a sign-in from the last 10
   minutes (`reauth_max_age_seconds`), and the admin page one from the last

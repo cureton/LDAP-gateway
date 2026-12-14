@@ -29,8 +29,10 @@ EOF
 		)
 		mv "$SECRETS.new" "$SECRETS"
 	fi
-	chown root:root "$SECRETS"
-	chmod 600 "$SECRETS"
+	# Readable by the entra-ldap group: under entra-ldap-web, Apache's mod_wsgi
+	# runs the portal as entra-ldap and the portal reads this file itself.
+	chown root:entra-ldap "$SECRETS"
+	chmod 640 "$SECRETS"
 
 	# The self-signed certificate the default config uses for LDAPS.
 	if [ ! -e /etc/ssl/private/ssl-cert-snakeoil.key ] && command -v make-ssl-cert >/dev/null; then
@@ -48,8 +50,16 @@ configure|abort-upgrade|abort-deconfigure|abort-remove)
 		if ! deb-systemd-invoke restart entra-ldap.service; then
 			echo "entra-ldap: the LDAP service didn't start; see: journalctl -u entra-ldap" >&2
 		fi
-		# Enabled by entra-ldap-web; pick up the new code if it runs.
+		# If you run the portal as a service yourself, pick up the new code.
 		deb-systemd-invoke try-restart entra-ldap-portal.service >/dev/null || true
+	fi
+	# entra-ldap-web runs the portal in Apache: a reload restarts it with the new code.
+	if [ -e /etc/apache2/sites-enabled/entra-ldap-web.conf ]; then
+		if [ -d /run/systemd/system ]; then
+			deb-systemd-invoke reload apache2.service >/dev/null || true
+		elif command -v invoke-rc.d >/dev/null; then
+			invoke-rc.d apache2 reload || true
+		fi
 	fi
 	if [ "$1" = configure ] && [ ! -e /etc/entra-ldap/config.d/50-web.yaml ]; then
 		echo "entra-ldap: no Entra tenant is configured yet; install entra-ldap-web to set it up." >&2

@@ -48,6 +48,34 @@ jobs:
           apt-get install -y --no-install-recommends python3-ldap3 libldap2
           python3 tests/test_ldap_libldap.py
           python3 tests/test_e2e.py
+          python3 tests/test_wsgi.py
+
+      - name: Install the web package
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          debconf-set-selections <<'EOF'
+          entra-ldap-web entra-ldap-web/tenant-id string 11111111-2222-3333-4444-555555555555
+          entra-ldap-web entra-ldap-web/client-id string 22222222-0000-0000-0000-000000000000
+          entra-ldap-web entra-ldap-web/client-secret password ci-client-secret
+          entra-ldap-web entra-ldap-web/domain string example.com
+          entra-ldap-web entra-ldap-web/hostname string ldap.example.com
+          EOF
+          apt-get install -y --no-install-recommends ./dist/entra-ldap-web_*_all.deb
+          # postinst disables the site if Apache rejects it.
+          test -e /etc/apache2/sites-enabled/entra-ldap-web.conf
+          apache2ctl configtest
+          grep -Eq '^ *WSGIScriptAlias +/ +/usr/share/entra-ldap-web/portal\.wsgi$' /etc/apache2/sites-available/entra-ldap-web.conf
+          if grep -q ProxyPass /etc/apache2/sites-available/entra-ldap-web.conf; then exit 1; fi
+          stat -c '%U:%G %a %n' /etc/entra-ldap/secrets.env /etc/entra-ldap/web.env
+          # The portal as mod_wsgi loads it: as entra-ldap, reading the secrets itself.
+          cd /var/lib/entra-ldap
+          runuser -u entra-ldap -- python3 -P -c '
+          import sys; sys.path.insert(0, "/usr/lib/entra-ldap")
+          ns = {}; exec(open("/usr/share/entra-ldap-web/portal.wsgi").read(), ns)
+          r = ns["application"].test_client().get("/")
+          assert r.status_code == 403, r.status_code   # no proxy secret
+          print("portal.wsgi loads as entra-ldap: OK")'
 
       - uses: actions/upload-artifact@v7
         with:

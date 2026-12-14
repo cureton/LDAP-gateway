@@ -9,6 +9,7 @@ APACHE_SECRETS=/etc/apache2/entra-ldap-web-secrets.conf
 SITE=/etc/apache2/sites-available/entra-ldap-web.conf
 # Your own certificate: SSLCertificateFile and SSLCertificateKeyFile lines.
 TLS=/etc/apache2/entra-ldap-web-tls.conf
+WSGI=/usr/share/entra-ldap-web/portal.wsgi
 GUID='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
 DNSNAME='^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$'
 
@@ -23,10 +24,11 @@ random_hex() {
 	head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
 }
 
-# write FILE MODE: write stdin to FILE atomically, owned by root.
+# write FILE MODE [GROUP]: write stdin to FILE atomically, owned by root and
+# GROUP (default root).
 write() {
 	(umask 077; cat > "$1.new")
-	chown root:root "$1.new"
+	chown "root:${3:-root}" "$1.new"
 	chmod "$2" "$1.new"
 	mv "$1.new" "$1"
 }
@@ -87,7 +89,8 @@ configure() {
 	install -d -m 755 /etc/entra-ldap/config.d
 
 	# The gateway and the portal read these.
-	write "$WEBENV" 600 <<EOF
+	# The portal runs as entra-ldap under mod_wsgi and reads this file itself.
+	write "$WEBENV" 640 entra-ldap <<EOF
 # Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
 ENTRALDAP_WEB_CLIENT_SECRET='$CLIENT_SECRET'
 ENTRALDAP_PORTAL_PROXY_SECRET='$PROXY_SECRET'
@@ -98,8 +101,6 @@ EOF
 # To override a setting, add a later file such as 60-local.yaml.
 base_dn: "$BASE_DN"
 portal:
-  listen_host: "127.0.0.1"
-  listen_port: 8080
   public_url: "$URL"
   proxy_secret_env: ENTRALDAP_PORTAL_PROXY_SECRET
   oidc_redirect_path: /oidc/redirect
@@ -119,7 +120,8 @@ EOF
 	write "$SITE" 644 <<EOF
 # Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
 # The entra-ldap password portal. mod_auth_openidc signs people in with
-# Microsoft Entra ID and passes the ID token's claims to the portal.
+# Microsoft Entra ID and passes the ID token's claims to the portal, which
+# mod_wsgi runs in a daemon process as the entra-ldap user.
 
 Include $APACHE_SECRETS
 
@@ -160,19 +162,25 @@ $TLS_LINES
     RequestHeader unset X-EntraLDAP-Proxy-Secret early
     RequestHeader set   X-EntraLDAP-Claims "%{OIDC_id_token_payload}e" env=OIDC_id_token_payload
     RequestHeader set   X-EntraLDAP-Proxy-Secret "\${ENTRALDAP_PROXY_SECRET}"
-    RequestHeader set   X-Forwarded-Proto "https"
 
-    ProxyPreserveHost On
-    ProxyPass        /oidc/redirect !
-    ProxyPass        / http://127.0.0.1:8080/
-    ProxyPassReverse / http://127.0.0.1:8080/
+    # mod_auth_openidc answers /oidc/redirect itself; everything else is the portal.
+    WSGIDaemonProcess entra-ldap-portal user=entra-ldap group=entra-ldap \\
+        processes=1 threads=8 home=/var/lib/entra-ldap \\
+        python-path=/usr/lib/entra-ldap display-name=%{GROUP}
+    WSGIProcessGroup     entra-ldap-portal
+    WSGIApplicationGroup %{GLOBAL}
+    WSGIScriptAlias      / $WSGI
+    <Directory $(dirname "$WSGI")>
+        Require all granted
+    </Directory>
 </VirtualHost>
 EOF
 
-	# The secret is now in root-only files; don't keep it in debconf too.
+	# The secret is now in files only root and entra-ldap can read; don't keep
+	# it in debconf too.
 	db_set entra-ldap-web/client-secret ""
 
-	a2enmod -q ssl headers proxy proxy_http auth_openidc >/dev/null
+	a2enmod -q ssl headers wsgi auth_openidc >/dev/null
 	a2ensite -q entra-ldap-web >/dev/null
 	if ! apache2ctl configtest >/dev/null 2>&1; then
 		apache2ctl configtest >&2 || true
@@ -180,15 +188,17 @@ EOF
 		echo "entra-ldap-web: Apache rejected the configuration, so the site is disabled; see above." >&2
 		return 0
 	fi
-	reload_apache
 
-	deb-systemd-helper unmask entra-ldap-portal.service >/dev/null || true
-	deb-systemd-helper enable entra-ldap-portal.service >/dev/null || true
+	# The portal used to run as its own service on 127.0.0.1:8080. Apache runs
+	# it now, so stop that service, which would hold the port for nothing.
+	deb-systemd-helper disable entra-ldap-portal.service >/dev/null || true
 	if [ -d /run/systemd/system ]; then
-		systemctl --system daemon-reload >/dev/null || true
-		deb-systemd-invoke restart entra-ldap.service entra-ldap-portal.service ||
-			echo "entra-ldap-web: a service didn't start; see: journalctl -u entra-ldap -u entra-ldap-portal" >&2
+		deb-systemd-invoke stop entra-ldap-portal.service >/dev/null || true
+		deb-systemd-invoke restart entra-ldap.service ||
+			echo "entra-ldap-web: the LDAP service didn't start; see: journalctl -u entra-ldap" >&2
 	fi
+	# A reload also restarts the portal's daemon process, so it reads the new settings.
+	reload_apache
 
 	cat >&2 <<EOF
 entra-ldap-web: the password portal is at $URL/
@@ -197,6 +207,7 @@ entra-ldap-web: the password portal is at $URL/
    User.Read.All with admin consent.
  - Apache and LDAPS use Debian's self-signed certificate unless you set
    others; see /usr/share/doc/entra-ldap/README.Debian.
+ - Apache runs the portal (mod_wsgi); its errors are in Apache's error log.
  - The LDAP base DN is $BASE_DN. Give users numbers with
    'entra-ldap unallocated' and 'entra-ldap allocate', or on $URL/admin.
 EOF

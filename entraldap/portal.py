@@ -71,6 +71,9 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 {% endif %}
 </main></body></html>"""
 
+# How a password was set (passwords.changed_via), as the admin page says it.
+PASSWORD_VIA = {"portal": "by the user", "admin": "by an admin", "pdbedit-import": "imported from Samba"}
+
 ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Directory admin</title>
 <style>
@@ -83,7 +86,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  h2{font-size:16px;margin:0 0 4px}p.sub{color:var(--muted);margin:0 0 14px}
  table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:8px 10px;border-top:1px solid var(--line);vertical-align:middle;white-space:nowrap}
  th{font-weight:600;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.03em;border-top:0}
- td.num{font-variant-numeric:tabular-nums}
+ td.num{font-variant-numeric:tabular-nums}td.wrap{white-space:normal;min-width:220px}td.upn{white-space:normal;overflow-wrap:anywhere;min-width:180px}
  input{padding:6px 8px;font:inherit;border:1px solid #d2d2d7;border-radius:6px;width:150px}
  button{padding:6px 12px;font:inherit;font-weight:600;color:#fff;background:var(--accent);border:0;border-radius:6px;cursor:pointer}
  form{display:flex;gap:8px;margin:0}
@@ -91,20 +94,53 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .active{background:#e6f4ea;color:var(--ok)}.inactive{background:#fdf0e1;color:var(--warn)}.dis{background:#eee;color:var(--muted)}
  .msg{padding:10px 14px;border-radius:8px;margin:0 0 16px}.err{background:#fce8e6;color:var(--bad)}.okm{background:#e6f4ea;color:var(--ok)}
  .muted{color:var(--muted)}
+ .guest{background:#e8f0fe;color:var(--accent)}
+ /* tabs: the radio buttons are hidden, their labels are the tabs */
+ input.tab,input.who{position:absolute;opacity:0;pointer-events:none}
+ .tabbar{display:flex;gap:4px;margin-bottom:-1px;position:relative}
+ .tabbar label{padding:9px 16px;font-weight:600;color:var(--muted);cursor:pointer;border:1px solid transparent;border-radius:10px 10px 0 0}
+ .tabbar label:hover{color:var(--fg)}
+ .count{display:inline-block;min-width:22px;padding:0 6px;margin-left:4px;border-radius:99px;background:#e8e8ed;font-size:12px;text-align:center}
+ .panel{display:none;border-top-left-radius:0}
+ #tab-imported:checked~.tabbar label[for=tab-imported],#tab-unallocated:checked~.tabbar label[for=tab-unallocated],
+ #tab-allocated:checked~.tabbar label[for=tab-allocated]{color:var(--fg);background:#fff;border-color:var(--line);border-bottom-color:#fff}
+ #tab-imported:checked~#panel-imported,#tab-unallocated:checked~#panel-unallocated,
+ #tab-allocated:checked~#panel-allocated{display:block}
+ #tab-imported:focus-visible~.tabbar label[for=tab-imported],#tab-unallocated:focus-visible~.tabbar label[for=tab-unallocated],
+ #tab-allocated:focus-visible~.tabbar label[for=tab-allocated]{outline:2px solid var(--accent)}
+ .filter{margin:0 0 12px;color:var(--muted)}.filter label{margin-left:12px;color:var(--accent);cursor:pointer}
+ #who-all:checked~.filter label[for=who-all],#who-members:checked~.filter label[for=who-members],
+ #who-guests:checked~.filter label[for=who-guests]{color:var(--fg);font-weight:600;cursor:default}
+ #who-members:checked~table tr.guest-row,#who-guests:checked~table tr.member-row{display:none}
+ label.jump{cursor:pointer}
+ details.undo summary{cursor:pointer;color:var(--muted)}details.undo[open]{max-width:170px}
+ details.undo form{margin:8px 0 4px}details.undo p{margin:0;font-size:12px}
+ button.danger{background:var(--bad)}
+ details.undo form{flex-wrap:wrap}
+ .locked{background:#fce8e6;color:var(--bad)}.small{font-size:12px}
+ td.st{white-space:normal;min-width:150px}
+ td.actions{white-space:normal;width:170px;min-width:170px}td.actions>form{margin-bottom:6px}
 </style></head><body><main>
 <header><h1>Directory admin</h1><span><a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
 {% if error %}<div class="msg err">{{ error }}</div>{% endif %}
 {% if ok %}<div class="msg okm">{{ ok }}</div>{% endif %}
 
-{% if imported %}
-<section>
-  <h2>Imported accounts awaiting an Entra identity ({{ imported|length }})</h2>
+{# Tabs without script (the CSP allows none): hidden radio buttons, their labels as the
+   tab bar, and CSS that shows the panel of the checked one. The server checks the tab
+   to open; after that, switching is instant. #}
+<div class="tabset">
+{% for key, label, n in tabs %}<input type="radio" name="tab" class="tab" id="tab-{{ key }}"{% if key == tab %} checked{% endif %}>{% endfor %}
+<nav class="tabbar">{% for key, label, n in tabs %}<label for="tab-{{ key }}">{{ label }} <span class="count">{{ n }}</span></label>{% endfor %}</nav>
+
+<section class="panel" id="panel-imported">
+  <h2>Imported accounts awaiting an Entra identity</h2>
   <p class="sub">From /etc/passwd. Their numbers are already published (inactive). Linking keeps uid, gid, home and shell, and activates the account.</p>
+  {% if imported %}
   <table><tr><th>Username</th><th>UID</th><th>GID</th><th>GECOS name</th><th>Suggested Entra user</th><th>Link to UPN / object ID</th></tr>
   {% for r in imported %}
     <tr><td>{{ r.legacy.uid }}</td><td class="num">{{ r.legacy.uid_number }}</td><td class="num">{{ r.legacy.gid_number }}</td>
       <td>{{ r.legacy.gecos.split(',')[0] }}</td>
-      <td>{% for c in r.candidates %}
+      <td class="wrap">{% for c in r.candidates %}
         <form method="post" action="{{ url_for('admin_link') }}" style="margin:2px 0">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ r.legacy.uid }}">
           <input type="hidden" name="to" value="{{ c.oid }}">
@@ -113,20 +149,29 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         </form>{% else %}<span class="muted">no likely match</span>{% endfor %}</td>
       <td><form method="post" action="{{ url_for('admin_link') }}">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ r.legacy.uid }}">
-        <input name="to" placeholder="user@contoso.com" required aria-label="Entra UPN or object ID" style="width:190px">
+        <input name="to" list="entra-users" autocomplete="off" placeholder="name or user@contoso.com" required
+          aria-label="Entra UPN or object ID" style="width:230px">
         <button type="submit">Link</button></form></td></tr>
   {% endfor %}</table>
+  {# Suggestions as you type, matching name or UPN: every unallocated Entra user. No script needed. #}
+  <datalist id="entra-users">{% for u in unallocated %}
+    <option value="{{ u.upn or u.oid }}">{{ u.display_name or u.upn or u.oid }}{% if u.guest %} (guest){% endif %}{% if not u.enabled %} (disabled){% endif %}</option>{% endfor %}
+  </datalist>
+  {% else %}<p class="muted">No imported accounts are waiting: every one has been linked, or none were imported.</p>{% endif %}
 </section>
-{% endif %}
 
-<section>
-  <h2>Unallocated Entra users ({{ unallocated|length }})</h2>
+<section class="panel" id="panel-unallocated">
+  <h2>Unallocated Entra users</h2>
   <p class="sub">In Entra but with no uid/gid yet. Allocating gives the next free number from {{ id_lo }} upward, used as both uid and gid.</p>
   {% if unallocated %}
+  {# Members / guests filter, also without script: rows carry their kind, CSS hides the others. #}
+  {% for key, label, n in who_tabs %}<input type="radio" name="who" class="who" id="who-{{ key or 'all' }}"{% if key == who %} checked{% endif %}>{% endfor %}
+  <p class="filter">Show:{% for key, label, n in who_tabs %} <label for="who-{{ key or 'all' }}">{{ label }} ({{ n }})</label>{% endfor %}</p>
   <table><tr><th>Name</th><th>UPN</th><th>Entra</th><th>Username</th></tr>
   {% for u in unallocated %}
-    <tr><td>{{ u.display_name or '' }}{% if u.maybe %}<br><span class="pill inactive">may be imported account {{ u.maybe }} — link instead</span>{% endif %}</td><td>{{ u.upn or '' }}</td>
-      <td>{% if u.enabled %}<span class="pill active">enabled</span>{% else %}<span class="pill dis">disabled</span>{% endif %}</td>
+    <tr class="{{ 'guest-row' if u.guest else 'member-row' }}"><td>{{ u.display_name or '' }}{% if u.maybe %}<br><label for="tab-imported" class="pill inactive jump">may be imported account {{ u.maybe }} — link instead</label>{% endif %}</td><td class="upn">{{ u.upn or '' }}</td>
+      <td>{% if u.enabled %}<span class="pill active">enabled</span>{% else %}<span class="pill dis">disabled</span>{% endif %}
+        {% if u.guest %}<span class="pill guest">guest</span>{% endif %}</td>
       <td><form method="post" action="{{ url_for('admin_allocate') }}">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tid" value="{{ u.tid }}">
         <input type="hidden" name="oid" value="{{ u.oid }}">
@@ -136,17 +181,46 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   {% else %}<p class="muted">Everyone in Entra has been allocated.</p>{% endif %}
 </section>
 
-<section>
-  <h2>Allocated accounts ({{ accounts|length }})</h2>
+<section class="panel" id="panel-allocated">
+  <h2>Allocated accounts</h2>
   <p class="sub">Always published, so file ownership keeps resolving. Inactive accounts can't log in and have no Samba password.</p>
-  <table><tr><th>Username</th><th>UID</th><th>GID</th><th>Name</th><th>Status</th><th>Password</th><th>Last seen in Entra</th></tr>
+  {% if accounts %}
+  <table><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Status</th><th>Password</th><th>Last seen in Entra</th><th></th></tr>
   {% for a in accounts %}
-    <tr><td>{{ a.uid }}</td><td class="num">{{ a.uid_number }}</td><td class="num">{{ a.gid_number or a.uid_number }}</td>
-      <td>{{ a.display_name or '' }}</td>
-      <td>{% if a.active %}<span class="pill active">active</span>{% else %}<span class="pill inactive">{{ a.status }}</span>{% endif %}</td>
-      <td>{{ 'set' if a.pw_hash else '—' }}</td><td class="muted">{{ a.last_seen_fmt }}</td></tr>
+    <tr><td>{{ a.uid }}</td><td class="num">{{ a.uid_number }} / {{ a.gid_number or a.uid_number }}</td>
+      <td>{{ a.display_name or '' }}{% if a.upn and not a.imported %}<br><span class="muted">{{ a.upn }}</span>{% endif %}</td>
+      <td class="st">{% if a.active %}<span class="pill active">active</span>{% elif a.locked_at %}<span class="pill locked">locked by admin</span>{% else %}<span class="pill inactive">{{ a.status }}</span>{% endif %}
+        {% if a.samba.get('locked') == '1' %}<span class="pill locked">locked out</span>{% endif %}
+        {% if a.locked_at %}<br><span class="muted small">{{ a.locked_fmt }}{% if a.lock_reason %} · {{ a.lock_reason }}{% endif %}</span>{% endif %}</td>
+      <td>{% if a.pw_set_fmt %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>{% else %}<span class="muted">not set</span>{% endif %}</td>
+      <td class="muted">{{ a.last_seen_fmt }}</td>
+      <td class="actions">{% if not a.imported %}
+        {% if a.locked_at or a.samba.get('locked') == '1' %}
+        <form method="post" action="{{ url_for('admin_unlock') }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
+          <button type="submit">Unlock</button></form>
+        {% endif %}{% if not a.locked_at %}
+        <details class="undo"><summary>Lock…</summary>
+          <form method="post" action="{{ url_for('admin_lock') }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
+            <input name="reason" maxlength="200" placeholder="reason (optional)" aria-label="reason" style="width:100%">
+            <button type="submit" class="danger">Lock {{ a.uid }}</button>
+          </form>
+          <p class="muted">No login, LDAP bind or Samba until unlocked. The password is kept.</p>
+        </details>{% endif %}{% endif %}
+      {% if a.legacy_gecos is not none and not a.imported %}
+        {# Imported, then linked: can go back. No script, so no confirm dialog: two clicks instead. #}
+        <details class="undo"><summary>Unlink…</summary>
+          <form method="post" action="{{ url_for('admin_unlink') }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
+            <button type="submit" class="danger">Unlink {{ a.uid }} from {{ a.upn or 'Entra' }}</button>
+          </form>
+          <p class="muted">It goes back to Imported, inactive, keeping its numbers.{% if a.pw_hash or a.nt_hash_enc %} A password set since the link is removed.{% endif %}</p>
+        </details>{% endif %}</td></tr>
   {% endfor %}</table>
+  {% else %}<p class="muted">No accounts yet.</p>{% endif %}
 </section>
+</div>
 </main></body></html>"""
 
 
@@ -220,6 +294,8 @@ def create_app(cfg, store=None, vlt=None):
         row = store.find_active(list(tenants), s["max_staleness_seconds"],
                                 s["require_account_enabled"], tid=u["tid"], oid=u["oid"])
         if not row:
+            if store.is_locked(u["tid"], u["oid"]):
+                return None, "Your account has been locked by an administrator. Contact IT."
             return None, ("Your account isn't linked to a Unix/Samba account, or it isn't active "
                           "in the directory yet. Contact IT if you think this is wrong.")
         return {"uid": row["uid"], "tid": row["tid"], "oid": row["oid"],
@@ -287,6 +363,12 @@ def create_app(cfg, store=None, vlt=None):
         for a in accounts:
             a["last_seen_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(a["last_seen"])) \
                 if a.get("last_seen") else "never"
+            has_pw = a.get("nt_hash_enc") or a.get("pw_hash")
+            a["pw_set_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(a["pwd_last_set"])) \
+                if has_pw and a.get("pwd_last_set") else None
+            a["pw_via"] = PASSWORD_VIA.get(a.get("changed_via"), a.get("changed_via") or "")
+            a["locked_fmt"] = time.strftime("locked %Y-%m-%d %H:%M", time.localtime(a["locked_at"])) \
+                if a.get("locked_at") else None
         unalloc = store.unallocated(list(tenants))
         imported = match(store.legacy_accounts(), unalloc)
         maybe = {}
@@ -296,7 +378,20 @@ def create_app(cfg, store=None, vlt=None):
         for u in unalloc:
             u["suggested"] = suggest_username(u["upn"], u["display_name"])
             u["maybe"] = maybe.get(u["oid"])
+        # The tab and the members/guests filter switch in the browser; these set how the
+        # page opens: ?tab=imported|unallocated|allocated, ?who=members|guests.
+        tabs = [("imported", "Imported", len(imported)), ("unallocated", "Unallocated", len(unalloc)),
+                ("allocated", "Allocated", len(accounts))]
+        tab = kw.pop("tab", None) or request.args.get("tab")
+        if tab not in [t[0] for t in tabs]:
+            tab = "imported" if imported else "unallocated" if unalloc else "allocated"
+        who = request.args.get("who")
+        who = who if who in ("members", "guests") else ""
+        n_guests = sum(u["guest"] for u in unalloc)
+        who_tabs = [("", "All", len(unalloc)), ("members", "Members", len(unalloc) - n_guests),
+                    ("guests", "Guests", n_guests)]
         return render_template_string(ADMIN_PAGE, accounts=accounts, unallocated=unalloc, imported=imported,
+                                      tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,
                                       id_lo=cfg["posix"]["id_range"][0], csrf=session["csrf"], **kw)
 
     @app.get("/admin")
@@ -313,8 +408,9 @@ def create_app(cfg, store=None, vlt=None):
                                tuple(cfg["posix"]["id_range"]), cfg["posix"]["reserved_ids"],
                                source=f"portal:{u['oid']}")
         except (ValueError, KeyError) as e:
-            return render_admin(error=f"Could not allocate: {e}")
-        return redirect(url_for("admin", ok=f"Allocated {r['uid']}: uid {r['uid_number']}, gid {r['gid_number']}"))
+            return render_admin(error=f"Could not allocate: {e}", tab="unallocated")
+        return redirect(url_for("admin", tab="unallocated",
+                                ok=f"Allocated {r['uid']}: uid {r['uid_number']}, gid {r['gid_number']}"))
 
     @app.post("/admin/link")
     def admin_link():
@@ -323,12 +419,53 @@ def create_app(cfg, store=None, vlt=None):
             abort(400)
         e = store.entra_user_by(tenants, request.form.get("to", ""))
         if not e:
-            return render_admin(error=f"No Entra user {request.form.get('to', '')!r} in the latest sync.")
+            return render_admin(error=f"No Entra user {request.form.get('to', '')!r} in the latest sync.",
+                                tab="imported")
         try:
             r = store.link(request.form.get("uid", ""), e["tid"], e["oid"], source=f"portal:{u['oid']}")
         except ValueError as err:
-            return render_admin(error=f"Could not link: {err}")
-        return redirect(url_for("admin", ok=f"Linked {r['uid']} (uid {r['uid_number']}) to {r['upn']}"))
+            return render_admin(error=f"Could not link: {err}", tab="imported")
+        return redirect(url_for("admin", tab="imported",
+                                ok=f"Linked {r['uid']} (uid {r['uid_number']}) to {r['upn']}"))
+
+    @app.post("/admin/lock")
+    def admin_lock():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        uid = request.form.get("uid", "")
+        try:
+            store.lock(uid, request.form.get("reason"), source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not lock: {err}", tab="allocated")
+        return redirect(url_for("admin", tab="allocated",
+                                ok=f"Locked {uid}: no login, LDAP bind or Samba until it is unlocked."))
+
+    @app.post("/admin/unlock")
+    def admin_unlock():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        uid = request.form.get("uid", "")
+        try:
+            cleared = store.unlock(uid, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not unlock: {err}", tab="allocated")
+        return redirect(url_for("admin", tab="allocated", ok=f"Unlocked {uid} (cleared: {', '.join(cleared)})."))
+
+    @app.post("/admin/unlink")
+    def admin_unlink():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        try:
+            r = store.unlink(request.form.get("uid", ""), source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not unlink: {err}", tab="allocated")
+        note = {"held": " Its password imported from Samba is held for the next link.",
+                "dropped": " The password set since the link was removed."}.get(r["password"], "")
+        return redirect(url_for("admin", tab="imported",
+                                ok=f"Unlinked {r['uid']} (uid {r['uid_number']}) from {r['upn']}.{note}"))
 
     @app.get("/logout")
     def logout():

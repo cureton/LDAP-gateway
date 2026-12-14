@@ -81,7 +81,10 @@ def main(argv=None):
     hp = sub.add_parser("hash-password", help="hash a bind password for config.yaml")
     hp.add_argument("--password", help="(default: prompt)")
 
-    sub.add_parser("unallocated", help="list Entra users that have no uid/gid yet")
+    un = sub.add_parser("unallocated", help="list Entra users that have no uid/gid yet")
+    who = un.add_mutually_exclusive_group()
+    who.add_argument("--members", action="store_true", help="only members of the tenant, not guests")
+    who.add_argument("--guests", action="store_true", help="only B2B guests")
     al = sub.add_parser("allocate", help="give Entra user(s) the next free uid==gid")
     al.add_argument("--oid", help="Entra object ID")
     al.add_argument("--tid", help="tenant ID (optional with one tenant)")
@@ -107,6 +110,13 @@ def main(argv=None):
     ln = sub.add_parser("link", help="link an imported account to an Entra user")
     ln.add_argument("--uid", required=True, help="imported username")
     ln.add_argument("--to", required=True, help="Entra UPN, mail or object ID")
+    ul = sub.add_parser("unlink", help="undo link: the account goes back to imported, awaiting an Entra user")
+    ul.add_argument("--uid", required=True, help="username")
+    lk = sub.add_parser("lock", help="lock an account: no login, LDAP bind or Samba until unlocked")
+    lk.add_argument("--uid", required=True)
+    lk.add_argument("--reason", help="kept in the audit log and shown on /admin")
+    uk = sub.add_parser("unlock", help="clear an admin lock and a lockout after failed logins")
+    uk.add_argument("--uid", required=True)
 
     pw = sub.add_parser("passwd", help="admin: set, clear or unlock a user's password")
     pw.add_argument("--uid", required=True)
@@ -155,11 +165,12 @@ def main(argv=None):
         serve_portal(cfg)
 
     elif args.cmd == "unallocated":
-        rows = store.unallocated(tenants)
+        rows = store.unallocated(tenants, guests=True if args.guests else False if args.members else None)
         if not rows:
-            print("no unallocated Entra users")
+            print("no unallocated Entra " + ("guests" if args.guests else "members" if args.members else "users"))
         for u in rows:
-            print(f"{'' if u['enabled'] else '(disabled) '}{u['display_name'] or '':<28} {u['upn'] or '':<34} "
+            tags = ("" if u["enabled"] else "(disabled) ") + ("(guest) " if u["guest"] else "")
+            print(f"{tags}{u['display_name'] or '':<28} {u['upn'] or '':<34} "
                   f"oid={u['oid']}  suggested={suggest_username(u['upn'], u['display_name'])}")
 
     elif args.cmd == "allocate":
@@ -275,6 +286,32 @@ def main(argv=None):
         except ValueError as err:
             sys.exit(str(err))
         print(f"linked {res['uid']} (uid {res['uid_number']}) -> {res['upn']}")
+
+    elif args.cmd == "unlink":
+        try:
+            res = store.unlink(args.uid, source="cli")
+        except ValueError as err:
+            sys.exit(str(err))
+        print(f"unlinked {res['uid']} (uid {res['uid_number']}) from {res['upn']}; "
+              "it is inactive until linked again")
+        if res["password"] == "held":
+            print("its password imported from Samba is held for the next link")
+        elif res["password"] == "dropped":
+            print("the password set since the link was removed; set one after linking again")
+
+    elif args.cmd == "lock":
+        try:
+            store.lock(args.uid, args.reason, source="cli")
+        except ValueError as err:
+            sys.exit(str(err))
+        print(f"locked {args.uid}: no login, LDAP bind or Samba until 'unlock --uid {args.uid}'")
+
+    elif args.cmd == "unlock":
+        try:
+            cleared = store.unlock(args.uid, source="cli")
+        except ValueError as err:
+            sys.exit(str(err))
+        print(f"unlocked {args.uid} (cleared: {', '.join(cleared)})")
 
     elif args.cmd == "passwd":
         from .passwords import hash_password, nt_hash, policy_errors

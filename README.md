@@ -27,6 +27,7 @@ python -m entraldap import-passwd --passwd /etc/passwd --group /etc/group
 python -m entraldap match            # proposals, strongest first
 python -m entraldap match --apply    # link only the unambiguous strong matches
 python -m entraldap link --uid mlee --to mary.lee@contoso.com   # the rest, by hand
+python -m entraldap unlink --uid mlee                           # undo a wrong link
 ```
 
 You can also do the matching and linking in the portal's `/admin` page.
@@ -127,11 +128,26 @@ shred -u smbpasswd.txt
 The dump is password-equivalent: anyone holding it can authenticate as those
 users over NTLM. Treat it like the passwords themselves.
 
+**Undoing a link**
+
+`unlink --uid mlee`, or **Unlink…** on the Allocated tab of `/admin`, puts a
+linked account back to imported, awaiting an Entra identity. It keeps its
+uid, gid, home and shell, gets its original GECOS back, and is inactive until
+linked again. No number is retired, so files keep their owner. A password
+set since the link belonged to whoever it was linked to, so it is removed; an
+NT hash imported from the old Samba server that is still current is held for
+the next link. Only accounts that were imported and then linked can be
+unlinked: for an allocated account, `map rm` is the only way, and it retires
+the numbers.
+
 ## Onboarding a user
 
 1. Add the user in Entra.
 2. At the next sync they appear as **unallocated**. You can see them in the
-   portal's `/admin` page or with `python -m entraldap unallocated`.
+   portal's `/admin` page or with `python -m entraldap unallocated`. Both can
+   show only members of the tenant or only B2B guests (Entra's `userType`):
+   **Show: Members / Guests** on the `/admin` page's **Unallocated** tab, or
+   `unallocated --members` and `unallocated --guests`.
 3. Click **Allocate**, or run `allocate --oid <oid>`. The user gets the lowest
    free number at or above `id_range[0]` (1001 by default). The same number is
    used for the uid and for the gid of their private group.
@@ -143,7 +159,13 @@ users over NTLM. Treat it like the passwords themselves.
    - A username that is already taken by a user or a group is refused.
 4. The user signs in to the portal and sets their password.
 
-`allocate --all` allocates every enabled user that is still unallocated.
+`allocate --all` allocates every enabled user that is still unallocated,
+guests included.
+
+The `/admin` page has three tabs: **Imported** (accounts from `/etc/passwd`
+awaiting an Entra identity), **Unallocated** and **Allocated**. To link an
+imported account, type in its **Link to** box: it suggests unallocated Entra
+users by name or UPN as you type.
 
 To adopt numbers that already own files, use
 `map add --uid-number N [--gid-number G] [--force]`. This is for migrations.
@@ -323,6 +345,18 @@ install, either reuse it or make two:
    ```
    Admin commands: `passwd --uid alice` (reset), `passwd --uid alice --unlock`,
    `passwd --uid alice --clear`.
+
+**Locking an account.** `lock --uid alice [--reason "left the company"]`, or
+**Lock…** on the Allocated tab of `/admin`, stops an account everywhere, as
+if it were disabled in Entra: no LDAP bind, no Samba password, and the
+`inactive_shell` as its login shell. It stays published, so files keep their
+owner, and it keeps its password. The user can't undo it by setting a new
+password, as they can a lockout after failed logins. `unlock --uid alice`, or
+**Unlock**, clears both kinds of lock. Each lock and unlock is in the audit
+log, with who did it and the reason.
+
+The Allocated tab also shows when each password was last set, and how: by
+the user (in the portal), by an admin, or imported from Samba.
 
 ## Signing in to the portal
 

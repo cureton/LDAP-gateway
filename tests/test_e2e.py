@@ -10,6 +10,7 @@ Run:  python tests/test_e2e.py      (Samba part is skipped if smbd is absent;
 """
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -36,6 +37,7 @@ CAROL = "cccccccc-0000-0000-0000-000000000003"    # mapped, NOT in Entra
 DAVE = "dddddddd-0000-0000-0000-000000000004"     # in Entra, not mapped
 JOHN = "eeeeeeee-0000-0000-0000-000000000005"     # imported jsmith, hybrid AD (sAMAccountName)
 MARY = "ffffffff-0000-0000-0000-000000000006"     # imported mlee, matched by name only
+GUEST = "99999999-0000-0000-0000-000000000007"    # B2B guest, never allocated
 
 PASSWD = """root:x:0:0:root:/root:/bin/bash
 daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
@@ -60,7 +62,10 @@ ENTRA = {"users": [
     {"id": DAVE, "displayName": "Dave", "userPrincipalName": "dave@contoso.com", "accountEnabled": True},
     {"id": JOHN, "displayName": "John Smith", "userPrincipalName": "john.smith@contoso.com",
      "onPremisesSamAccountName": "jsmith", "accountEnabled": True},
-    {"id": MARY, "displayName": "Mary Lee", "userPrincipalName": "mary.lee@contoso.com", "accountEnabled": True},
+    {"id": MARY, "displayName": "Mary Lee", "userPrincipalName": "mary.lee@contoso.com", "accountEnabled": True,
+     "userType": "Member"},
+    {"id": GUEST, "displayName": "Gita Partner", "userPrincipalName": "gita_partner.example#EXT#@contoso.onmicrosoft.com",
+     "mail": "gita@partner.example", "accountEnabled": True, "userType": "Guest"},
 ]}
 PROXY_SECRET = "apache-to-portal-secret"
 
@@ -360,6 +365,11 @@ def test_end_to_end():
         assert wait_for(lambda: "dave@contoso.com" in cli("unallocated"))
         out = cli("unallocated")
         assert "alice@contoso.com" in out and "(disabled)" in out and "suggested=alice" in out, out
+        assert "(guest) Gita Partner" in out, out
+        out = cli("unallocated", "--guests")
+        assert "Gita Partner" in out and "alice@contoso.com" not in out, out
+        out = cli("unallocated", "--members")
+        assert "alice@contoso.com" in out and "Gita" not in out, out
         assert entry("alice") is None
 
         # --- Import /etc/passwd + /etc/group ---
@@ -416,19 +426,50 @@ def test_end_to_end():
         assert portal_login(cfg_path, ALICE).get("/admin").status_code == 403
         admin = portal_login(cfg_path, DAVE, roles=["LDAPgateway.admin"])
         page = admin.get("/admin").data.decode()
-        assert "Imported accounts awaiting an Entra identity (2)" in page, page
-        assert "may be imported account mlee" in page
+
+        def tab_count(page, tab):
+            m = re.search(rf'<label for="tab-{tab}">[^<]*<span class="count">(\d+)</span>', page)
+            return int(m.group(1)) if m else None
+
+        def open_tab(page):
+            return re.findall(r'<input type="radio" name="tab" class="tab" id="tab-(\w+)" checked>', page)
+
+        # Three tabs, switched in the browser; the server picks the one that opens.
+        assert (tab_count(page, "imported"), tab_count(page, "unallocated"), tab_count(page, "allocated")) \
+            == (2, 5, 3), page
+        assert open_tab(page) == ["imported"], "imported accounts waiting: that tab opens first"
+        assert open_tab(admin.get("/admin?tab=allocated").data.decode()) == ["allocated"]
+        assert open_tab(admin.get("/admin?tab=bogus").data.decode()) == ["imported"]
+        assert all(f'id="panel-{t}"' in page for t in ("imported", "unallocated", "allocated"))
+        assert "<script" not in page, "the CSP allows no script: the tabs are CSS"
+        assert 'may be imported account mlee' in page and '<label for="tab-imported" class="pill' in page, \
+            "the hint jumps to the Imported tab"
+        # Link to: a datalist of unallocated Entra users completes the UPN by name or UPN.
+        assert 'list="entra-users"' in page and '<datalist id="entra-users">' in page, page
+        assert '<option value="mary.lee@contoso.com">Mary Lee</option>' in page, page
+        assert ">Gita Partner (guest)</option>" in page, page
+        # Unallocated users can be filtered to members or guests, also in the browser.
+        assert '<label for="who-members">Members (4)</label>' in page and '<label for="who-guests">Guests (1)</label>' in page
+        assert 'id="who-all" checked' in page, page
+        assert '<tr class="guest-row"><td>Gita Partner' in page and '<tr class="member-row"><td>Alice' in page, page
+        guests = admin.get("/admin?who=guests").data.decode()
+        assert 'id="who-guests" checked' in guests and 'id="who-all" checked' not in guests, guests
         r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "mlee", "to": "mary.lee@contoso.com"})
         assert r.status_code == 302 and "uid+1005" in r.headers["Location"], r.headers.get("Location")
-        page = admin.get("/admin").data.decode()
-        assert "Imported accounts awaiting an Entra identity (1)" in page
-        assert "Unallocated Entra users (3)" in page and 'value="alice"' in page, page
+        assert "tab=imported" in r.headers["Location"], "back to the tab the link was made on"
+        page = admin.get(r.headers["Location"]).data.decode()
+        assert open_tab(page) == ["imported"] and "Linked mlee" in page, page
+        assert (tab_count(page, "imported"), tab_count(page, "unallocated")) == (1, 4), page
+        assert 'value="alice"' in page
+        r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "olduser", "to": "nobody@contoso.com"})
+        assert "No Entra user" in r.data.decode() and open_tab(r.data.decode()) == ["imported"]
         r = admin.post("/admin/allocate", data={"csrf": csrf_of(page), "tid": TID, "oid": ALICE, "uid": "alice"})
         assert r.status_code == 302 and "uid+1001" in r.headers["Location"], r.headers.get("Location")
-        page = admin.get("/admin").data.decode()
-        assert "Unallocated Entra users (2)" in page
+        assert "tab=unallocated" in r.headers["Location"], "back to the tab the allocation was made on"
+        page = admin.get(r.headers["Location"]).data.decode()
+        assert open_tab(page) == ["unallocated"] and tab_count(page, "unallocated") == 3, page
         r = admin.post("/admin/allocate", data={"csrf": csrf_of(page), "tid": TID, "oid": ALICE, "uid": "alice2"})
-        assert "already allocated" in r.data.decode()
+        assert "already allocated" in r.data.decode() and open_tab(r.data.decode()) == ["unallocated"]
 
         # --- A later import that collides with allocated alice is refused ---
         with open(os.path.join(tmp, "passwd2"), "w") as f:
@@ -514,6 +555,45 @@ def test_end_to_end():
         assert Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind()
         # Re-import does not clobber; portal-set passwords are protected (checked for alice below).
 
+        # --- Unlink undoes a link: back to imported, numbers kept, nothing retired ---
+        out = cli("unlink", "--uid", "mlee")
+        assert "unlinked mlee (uid 1005) from mary.lee@contoso.com" in out and "held for the next link" in out, out
+        m_ = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/usr/sbin/nologin" else None)(entry("mlee")))
+        assert (int(m_.uidNumber.value), int(m_.gidNumber.value)) == (1005, 100), "files keep their owner"
+        assert m_.gecos.value == "Mary Lee,Room 4,," and "not linked to Entra" in m_.description.value
+        assert "sambaNTPassword" not in samba_view("mlee")
+        assert not Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind(), "inactive until linked again"
+        assert "mlee" in cli("imported") and "mary.lee@contoso.com" in cli("unallocated")
+        assert "is linked to Entra" in run_cli_err(cfg_path, env, "unlink", "--uid", "mlee"), "nothing left to unlink"
+        assert "wasn't imported" in run_cli_err(cfg_path, env, "unlink", "--uid", "alice"), "allocated, not linked"
+        assert "linked mlee (uid 1005) -> mary.lee@contoso.com" in cli("link", "--uid", "mlee", "--to", MARY)
+        e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("mlee")))
+        assert e.sambaNTPassword.value == nt_hash(OLD_NT4_PW), "the imported hash came back with the link"
+
+        # A mistaken link on /admin: olduser linked to the guest, who then sets a password.
+        page = admin.get("/admin").data.decode()
+        r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "olduser", "to": "gita@partner.example"})
+        assert r.status_code == 302, r.data.decode()[:500]
+        assert "Password updated" in portal_set_password(cfg_path, GUEST, PASSWORD)
+        page = admin.get("/admin?tab=allocated").data.decode()
+        assert '<input type="hidden" name="uid" value="olduser">' in page.split('id="panel-allocated"')[1], \
+            "linked imports can be unlinked from the Allocated tab"
+        allocated = page.split('id="panel-allocated"')[1]
+        assert "Unlink olduser from" in allocated and "Unlink alice" not in allocated, \
+            "only imported-then-linked accounts offer Unlink"
+        r = admin.post("/admin/unlink", data={"csrf": "nope", "uid": "olduser"})
+        assert r.status_code == 400
+        r = admin.post("/admin/unlink", data={"csrf": csrf_of(page), "uid": "olduser"})
+        assert r.status_code == 302 and "tab=imported" in r.headers["Location"], r.headers.get("Location")
+        page = admin.get(r.headers["Location"]).data.decode()
+        assert "Unlinked olduser (uid 1010)" in page and "password set since the link was removed" in page, page
+        o = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/usr/sbin/nologin" else None)(entry("olduser")))
+        assert o.gecos.value == "Old Contractor,,," and "sambaNTPassword" not in samba_view("olduser")
+        assert not Connection(srv, f"uid=olduser,ou=people,{base}", PASSWORD).bind(), "the guest's password is gone"
+        assert "Old Contractor" in cli("imported")
+        r = admin.post("/admin/unlink", data={"csrf": csrf_of(page), "uid": "olduser"})
+        assert "Could not unlink" in r.data.decode()
+
         # --- Portal password for alice; bob (inactive) is refused ---
         assert "linked to a Unix/Samba account" in portal_set_password(cfg_path, BOB, PASSWORD)
         stale = portal_login(cfg_path, ALICE, signed_in_ago=900)
@@ -531,6 +611,46 @@ def test_end_to_end():
         assert e.sambaAcctFlags.value.startswith("[UX"), e.sambaAcctFlags.value
         assert e.sambaSID.value.endswith(f"-{1001 * 2 + 1000}")
         print("portal -> LDAP: sambaNTPassword published to samba role")
+
+        # --- Allocated tab: when each password was set, and how ---
+        allocated = admin.get("/admin?tab=allocated").data.decode().split('id="panel-allocated"')[1]
+        row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
+        assert "by the user" in row("alice") and time.strftime("%Y-%m-%d") in row("alice"), row("alice")
+        assert "imported from Samba" in row("mlee"), row("mlee")
+        assert "not set" in row("jsmith"), row("jsmith")
+
+        # --- An admin lock: stops LDAP, Samba and login; the user can't undo it; unlock restores ---
+        assert "locked alice" in cli("lock", "--uid", "alice", "--reason", "left the company")
+        a_ = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/usr/sbin/nologin" else None)(entry("alice")))
+        assert a_.description.value == "inactive: locked by admin", a_.description.value
+        assert "sambaNTPassword" not in samba_view("alice") and samba_view("alice").sambaAcctFlags.value.startswith("[D")
+        assert not Connection(srv, f"uid=alice,ou=people,{base}", PASSWORD).bind()
+        assert "locked by admin" in cli("map", "ls")
+        assert "already locked" in run_cli_err(cfg_path, env, "lock", "--uid", "alice")
+        page = portal_login(cfg_path, ALICE).get("/").data.decode()
+        assert "locked by an administrator" in page and 'name="password"' not in page, page
+        allocated = admin.get("/admin?tab=allocated").data.decode().split('id="panel-allocated"')[1]
+        assert "locked by admin" in row("alice") and "left the company" in row("alice"), row("alice")
+        assert "Unlock</button>" in row("alice") and "Lock…" not in row("alice")
+        assert "Lock…" in row("mlee") and "Unlock</button>" not in row("mlee")
+        page = admin.get("/admin?tab=allocated").data.decode()
+        r = admin.post("/admin/unlock", data={"csrf": csrf_of(page), "uid": "alice"})
+        assert r.status_code == 302 and "tab=allocated" in r.headers["Location"], r.headers.get("Location")
+        assert "Unlocked alice" in admin.get(r.headers["Location"]).data.decode()
+        e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("alice")))
+        assert e.sambaNTPassword.value == nt_hash(PASSWORD), "the password survives the lock"
+        assert Connection(srv, f"uid=alice,ou=people,{base}", PASSWORD).bind()
+        assert "isn't locked" in run_cli_err(cfg_path, env, "unlock", "--uid", "alice")
+        # ... and from the admin page, then the CLI.
+        r = admin.post("/admin/lock", data={"csrf": "nope", "uid": "mlee"})
+        assert r.status_code == 400
+        r = admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "mlee", "reason": "lost laptop"})
+        assert r.status_code == 302 and "Locked+mlee" in r.headers["Location"], r.headers.get("Location")
+        assert wait_for(lambda: not Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
+        assert "lost laptop" in admin.get("/admin?tab=allocated").data.decode()
+        assert "cleared: admin lock" in cli("unlock", "--uid", "mlee")
+        assert wait_for(lambda: Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
+        assert "Could not lock" in admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "olduser"}).data.decode()
         with open(os.path.join(tmp, "alice.txt"), "w") as f:
             f.write(f"alice:1001:{'X' * 32}:{nt_hash('Alice-Old-1')}:[U          ]:LCT-675C9A2B:\n")
         assert "already has a password set via portal" in cli("import-smbpasswd", "--file", os.path.join(tmp, "alice.txt"))

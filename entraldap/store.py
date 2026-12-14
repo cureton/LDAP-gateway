@@ -100,6 +100,9 @@ MIGRATIONS = [
     ("mappings", "last_seen", "REAL"),
     ("mappings", "legacy_gecos", "TEXT"),                 # original GECOS if imported
     ("entra_users", "sam_account_name", "TEXT"),          # onPremisesSamAccountName
+    ("entra_users", "user_type", "TEXT"),                 # userType: Member or Guest
+    ("mappings", "locked_at", "REAL"),                    # locked by an admin: when
+    ("mappings", "lock_reason", "TEXT"),                  # ... and why
 ]
 
 UID_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
@@ -110,9 +113,24 @@ def norm_guid(value):
     return str(uuid.UUID(str(value).strip()))
 
 
+def is_guest(entra_user):
+    """True for a B2B guest. Uses Entra's userType; a snapshot synced before
+    userType was fetched falls back to the guest UPN form, name_domain#EXT#@..."""
+    t = entra_user.get("user_type")
+    if t:
+        return t.lower() == "guest"
+    return "#ext#" in (entra_user.get("upn") or "").lower()
+
+
 def suggest_username(upn, display_name=None):
-    """alice.smith@contoso.com -> alice.smith (POSIX-safe, <=32 chars)."""
-    base = (upn or display_name or "user").split("@")[0].lower()
+    """alice.smith@contoso.com -> alice.smith (POSIX-safe, <=32 chars).
+
+    A guest's UPN is their own address with @ as _, then #EXT#@<tenant>:
+    cara_firm.com#EXT#@contoso.onmicrosoft.com -> cara.
+    """
+    base = (upn or display_name or "user")
+    m = re.match(r"(.+)_[^_]+#ext#@", base, re.I)
+    base = (m.group(1) if m else base.split("@")[0]).lower()
     base = re.sub(r"[^a-z0-9_.-]+", ".", base).strip(".-")
     if not base or not re.match(r"[a-z_]", base[0]):
         base = "u" + base
@@ -262,8 +280,12 @@ class Store:
             self._bump(c)
             return 1
 
-    def unallocated(self, tenants):
-        """Entra users (from the latest snapshot) that have no mapping yet."""
+    def unallocated(self, tenants, guests=None):
+        """Entra users (from the latest snapshot) that have no mapping yet.
+
+        Each has `guest`: true for a B2B guest. guests=True or False keeps
+        only guests or only members of the tenant; None keeps both.
+        """
         if not tenants:
             return []
         q = f"""SELECT e.* FROM entra_users e
@@ -271,7 +293,10 @@ class Store:
                 WHERE m.oid IS NULL AND e.tid IN ({",".join("?" * len(tenants))})
                 ORDER BY e.enabled DESC, lower(coalesce(e.display_name, e.upn))"""
         with self._conn() as c:
-            return [dict(r) for r in c.execute(q, list(tenants))]
+            rows = [dict(r) for r in c.execute(q, list(tenants))]
+        for r in rows:
+            r["guest"] = is_guest(r)
+        return rows if guests is None else [r for r in rows if r["guest"] == guests]
 
     def list_mappings(self):
         with self._conn() as c:
@@ -293,11 +318,11 @@ class Store:
             c.execute("DELETE FROM entra_users WHERE tid=?", (tid,))
             c.executemany(
                 """INSERT INTO entra_users (tid, oid, upn, display_name, given_name, surname, mail,
-                     enabled, sam_account_name) VALUES (?,?,?,?,?,?,?,?,?)""",
+                     enabled, sam_account_name, user_type) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 [(tid, norm_guid(u["id"]), u.get("userPrincipalName"),
                   u.get("displayName"), u.get("givenName"), u.get("surname"),
                   u.get("mail"), 1 if u.get("accountEnabled", True) else 0,
-                  u.get("onPremisesSamAccountName"))
+                  u.get("onPremisesSamAccountName"), u.get("userType"))
                  for u in users])
             c.execute("""UPDATE mappings SET
                            last_upn = e.upn, last_display_name = e.display_name,
@@ -345,7 +370,7 @@ class Store:
                        coalesce(e.given_name, m.last_given_name) AS given_name,
                        coalesce(e.surname, m.last_surname) AS surname,
                        coalesce(e.mail, m.last_mail) AS mail,
-                       p.nt_hash_enc, p.pw_hash, p.pwd_last_set,
+                       p.nt_hash_enc, p.pw_hash, p.pwd_last_set, p.changed_via,
                        (SELECT json_group_object(attr, value) FROM samba_attrs s
                          WHERE s.tid=m.tid AND s.oid=m.oid) AS samba_json
                 FROM mappings m
@@ -360,12 +385,14 @@ class Store:
                          "upg": 0, "legacy_gecos": la["gecos"], "upn": None, "mail": None,
                          "display_name": la["gecos"].split(",")[0].strip() or None,
                          "given_name": None, "surname": None, "nt_hash_enc": None, "pw_hash": None,
-                         "pwd_last_set": None, "samba_json": None, "last_seen": None, "imported": True})
+                         "pwd_last_set": None, "changed_via": None, "samba_json": None, "last_seen": None, "imported": True})
         rows.sort(key=lambda r: r["uid_number"])
         for r in rows:
             r["samba"] = json.loads(r.pop("samba_json") or "{}")
             if r.get("imported"):
                 r["status"] = "not linked to Entra"
+            elif r.get("locked_at"):
+                r["status"] = "locked by admin"
             elif r["tid"] not in tenants:
                 r["status"] = "tenant not configured"
             elif r["tid"] not in fresh:
@@ -579,6 +606,88 @@ class Store:
                         + (" +imported NT hash" if lp else ""))
             self._bump(c)
         return {"uid": uid, "uid_number": la["uid_number"], "gid_number": la["gid_number"], "upn": e["upn"]}
+
+    def lock(self, uid, reason=None, source=None):
+        """Lock an account: it stops working everywhere, like one disabled in Entra.
+
+        It stays published (inactive: no login shell, no Samba password, no
+        LDAP bind) and keeps its password, so unlock() restores it as it was.
+        The user can't undo it, unlike a lockout after failed logins.
+        """
+        with self._conn() as c:
+            m = c.execute("SELECT * FROM mappings WHERE uid=?", (uid,)).fetchone()
+            if not m:
+                raise ValueError(f"no account {uid!r} is linked to Entra")
+            if m["locked_at"]:
+                raise ValueError(f"{uid!r} is already locked")
+            reason = (reason or "").strip()[:200] or None
+            c.execute("UPDATE mappings SET locked_at=?, lock_reason=? WHERE uid=?", (time.time(), reason, uid))
+            self._audit(c, m["tid"], m["oid"], uid, "admin_locked", source, reason)
+            self._bump(c)
+
+    def is_locked(self, tid, oid):
+        """True if an admin has locked the account mapped to this Entra user."""
+        with self._conn() as c:
+            r = c.execute("SELECT locked_at FROM mappings WHERE tid=? AND oid=?",
+                          (norm_guid(tid), norm_guid(oid))).fetchone()
+        return bool(r and r["locked_at"])
+
+    def unlock(self, uid, source=None):
+        """Clear an admin lock and a lockout after failed logins. Returns what was cleared."""
+        with self._conn() as c:
+            m = c.execute("SELECT * FROM mappings WHERE uid=?", (uid,)).fetchone()
+            if not m:
+                raise ValueError(f"no account {uid!r} is linked to Entra")
+            cleared = []
+            if m["locked_at"]:
+                c.execute("UPDATE mappings SET locked_at=NULL, lock_reason=NULL WHERE uid=?", (uid,))
+                self._audit(c, m["tid"], m["oid"], uid, "admin_unlocked", source, None)
+                cleared.append("admin lock")
+            locked_out = c.execute("SELECT 1 FROM samba_attrs WHERE tid=? AND oid=? AND attr='locked'",
+                                   (m["tid"], m["oid"])).fetchone()
+            c.execute("DELETE FROM samba_attrs WHERE tid=? AND oid=? AND attr IN "
+                      "('locked','sambaBadPasswordCount','sambaBadPasswordTime')", (m["tid"], m["oid"]))
+            if locked_out:
+                self._audit(c, m["tid"], m["oid"], uid, "account_unlocked", source, None)
+                cleared.append("failed-login lockout")
+            if not cleared:
+                raise ValueError(f"{uid!r} isn't locked")
+            self._bump(c)
+        return cleared
+
+    def unlink(self, uid, source=None):
+        """Undo link(): the account goes back to imported, awaiting an Entra identity.
+
+        It keeps its uid, gid, home and shell, and gets its original GECOS
+        back. Its numbers stay published (inactive), so files keep their
+        owner, and nothing is retired. A password set since the link (in the
+        portal, or by an admin) belongs to whoever the account was linked to,
+        so it is dropped; a hash imported from the old Samba server that is
+        still the current password is held again, for the next link.
+        """
+        with self._conn() as c:
+            m = c.execute("SELECT * FROM mappings WHERE uid=?", (uid,)).fetchone()
+            if not m:
+                raise ValueError(f"no account {uid!r} is linked to Entra")
+            if m["legacy_gecos"] is None:
+                raise ValueError(f"{uid!r} wasn't imported and then linked, so there is nothing to unlink "
+                                 f"to (its numbers were allocated for that Entra user)")
+            p = c.execute("SELECT * FROM passwords WHERE tid=? AND oid=?", (m["tid"], m["oid"])).fetchone()
+            kept = bool(p and p["changed_via"] == "pdbedit-import")
+            c.execute("INSERT INTO legacy_accounts VALUES (?,?,?,?,?,?,?,?)",
+                      (m["uid"], m["uid_number"], m["gid_number"], m["legacy_gecos"], m["home"], m["shell"],
+                       "unlinked", time.time()))
+            if kept:
+                c.execute("INSERT OR REPLACE INTO legacy_passwords VALUES (?,?,?,?)",
+                          (m["uid"], p["nt_hash_enc"], p["pwd_last_set"], time.time()))
+            for t in ("passwords", "samba_attrs", "mappings"):
+                c.execute(f"DELETE FROM {t} WHERE tid=? AND oid=?", (m["tid"], m["oid"]))
+            self._audit(c, m["tid"], m["oid"], uid, "unlinked", source,
+                        f"upn={m['last_upn']} uid={m['uid_number']}"
+                        + (" imported NT hash held again" if kept else " password dropped" if p else ""))
+            self._bump(c)
+        return {"uid": uid, "uid_number": m["uid_number"], "upn": m["last_upn"],
+                "password": "held" if kept else "dropped" if p else None}
 
     def entra_user_by(self, tenants, upn_or_oid):
         """Resolve a UPN, mail or object ID to an Entra user in the snapshot."""

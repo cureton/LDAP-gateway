@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 
 USER_FIELDS = ("id,displayName,userPrincipalName,givenName,surname,mail,accountEnabled,"
-               "onPremisesSamAccountName")
+               "onPremisesSamAccountName,userType")
 
 
 class GraphError(Exception):

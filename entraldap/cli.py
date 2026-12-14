@@ -22,18 +22,9 @@ def _tenant_for(cfg, tid):
     sys.exit("several tenants configured: give --tid")
 
 
-def _export_ldif(cfg, store, args):
-    """The directory as the server publishes it now: the reader's view, or
-    with --with-secrets the samba account's (NT hashes included)."""
+def _warn_stale(cfg, store):
+    """Tenants with no recent good sync, each reported on stderr: their users export as inactive."""
     import time
-    from . import ldif
-    from .server import Gateway
-    if args.with_secrets and not args.output:
-        sys.exit("--with-secrets needs --output: the NT hashes are password-equivalent")
-    gw = Gateway(cfg, store, config_mod.vault(cfg, required=args.with_secrets))
-    gw.republish()
-    tree = gw.secret_tree if args.with_secrets else gw.tree
-
     now = time.time()
     states = store.sync_states()
     stale = []
@@ -43,6 +34,63 @@ def _export_ldif(cfg, store, args):
             stale.append(t["tenant_id"])
             print(f"warning: tenant {t['tenant_id']} has no recent good sync (last {_fmt_ts(last)}); "
                   "its users are exported as inactive", file=sys.stderr)
+    return stale
+
+
+def _export_nis(cfg, store, args):
+    """passwd, group and shadow files of the published directory, for an NIS server's maps."""
+    from . import nisfiles
+    from .server import Gateway
+    if not (args.passwd or args.group or args.shadow):
+        sys.exit("give --passwd FILE, --group FILE and/or --shadow FILE ('-' for standard output, "
+                 "except shadow)")
+    if args.shadow == "-":
+        sys.exit("--shadow needs a file: it holds password hashes")
+    if args.passwd == "-" and args.group == "-":
+        sys.exit("only one of --passwd and --group can be standard output")
+    field = args.password_field or ("x" if args.shadow else "*")
+    if any(c in field for c in ":\n"):
+        sys.exit("--password-field can't be empty or contain ':' or a line break")
+    shadow_on = bool(args.shadow) and cfg["shadow"]["enabled"]
+    gw = Gateway(cfg, store, config_mod.vault(cfg, required=shadow_on))
+    gw.republish()
+    _warn_stale(cfg, store)
+    entries = gw.tree.entries()
+    passwd, group, skipped = nisfiles.lines(entries, field)
+    for s in skipped:
+        print(f"warning: skipped {s}", file=sys.stderr)
+    files = [(args.passwd, "passwd", passwd, 0o644), (args.group, "group", group, 0o644)]
+    if args.shadow:
+        if not cfg["shadow"]["enabled"]:
+            print("note: shadow.enabled is false: the shadow file has no hashes", file=sys.stderr)
+        shadow = nisfiles.shadow_lines(entries, gw.rows_by_uid, gw.vault.open if gw.vault else None, shadow_on)
+        files.append((args.shadow, "shadow", shadow, 0o600))
+    for path, what, out, mode in files:
+        if not path:
+            continue
+        if path == "-":
+            sys.stdout.write("".join(line + "\n" for line in out))
+            continue
+        try:
+            changed = nisfiles.write(path, out, mode)
+        except OSError as e:
+            sys.exit(f"can't write {path}: {e}")
+        print(f"{what}: {len(out)} entries, {'written to' if changed else 'unchanged in'} {path}",
+              file=sys.stderr)
+
+
+def _export_ldif(cfg, store, args):
+    """The directory as the server publishes it now: the reader's view, or
+    with --with-secrets the samba account's (NT hashes included)."""
+    from . import ldif
+    from .server import Gateway
+    if args.with_secrets and not args.output:
+        sys.exit("--with-secrets needs --output: the NT hashes are password-equivalent")
+    gw = Gateway(cfg, store, config_mod.vault(cfg, required=args.with_secrets))
+    gw.republish()
+    tree = gw.secret_tree if args.with_secrets else gw.tree
+
+    stale = _warn_stale(cfg, store)
     when = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     comments = [f"entra-ldap directory, exported {when}",
                 "view: samba, with NT hashes (password-equivalent: keep it secret)"
@@ -77,6 +125,13 @@ def main(argv=None):
     ex.add_argument("--with-secrets", action="store_true",
                     help="include sambaNTPassword, as the samba bind account sees it; needs --output, "
                          "which is created readable by its owner only")
+    nx = sub.add_parser("export-nis", help="write passwd and group files of the directory, for NIS")
+    nx.add_argument("--passwd", metavar="FILE", help="passwd file to write ('-': standard output)")
+    nx.add_argument("--group", metavar="FILE", help="group file to write ('-': standard output)")
+    nx.add_argument("--shadow", metavar="FILE",
+                    help="shadow file to write, with the crypt hashes (created readable by its owner only)")
+    nx.add_argument("--password-field",
+                    help="the passwd password field of every line (default 'x' with --shadow, else '*')")
     sub.add_parser("gen-key", help="generate an encryption key for the password store")
     hp = sub.add_parser("hash-password", help="hash a bind password for config.yaml")
     hp.add_argument("--password", help="(default: prompt)")
@@ -104,6 +159,12 @@ def main(argv=None):
     sp.add_argument("--include-disabled", action="store_true", help="also import [D] accounts")
     sp.add_argument("--ignore-uid-mismatch", action="store_true")
     sp.add_argument("--dry-run", action="store_true")
+    sh = sub.add_parser("import-shadow", help="import crypt hashes from /etc/shadow, for the move from NIS")
+    sh.add_argument("--file", required=True, help="a copy of /etc/shadow from the old server")
+    sh.add_argument("--overwrite", action="store_true", help="replace passwords set since in the portal")
+    sh.add_argument("--dry-run", action="store_true")
+    ps = sub.add_parser("purge-shadow", help="end of the move from NIS: delete every imported crypt hash")
+    ps.add_argument("--yes", action="store_true", help="really delete them")
     sub.add_parser("imported", help="list imported accounts not yet linked to Entra")
     mt = sub.add_parser("match", help="propose Entra identities for imported accounts")
     mt.add_argument("--apply", action="store_true", help="link the unambiguous strong matches")
@@ -228,7 +289,6 @@ def main(argv=None):
             print("next: run a sync, then `match` to link these accounts to Entra users")
 
     elif args.cmd == "import-smbpasswd":
-        import os
         import stat
         from .legacy import parse_smbpasswd
         st = os.stat(args.file)
@@ -252,6 +312,37 @@ def main(argv=None):
               f"{len(rep['skipped'])} skipped")
         if not args.dry_run and (rep["imported"] or rep["pending_link"]):
             print(f"the dump is password-equivalent: securely delete it (shred -u {args.file})")
+
+    elif args.cmd == "import-shadow":
+        import stat
+        from . import unixcrypt
+        from .legacy import parse_shadow
+        if os.stat(args.file).st_mode & (stat.S_IRGRP | stat.S_IROTH):
+            print(f"warning: {args.file} is readable by other users; it contains password hashes",
+                  file=sys.stderr)
+        with open(args.file) as f:
+            entries = parse_shadow(f.read())
+        vlt = config_mod.vault(cfg)
+        rep = store.import_shadow(entries, vlt.seal, unixcrypt.usable, args.overwrite,
+                                  source=f"shadow:{args.file}", dry_run=args.dry_run)
+        tag = "would import" if args.dry_run else "imported"
+        for n in rep["imported"]:
+            print(f"{tag}  {n}: crypt hash")
+        for n, why in rep["skipped"]:
+            print(f"SKIP  {n}: {why}")
+        print(f"{len(rep['imported'])} imported, {len(rep['skipped'])} skipped")
+        if not cfg["shadow"]["enabled"]:
+            print("note: shadow.enabled is false, so these hashes aren't used until it is true")
+        if not args.dry_run and rep["imported"]:
+            print(f"securely delete the copy when done (shred -u {args.file})")
+
+    elif args.cmd == "purge-shadow":
+        if not args.yes:
+            sys.exit("this deletes every crypt hash: NIS password logins stop for everyone. "
+                     "Run again with --yes")
+        print(f"deleted {store.purge_unix_hashes(source='cli')} crypt hashes")
+        if cfg["shadow"]["enabled"]:
+            print("set shadow.enabled: false too, or passwords set from now on get new ones")
 
     elif args.cmd == "imported":
         for la in store.legacy_accounts():
@@ -332,8 +423,12 @@ def main(argv=None):
             errs = policy_errors(pw, cfg["password_policy"], args.uid)
             if errs:
                 sys.exit("password " + "; ".join(errs))
-            store.set_password(mp["tid"], mp["oid"], config_mod.vault(cfg).seal(nt_hash(pw)),
-                               hash_password(pw), via="admin", uid=args.uid, source="cli")
+            from . import unixcrypt
+            vlt = config_mod.vault(cfg)
+            unix = unixcrypt.for_new_password(cfg["shadow"], store.has_unix_hash(args.uid), pw)
+            store.set_password(mp["tid"], mp["oid"], vlt.seal(nt_hash(pw)),
+                               hash_password(pw), via="admin", uid=args.uid, source="cli",
+                               unix_hash_enc=vlt.seal(unix) if unix else None)
             print("password set")
 
     elif args.cmd == "sync":
@@ -345,6 +440,9 @@ def main(argv=None):
 
     elif args.cmd == "export-ldif":
         return _export_ldif(cfg, store, args)
+
+    elif args.cmd == "export-nis":
+        return _export_nis(cfg, store, args)
 
     elif args.cmd == "status":
         states = store.sync_states()

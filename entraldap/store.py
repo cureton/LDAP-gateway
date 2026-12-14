@@ -75,6 +75,13 @@ CREATE TABLE IF NOT EXISTS posix_groups (
 CREATE TABLE IF NOT EXISTS retired_ids (
     number INTEGER PRIMARY KEY, uid TEXT, tid TEXT, oid TEXT, retired_at REAL NOT NULL
 );
+-- crypt(3) hashes from /etc/shadow, kept only for the move from NIS (the
+-- shadow settings). Keyed by username, so one follows its account through
+-- link and unlink. source: shadow (imported), portal or admin (made when the
+-- password was set there).
+CREATE TABLE IF NOT EXISTS unix_hashes (
+    uid TEXT PRIMARY KEY, hash_enc TEXT NOT NULL, last_change INTEGER NOT NULL, source TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
     ts REAL NOT NULL, tid TEXT, oid TEXT, uid TEXT, event TEXT NOT NULL,
@@ -275,6 +282,7 @@ class Store:
                           (n, r["uid"], r["tid"], r["oid"], time.time()))
             c.execute("DELETE FROM mappings WHERE tid=? AND oid=?", (r["tid"], r["oid"]))
             c.execute("DELETE FROM passwords WHERE tid=? AND oid=?", (r["tid"], r["oid"]))
+            c.execute("DELETE FROM unix_hashes WHERE uid=?", (r["uid"],))
             self._audit(c, r["tid"], r["oid"], r["uid"], "unmapped", source,
                         f"retired {r['uid_number']}")
             self._bump(c)
@@ -371,21 +379,27 @@ class Store:
                        coalesce(e.surname, m.last_surname) AS surname,
                        coalesce(e.mail, m.last_mail) AS mail,
                        p.nt_hash_enc, p.pw_hash, p.pwd_last_set, p.changed_via,
+                       u.hash_enc AS unix_hash_enc, u.last_change AS unix_last_change, u.source AS unix_source,
                        (SELECT json_group_object(attr, value) FROM samba_attrs s
                          WHERE s.tid=m.tid AND s.oid=m.oid) AS samba_json
                 FROM mappings m
                 LEFT JOIN entra_users e ON e.tid=m.tid AND e.oid=m.oid
                 LEFT JOIN passwords p ON p.tid=m.tid AND p.oid=m.oid
+                LEFT JOIN unix_hashes u ON u.uid=m.uid
                 ORDER BY m.uid_number""")]
         with self._conn() as c:
             legacy = [dict(r) for r in c.execute("SELECT * FROM legacy_accounts")]
+            unix = {r["uid"]: r for r in c.execute("SELECT * FROM unix_hashes")}
         for la in legacy:
             rows.append({"tid": None, "oid": None, "uid": la["uid"], "uid_number": la["uid_number"],
                          "gid_number": la["gid_number"], "home": la["home"], "shell": la["shell"],
                          "upg": 0, "legacy_gecos": la["gecos"], "upn": None, "mail": None,
                          "display_name": la["gecos"].split(",")[0].strip() or None,
                          "given_name": None, "surname": None, "nt_hash_enc": None, "pw_hash": None,
-                         "pwd_last_set": None, "changed_via": None, "samba_json": None, "last_seen": None, "imported": True})
+                         "pwd_last_set": None, "changed_via": None, "samba_json": None, "last_seen": None, "imported": True,
+                         "unix_hash_enc": unix[la["uid"]]["hash_enc"] if la["uid"] in unix else None,
+                         "unix_last_change": unix[la["uid"]]["last_change"] if la["uid"] in unix else None,
+                         "unix_source": unix[la["uid"]]["source"] if la["uid"] in unix else None})
         rows.sort(key=lambda r: r["uid_number"])
         for r in rows:
             r["samba"] = json.loads(r.pop("samba_json") or "{}")
@@ -554,6 +568,76 @@ class Store:
                 self._bump(c)
         return rep
 
+    # ---- crypt(3) hashes from /etc/shadow (the move from NIS) --------------
+    def import_shadow(self, entries, seal, usable, overwrite=False, source="shadow", dry_run=False):
+        """Import crypt hashes for accounts already in the directory (linked or imported).
+
+        entries: dicts of uid, hash and last_change (seconds, or None). seal
+        encrypts a hash for storage; usable(hash) says whether libcrypt can
+        check it. A password set since in the portal or by an admin is newer,
+        so its account is skipped unless overwrite=True.
+        """
+        rep = {"imported": [], "skipped": []}
+        now = int(time.time())
+        with self._conn() as c:
+            for e in entries:
+                name, h = e["uid"], e["hash"]
+                if h in ("", "*", "!", "!!", "x") or h.startswith("!*"):
+                    rep["skipped"].append((name, "no password in /etc/shadow"))
+                    continue
+                if h.startswith("!"):
+                    rep["skipped"].append((name, "locked in /etc/shadow"))
+                    continue
+                if not usable(h):
+                    rep["skipped"].append((name, "not a hash libcrypt can check"))
+                    continue
+                m = c.execute("SELECT * FROM mappings WHERE uid=?", (name,)).fetchone()
+                if not m and not c.execute("SELECT 1 FROM legacy_accounts WHERE uid=?", (name,)).fetchone():
+                    rep["skipped"].append((name, "unknown user (import /etc/passwd first)"))
+                    continue
+                if not overwrite:
+                    cur = c.execute("SELECT source FROM unix_hashes WHERE uid=?", (name,)).fetchone()
+                    p = m and c.execute("SELECT changed_via FROM passwords WHERE tid=? AND oid=?",
+                                        (m["tid"], m["oid"])).fetchone()
+                    newer = (cur and cur["source"] != "shadow" and cur["source"]) or \
+                            (p and p["changed_via"] in ("portal", "admin") and p["changed_via"])
+                    if newer:
+                        rep["skipped"].append((name, f"already has a newer password set via {newer}"))
+                        continue
+                if not dry_run:
+                    c.execute("INSERT OR REPLACE INTO unix_hashes VALUES (?,?,?,?)",
+                              (name, seal(h), int(e.get("last_change") or now), "shadow"))
+                    self._audit(c, m["tid"] if m else None, m["oid"] if m else None, name,
+                                "unix_hash_imported", source, h.split("$")[1] if h.startswith("$") else "des")
+                rep["imported"].append(name)
+            if not dry_run:
+                self._bump(c)
+        return rep
+
+    def has_unix_hash(self, uid):
+        with self._conn() as c:
+            return c.execute("SELECT 1 FROM unix_hashes WHERE uid=?", (uid,)).fetchone() is not None
+
+    def purge_unix_hashes(self, source="cli"):
+        """End of the move from NIS: delete every crypt hash. Returns how many."""
+        with self._conn() as c:
+            n = c.execute("DELETE FROM unix_hashes").rowcount
+            self._audit(c, None, None, None, "unix_hashes_purged", source, f"{n} hashes")
+            self._bump(c)
+        return n
+
+    def learn_password(self, tid, oid, pw_hash, nt_hash_enc, pwd_last_set, via):
+        """After a login checked against an imported hash: keep the password as the
+        gateway's own. Adds the PBKDF2 hash, and the NT hash if there is none yet."""
+        with self._conn() as c:
+            n = c.execute("""INSERT INTO passwords VALUES (?,?,?,?,?,?)
+                             ON CONFLICT(tid,oid) DO UPDATE SET pw_hash=excluded.pw_hash
+                             WHERE passwords.pw_hash=''""",
+                          (tid, oid, nt_hash_enc, pw_hash, int(pwd_last_set or time.time()), via)).rowcount
+            if n:
+                self._audit(c, tid, oid, None, "password_learned", "ldap-bind", via)
+                self._bump(c)
+
     def set_bind_hash_if_empty(self, tid, oid, pw_hash):
         """After an NT-hash-verified bind, add a PBKDF2 hash (transparent upgrade)."""
         with self._conn() as c:
@@ -682,6 +766,9 @@ class Store:
                           (m["uid"], p["nt_hash_enc"], p["pwd_last_set"], time.time()))
             for t in ("passwords", "samba_attrs", "mappings"):
                 c.execute(f"DELETE FROM {t} WHERE tid=? AND oid=?", (m["tid"], m["oid"]))
+            # A crypt hash made when a password was set since the link goes with it;
+            # one imported from /etc/shadow is the account's own and stays.
+            c.execute("DELETE FROM unix_hashes WHERE uid=? AND source!='shadow'", (uid,))
             self._audit(c, m["tid"], m["oid"], uid, "unlinked", source,
                         f"upn={m['last_upn']} uid={m['uid_number']}"
                         + (" imported NT hash held again" if kept else " password dropped" if p else ""))
@@ -737,9 +824,18 @@ class Store:
         return sid
 
     # ---- password store -----------------------------------------------------
-    def set_password(self, tid, oid, nt_hash_enc, pw_hash, via, uid=None, source=None):
+    def set_password(self, tid, oid, nt_hash_enc, pw_hash, via, uid=None, source=None, unix_hash_enc=None):
+        """Set a new password. unix_hash_enc is its crypt hash for NIS, or None:
+        then any older crypt hash is removed, so the old password stops working there."""
         tid, oid = norm_guid(tid), norm_guid(oid)
         with self._conn() as c:
+            m = c.execute("SELECT uid FROM mappings WHERE tid=? AND oid=?", (tid, oid)).fetchone()
+            if m:
+                if unix_hash_enc:
+                    c.execute("INSERT OR REPLACE INTO unix_hashes VALUES (?,?,?,?)",
+                              (m["uid"], unix_hash_enc, int(time.time()), via))
+                else:
+                    c.execute("DELETE FROM unix_hashes WHERE uid=?", (m["uid"],))
             c.execute("""INSERT INTO passwords VALUES (?,?,?,?,?,?)
                          ON CONFLICT(tid,oid) DO UPDATE SET nt_hash_enc=excluded.nt_hash_enc,
                            pw_hash=excluded.pw_hash, pwd_last_set=excluded.pwd_last_set,
@@ -755,6 +851,8 @@ class Store:
         tid, oid = norm_guid(tid), norm_guid(oid)
         with self._conn() as c:
             n = c.execute("DELETE FROM passwords WHERE tid=? AND oid=?", (tid, oid)).rowcount
+            c.execute("DELETE FROM unix_hashes WHERE uid=(SELECT uid FROM mappings WHERE tid=? AND oid=?)",
+                      (tid, oid))
             self._audit(c, tid, oid, uid, "password_cleared", source, None)
             self._bump(c)
             return n

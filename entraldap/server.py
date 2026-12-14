@@ -19,6 +19,7 @@ from pyasn1.error import PyAsn1Error
 
 from . import dn as dnlib
 from . import ldapasn1 as A
+from . import unixcrypt
 from .config import check_password, vault
 from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
@@ -256,9 +257,18 @@ class Gateway:
             return check_password(pw, row["pw_hash"])
         if row.get("nt_hash_enc") and self.vault:
             # Imported via pdbedit: check the NT hash, then store a PBKDF2 hash for next time.
-            if not hmac.compare_digest(nt_hash(pw), self.vault.open(row["nt_hash_enc"])):
+            if hmac.compare_digest(nt_hash(pw), self.vault.open(row["nt_hash_enc"])):
+                self.store.set_bind_hash_if_empty(row["tid"], row["oid"], hash_password(pw))
+                return True
+            # The Unix password may differ from the Samba one: try the shadow hash too.
+        if row.get("unix_hash_enc") and self.vault and self.cfg["shadow"]["enabled"]:
+            # Imported from /etc/shadow: check the crypt hash, then keep the password as the
+            # gateway's own (PBKDF2, and the NT hash unless Samba already has its own).
+            if not unixcrypt.verify(pw, self.vault.open(row["unix_hash_enc"])):
                 return False
-            self.store.set_bind_hash_if_empty(row["tid"], row["oid"], hash_password(pw))
+            nt = "" if row.get("nt_hash_enc") else self.vault.seal(nt_hash(pw))
+            self.store.learn_password(row["tid"], row["oid"], hash_password(pw), nt,
+                                      row.get("unix_last_change"), "shadow-import")
             return True
         return False
 

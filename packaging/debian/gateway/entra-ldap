@@ -1,8 +1,8 @@
 #!/bin/sh
 # entra-ldap: the gateway's admin command, with this host's configuration.
 #   entra-ldap unallocated | allocate --oid <oid> | map ls | passwd --uid <u> | ...
-# Run it as root. It loads the secrets (readable by root only), then runs as
-# the entra-ldap user, so the database keeps its owner.
+# Run it as root. It loads the secrets, then runs as the entra-ldap user, so
+# the database keeps its owner, and any file it writes belongs to entra-ldap.
 set -e
 
 CONF=/etc/entra-ldap/config.yaml

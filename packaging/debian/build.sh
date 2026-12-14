@@ -76,7 +76,7 @@ Architecture: all
 Maintainer: $maintainer
 Installed-Size: $size
 Depends: python3 (>= 3.11), python3-pyasn1, python3-yaml, python3-cryptography,
- python3-flask, python3-waitress, adduser, ssl-cert, init-system-helpers
+ python3-flask, python3-waitress, libcrypt1, adduser, ssl-cert, init-system-helpers
 Suggests: entra-ldap-web
 Section: net
 Priority: optional

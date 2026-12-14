@@ -13,6 +13,7 @@ import urllib.parse
 
 from flask import Flask, abort, g, redirect, render_template_string, request, session, url_for
 
+from . import unixcrypt
 from .config import vault
 from .passwords import hash_password, nt_hash, policy_errors
 from .legacy import match
@@ -72,7 +73,8 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 </main></body></html>"""
 
 # How a password was set (passwords.changed_via), as the admin page says it.
-PASSWORD_VIA = {"portal": "by the user", "admin": "by an admin", "pdbedit-import": "imported from Samba"}
+PASSWORD_VIA = {"portal": "by the user", "admin": "by an admin", "pdbedit-import": "imported from Samba",
+                "shadow-import": "Unix password, learned at login"}
 
 ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Directory admin</title>
@@ -117,7 +119,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  details.undo form{margin:8px 0 4px}details.undo p{margin:0;font-size:12px}
  button.danger{background:var(--bad)}
  details.undo form{flex-wrap:wrap}
- .locked{background:#fce8e6;color:var(--bad)}.small{font-size:12px}
+ .locked{background:#fce8e6;color:var(--bad)}.nis{background:#f3e8fd;color:#6b2fa0}.small{font-size:12px}
  td.st{white-space:normal;min-width:150px}
  td.actions{white-space:normal;width:170px;min-width:170px}td.actions>form{margin-bottom:6px}
 </style></head><body><main>
@@ -192,7 +194,8 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
       <td class="st">{% if a.active %}<span class="pill active">active</span>{% elif a.locked_at %}<span class="pill locked">locked by admin</span>{% else %}<span class="pill inactive">{{ a.status }}</span>{% endif %}
         {% if a.samba.get('locked') == '1' %}<span class="pill locked">locked out</span>{% endif %}
         {% if a.locked_at %}<br><span class="muted small">{{ a.locked_fmt }}{% if a.lock_reason %} · {{ a.lock_reason }}{% endif %}</span>{% endif %}</td>
-      <td>{% if a.pw_set_fmt %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>{% else %}<span class="muted">not set</span>{% endif %}</td>
+      <td>{% if a.pw_set_fmt %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>{% elif a.unix_hash_enc %}<span class="muted">Unix password only</span>{% else %}<span class="muted">not set</span>{% endif %}
+        {% if a.unix_hash_enc %}<br><span class="pill nis" title="crypt hash for NIS, {{ a.unix_via }}">NIS hash</span>{% endif %}</td>
       <td class="muted">{{ a.last_seen_fmt }}</td>
       <td class="actions">{% if not a.imported %}
         {% if a.locked_at or a.samba.get('locked') == '1' %}
@@ -339,8 +342,10 @@ def create_app(cfg, store=None, vlt=None):
         if store.recent_audit(acct["tid"], acct["oid"], "password_set", time.time() - 3600) \
                 >= cfg["password_policy"]["max_changes_per_hour"]:
             return render(error="Too many password changes in the last hour. Try again later.")
+        unix = unixcrypt.for_new_password(cfg["shadow"], store.has_unix_hash(acct["uid"]), pw)
         store.set_password(acct["tid"], acct["oid"], vlt.seal(nt_hash(pw)), hash_password(pw),
-                           via="portal", uid=acct["uid"], source=request.remote_addr)
+                           via="portal", uid=acct["uid"], source=request.remote_addr,
+                           unix_hash_enc=vlt.seal(unix) if unix else None)
         session["csrf"] = secrets.token_urlsafe(32)
         return redirect(url_for("index", done=1))
 
@@ -367,6 +372,8 @@ def create_app(cfg, store=None, vlt=None):
             a["pw_set_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(a["pwd_last_set"])) \
                 if has_pw and a.get("pwd_last_set") else None
             a["pw_via"] = PASSWORD_VIA.get(a.get("changed_via"), a.get("changed_via") or "")
+            a["unix_via"] = {"shadow": "imported from /etc/shadow"}.get(a.get("unix_source"),
+                                                                       PASSWORD_VIA.get(a.get("unix_source"), ""))
             a["locked_fmt"] = time.strftime("locked %Y-%m-%d %H:%M", time.localtime(a["locked_at"])) \
                 if a.get("locked_at") else None
         unalloc = store.unallocated(list(tenants))

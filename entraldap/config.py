@@ -30,6 +30,13 @@ DEFAULTS = {
     "password_policy": {"min_length": 12, "max_length": 128, "min_character_classes": 3,
                         "max_changes_per_hour": 5},
     "secrets": {"key_env": "ENTRALDAP_KEY"},
+    # crypt(3) hashes imported from /etc/shadow, for the move from NIS. While
+    # enabled they are exported to NIS (export-nis --shadow), LDAP logins
+    # accept them (and keep the password as the gateway's own), and a password
+    # set in the portal or by an admin gets a fresh one. false ends all of it.
+    "shadow": {"enabled": True,
+               "hash_method": "sha512",   # for new hashes: sha512 ($6$) or yescrypt ($y$)
+               "all_users": False},       # true: also for accounts that never had one
     "access": {"allow_anonymous": False, "bind_accounts": [], "allow_user_binds": True},
     "portal": {"listen_host": "127.0.0.1", "listen_port": 8080,
                "public_url": "http://localhost:8080",

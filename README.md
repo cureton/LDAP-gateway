@@ -140,6 +140,46 @@ the next link. Only accounts that were imported and then linked can be
 unlinked: for an allocated account, `map rm` is the only way, and it retires
 the numbers.
 
+### Bringing Unix passwords across (/etc/shadow)
+
+For the move from NIS, the gateway can keep the `crypt(3)` hashes from the
+old server's `/etc/shadow`, so people log in with their current Unix
+password until they set a new one. Import **after** `import-passwd`:
+
+```
+entra-ldap import-shadow --file shadow.txt --dry-run
+entra-ldap import-shadow --file shadow.txt
+shred -u shadow.txt
+```
+
+Hashes are matched to accounts by username and stored encrypted (with
+`ENTRALDAP_KEY`). Every format libcrypt reads is accepted: yescrypt (`$y$`,
+Debian's default), SHA-512 (`$6$`), SHA-256, bcrypt, MD5 and DES. Skipped and
+reported: entries with no password (`*`, `!!`), locked ones (`!...`),
+unknown users, anything that isn't a usable hash, and accounts with a
+password set since in the portal or by an admin (`--overwrite` replaces it).
+
+While `shadow.enabled` is true (the default):
+
+- **NIS.** `export-nis --shadow` writes the hashes for NIS (see below).
+- **LDAP logins** accept the old Unix password. The first one checks it
+  against the crypt hash, then keeps it as the gateway's own password: the
+  PBKDF2 hash for LDAP, and the NT hash for Samba, unless the account already
+  has a Samba password imported with `import-smbpasswd`, which stays.
+- **New passwords** set in the portal or by an admin get a fresh crypt hash
+  too (`shadow.hash_method`: `sha512`, which every Linux reads, or
+  `yescrypt`), so NIS logins follow the new password and the old one stops
+  working. `shadow.all_users: true` also gives one to accounts that never had
+  one.
+- Unlinking keeps an imported hash and drops one made since the link.
+  Clearing a password, or `map rm`, drops it.
+- The Allocated tab of `/admin` marks accounts that have a crypt hash.
+
+To end the move: set `shadow.enabled: false` (no hashes are exported,
+checked or made any more; the next password change removes an account's),
+then `entra-ldap purge-shadow --yes` to delete them all, and stop exporting
+`--shadow`.
+
 ## Onboarding a user
 
 1. Add the user in Entra.
@@ -268,6 +308,77 @@ and closed to others. Move the file out (as root) and delete it when done.
 
 `tests/test_ldap_libldap.py` reads the export with OpenLDAP's LDIF reader
 and checks it against what the server returns to the same account.
+
+## Exporting passwd and group files for NIS
+
+`entra-ldap export-nis` writes the directory as `passwd(5)` and `group(5)`
+files, for an NIS server's maps. Every account and group is in them, as LDAP
+publishes it, not only those linked to Entra:
+
+- every allocated account, active or not: one disabled in Entra, gone from
+  it, or locked keeps its numbers and gets the `inactive_shell`
+- imported accounts not yet linked to Entra, inactive, with their original
+  GECOS
+- user private groups, and the groups imported from `/etc/group` with their
+  members
+
+```
+entra-ldap export-nis --passwd /var/lib/entra-ldap/nis/passwd --group /var/lib/entra-ldap/nis/group
+entra-ldap export-nis --group -                  # one of them to standard output
+entra-ldap export-nis --passwd ... --group ... --shadow /var/lib/entra-ldap/nis/shadow
+```
+
+```
+jsmith:*:1000:1000:John Smith,<tid>,<oid>:/home/jsmith:/bin/zsh
+olduser:*:1010:1010:Old Contractor,,,:/home/olduser:/usr/sbin/nologin
+devs:*:1500:jsmith,mlee
+```
+
+- **Passwords.** Without `--shadow` the password field is `*`, so nobody
+  can log in with a password through NIS: clients look up names and numbers
+  in NIS and authenticate against LDAP, through SSSD. During the move from
+  NIS, `--shadow FILE` also writes a `shadow(5)` file with the crypt hashes
+  (see [Bringing Unix passwords across](#bringing-unix-passwords-across-etcshadow)),
+  and the passwd field becomes `x`. An active account with a hash gets it; an
+  inactive or locked one gets `!`, so no NIS login works for it; any other
+  gets `*`. The file is created readable by its owner only, and never goes
+  to standard output. `--password-field` sets the passwd field yourself.
+- **Files are replaced atomically**, only when their content changes, and
+  the command says which (`written to` or `unchanged in`), so a cron job can
+  run it often. Lines are in uid and gid order.
+- **Stale tenants.** As with `export-ldif`, a tenant with no recent good sync
+  exports its users as inactive, with a warning.
+- The Debian package's command runs as `entra-ldap`, so write to a folder
+  that user owns, such as `/var/lib/entra-ldap/nis`, and copy from there.
+
+On a Debian NIS master (`ypserv`), point the maps at those files in
+`/var/yp/Makefile`, then rebuild them:
+
+```
+YPPWDDIR = /var/yp/entra
+MERGE_PASSWD = true
+MERGE_GROUP = false
+```
+
+`YPPWDDIR` is where the files are copied to. `MERGE_PASSWD = true` puts the
+`shadow` hashes into the passwd maps, as NIS clients expect; once you stop
+exporting `--shadow`, set it to `false`. There is no gshadow file. Keep
+comments off these lines: make keeps the spaces before a trailing comment in
+the value. The Makefile leaves out uids and gids below `MINUID` and `MINGID`
+(1000), as the import does by default.
+
+```
+# on the gateway, as root, from cron:
+install -d -o entra-ldap -m 700 /var/lib/entra-ldap/nis
+entra-ldap export-nis --passwd /var/lib/entra-ldap/nis/passwd --group /var/lib/entra-ldap/nis/group \
+    --shadow /var/lib/entra-ldap/nis/shadow
+rsync -p /var/lib/entra-ldap/nis/{passwd,group,shadow} nis-master:/var/yp/entra/
+ssh nis-master 'make -C /var/yp'
+```
+
+The primary group of an imported account whose gid wasn't imported (such as
+`users`, 100) isn't in the group file: it is only a number on the account,
+as in LDAP, so the NIS server's own `group` must define it.
 
 ## Entra app registration
 
@@ -454,6 +565,12 @@ ldap_schema = rfc2307
   entry stays published.
 - Every allocation, mapping change, password change and lockout is written to
   the `audit` table.
+- **Crypt hashes in NIS can be cracked offline.** NIS hands its passwd maps
+  (with `MERGE_PASSWD`, the hashes too) to any client that asks, which is why
+  the move from NIS should end. The gateway stores them encrypted, never
+  publishes them over LDAP, writes `--shadow` readable by its owner only, and
+  gives inactive and locked accounts `!`. `shadow.enabled: false` and
+  `purge-shadow --yes` end it.
 
 ## Tests
 

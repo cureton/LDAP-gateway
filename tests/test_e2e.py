@@ -691,6 +691,108 @@ def test_end_to_end():
         c = reader()
         c.search(f"ou=groups,{base}", "(cn=alice)", attributes=["gidNumber"])
         assert int(c.entries[0].gidNumber.value) == 1001, "private group stays too"
+
+        # --- /etc/shadow: imported crypt hashes carry Unix passwords across from NIS ---
+        from entraldap import unixcrypt
+        JS_UNIX, DAVE_UNIX, DAVE_NEW = "Js-unix-pass-7", "Dv-unix-pass-8", "Brand-New-Pass-9"
+        shadow_src = os.path.join(tmp, "shadow")
+        with open(shadow_src, "w") as f:
+            f.write(f"""root:{unixcrypt.new_hash("rootpw")}:19000:0:99999:7:::
+daemon:*:19000:0:99999:7:::
+jsmith:{unixcrypt.new_hash(JS_UNIX, "yescrypt")}:19500:0:99999:7:::
+dave:{unixcrypt.new_hash(DAVE_UNIX)}:19600:0:99999:7:::
+olduser:{unixcrypt._crypt("old-pw", "$1$saltsalt")}:18000::::::
+alice:{unixcrypt.new_hash("alice-unix")}:19000::::::
+mlee:!{unixcrypt.new_hash("locked")}:19000::::::
+ghost:{unixcrypt.new_hash("x")}:19000::::::
+carol:garbage$$:19000::::::
+""")
+        os.chmod(shadow_src, 0o600)
+        out = cli("import-shadow", "--file", shadow_src, "--dry-run")
+        assert "would import  jsmith: crypt hash" in out and "3 imported, 6 skipped" in out, out
+        assert "NIS hash" not in admin.get("/admin?tab=allocated").data.decode(), "dry run must not write"
+        out = cli("import-shadow", "--file", shadow_src)
+        print(out)
+        for name in ("jsmith", "dave", "olduser"):
+            assert f"imported  {name}: crypt hash" in out, out
+        assert "SKIP  alice: already has a newer password set via portal" in out, "set in the portal since"
+        assert "SKIP  root: unknown user" in out and "SKIP  daemon: no password" in out
+        assert "SKIP  mlee: locked in /etc/shadow" in out and "SKIP  ghost: unknown user" in out
+        assert "SKIP  carol: not a hash libcrypt can check" in out and "shred -u" in out
+        # An LDAP login with the old Unix password works, and the gateway keeps the password:
+        # PBKDF2 for LDAP, and the NT hash for Samba (jsmith had no Samba password).
+        assert not Connection(srv, f"uid=jsmith,ou=people,{base}", "wrong-Pass-1").bind()
+        assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
+        e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("jsmith")))
+        assert e.sambaNTPassword.value == nt_hash(JS_UNIX), "learned at login"
+        assert int(e.sambaPwdLastSet.value) == 19500 * 86400, "keeps the shadow change date"
+        row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
+        allocated = admin.get("/admin?tab=allocated").data.decode().split('id="panel-allocated"')[1]
+        assert "NIS hash" in row("jsmith") and "learned at login" in row("jsmith"), row("jsmith")
+        assert "Unix password only" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
+        # export-nis --shadow: the hashes of active accounts, "!" for inactive ones.
+        sh_file, pw_file = os.path.join(tmp, "nis-shadow"), os.path.join(tmp, "nis-passwd-x")
+        run_cli_err(cfg_path, env, "export-nis", "--passwd", pw_file, "--shadow", sh_file)
+        assert oct(os.stat(sh_file).st_mode & 0o777) == "0o600", "hashes: owner only"
+        shadow = {line.split(":")[0]: line.split(":") for line in open(sh_file).read().splitlines()}
+        assert unixcrypt.verify(JS_UNIX, shadow["jsmith"][1]) and shadow["jsmith"][2] == "19500"
+        assert shadow["jsmith"][1].startswith("$y$") and len(shadow["jsmith"]) == 9
+        assert unixcrypt.verify(DAVE_UNIX, shadow["dave"][1])
+        assert shadow["alice"][1] == "!" and shadow["olduser"][1] == "!", "inactive: no NIS login"
+        assert shadow["mlee"][1] == "*" and shadow["carol"][1] == "!"
+        assert all(line.split(":")[1] == "x" for line in open(pw_file).read().splitlines()), "x with --shadow"
+        assert "needs a file" in run_cli_err(cfg_path, env, "export-nis", "--shadow", "-")
+        # A password set in the portal gets a fresh crypt hash: NIS follows it, the old one stops.
+        assert "Password updated" in portal_set_password(cfg_path, DAVE, DAVE_NEW)
+        run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
+        dave_hash = [line for line in open(sh_file).read().splitlines() if line.startswith("dave:")][0].split(":")[1]
+        assert dave_hash.startswith("$6$") and unixcrypt.verify(DAVE_NEW, dave_hash), dave_hash
+        assert not unixcrypt.verify(DAVE_UNIX, dave_hash)
+        assert wait_for(lambda: Connection(srv, f"uid=dave,ou=people,{base}", DAVE_NEW).bind())
+        assert not Connection(srv, f"uid=dave,ou=people,{base}", DAVE_UNIX).bind()
+        assert "SKIP  dave: already has a newer password set via portal" in cli("import-shadow", "--file", shadow_src)
+        # Locked: "!" in NIS too.
+        cli("lock", "--uid", "dave")
+        run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
+        assert "dave:!:" in open(sh_file).read()
+        cli("unlock", "--uid", "dave")
+        # The end of the move: purge-shadow deletes every crypt hash.
+        assert "--yes" in run_cli_err(cfg_path, env, "purge-shadow")
+        assert "deleted 3 crypt hashes" in cli("purge-shadow", "--yes")
+        run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
+        assert "jsmith:*:" in open(sh_file).read() and "$" not in open(sh_file).read()
+        assert Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind(), "the learned password stays"
+
+        # --- export-nis: passwd and group files, line for line what LDAP publishes ---
+        pw_file, gr_file = os.path.join(tmp, "nis-passwd"), os.path.join(tmp, "nis-group")
+        out = run_cli_err(cfg_path, env, "export-nis", "--passwd", pw_file, "--group", gr_file)
+        assert "passwd: " in out and f"written to {pw_file}" in out and f"written to {gr_file}" in out, out
+        c = reader()
+        c.search(f"ou=people,{base}", "(objectClass=posixAccount)",
+                 attributes=["uid", "uidNumber", "gidNumber", "gecos", "homeDirectory", "loginShell"])
+        want = [":".join([e.uid.value, "*", str(e.uidNumber.value), str(e.gidNumber.value), e.gecos.value or "",
+                          e.homeDirectory.value, e.loginShell.value])
+                for e in sorted(c.entries, key=lambda e: int(e.uidNumber.value))]
+        got = open(pw_file).read().splitlines()
+        assert got == want, (got, want)
+        c.search(f"ou=groups,{base}", "(objectClass=posixGroup)", attributes=["cn", "gidNumber", "memberUid"])
+        want_g = [":".join([e.cn.value, "*", str(e.gidNumber.value), ",".join(e.memberUid.values)])
+                  for e in sorted(c.entries, key=lambda e: int(e.gidNumber.value))]
+        assert open(gr_file).read().splitlines() == want_g, (open(gr_file).read(), want_g)
+        users = {line.split(":")[0]: line for line in got}
+        assert users["jsmith"].endswith(":/home/jsmith:/bin/zsh"), "linked import keeps its shell"
+        assert users["olduser"] == "olduser:*:1010:1010:Old Contractor,,,:/home/olduser:/usr/sbin/nologin", \
+            "imported, never linked: listed, inactive"
+        assert users["alice"].startswith("alice:*:1001:1001:") and users["alice"].endswith(":/usr/sbin/nologin"), \
+            "left Entra: listed, inactive"
+        groups = {line.split(":")[0]: line for line in open(gr_file).read().splitlines()}
+        assert groups["devs"] == "devs:*:1500:jsmith,mlee" and groups["alice"] == "alice:*:1001:alice"
+        assert "unchanged in" in run_cli_err(cfg_path, env, "export-nis", "--passwd", pw_file, "--group", gr_file)
+        assert cli("export-nis", "--group", "-").splitlines() == want_g
+        assert cli("export-nis", "--passwd", "-", "--password-field", "x").splitlines()[0].split(":")[1] == "x"
+        assert "only one" in run_cli_err(cfg_path, env, "export-nis", "--passwd", "-", "--group", "-")
+        assert "--passwd FILE" in run_cli_err(cfg_path, env, "export-nis")
+        assert "can't be empty" in run_cli_err(cfg_path, env, "export-nis", "--passwd", "-", "--password-field", "a:b")
         print(cli("map", "ls"))
         print("ALL CHECKS PASSED")
     finally:

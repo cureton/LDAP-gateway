@@ -46,6 +46,14 @@ password_policy:                 # enforced by the portal and `passwd` CLI
 secrets:
   key_env: ENTRALDAP_KEY         # Fernet key encrypting NT hashes at rest (gen-key)
 
+# crypt(3) hashes from /etc/shadow (import-shadow), for the move from NIS.
+# While enabled: export-nis --shadow writes them, LDAP logins accept them and
+# keep the password, and a password set in the portal gets a fresh one.
+shadow:
+  enabled: true                  # false at the end of the move; then purge-shadow --yes
+  hash_method: sha512            # new hashes: sha512 ($6$, any Linux) or yescrypt ($y$)
+  all_users: false               # true: new hashes for accounts that never had one too
+
 access:
   allow_anonymous: false
   allow_user_binds: true         # uid=<u>,ou=people,<base> + portal password

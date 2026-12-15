@@ -82,8 +82,8 @@ def shadow_lines(entries, rows_by_uid, open_hash, enabled=True):
             if lastchg is None:
                 lastchg = str(int(row.get("unix_last_change") or 0) // 86400 or "")
             aging = row.get("unix_aging") or aging
-            h = open_hash(row["unix_hash_enc"]) if row.get("active") else "!"
-        elif not row.get("active"):
+            h = open_hash(row["unix_hash_enc"]) if row.get("active") and not row.get("posix_locked") else "!"
+        elif not row.get("active") or row.get("posix_locked"):
             h = "!"
         if any(":" in x or "\n" in x for x in (h, lastchg)) or aging.count(":") != 5 or "\n" in aging \
                 or _clean([uid]) is None:

@@ -637,8 +637,8 @@ def test_end_to_end():
         assert "locked by an administrator" in page and 'name="password"' not in page, page
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
         assert "locked by admin" in row("alice") and "left the company" in row("alice"), row("alice")
-        assert "Unlock</button>" in row("alice") and "Lock…" not in row("alice")
-        assert "Lock…" in row("mlee") and "Unlock</button>" not in row("mlee")
+        assert "Unlock</button>" in row("alice") and "Lock account…" not in row("alice")
+        assert "Lock account…" in row("mlee") and "Unlock</button>" not in row("mlee")
         page = admin.get("/admin?tab=directory").data.decode()
         r = admin.post("/admin/unlock", data={"csrf": csrf_of(page), "uid": "alice"})
         assert r.status_code == 302 and "tab=directory" in r.headers["Location"], r.headers.get("Location")
@@ -813,7 +813,7 @@ carol:garbage$$:19000::::::
         row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
         assert "NIS hash" in row("jsmith") and "learned at login" in row("jsmith"), row("jsmith")
-        assert "Unix password only" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
+        assert "Unix password, until first login" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
         # export-nis --shadow: the hashes of active accounts, "!" for inactive ones.
         sh_file, pw_file = os.path.join(tmp, "nis-shadow"), os.path.join(tmp, "nis-passwd-x")
         run_cli_err(cfg_path, env, "export-nis", "--passwd", pw_file, "--shadow", sh_file)
@@ -975,6 +975,46 @@ carol:garbage$$:19000::::::
         page = admin.get("/admin?tab=groups").data.decode()
         users_row = page.split("<td>users</td>")[1].split("</tr>")[0]
         assert "primary: mlee" in users_row and 'value="alice"' in users_row
+
+        # --- POSIX passwords: lock Linux/NIS password logins, keep Samba ---
+        assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
+        page = admin.get("/admin?tab=directory").data.decode()
+        directory = page.split('id="panel-directory"')[1].split("</section>")[0]
+        assert "<th>Samba password</th><th>POSIX password</th>" in directory
+        js_row = directory.split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
+        assert "Lock POSIX password" in js_row and "Lock all POSIX passwords" in directory
+        # One account.
+        r = admin.post("/admin/posix-lock", data={"csrf": "nope", "uid": "jsmith", "lock": "1"})
+        assert r.status_code == 400
+        r = admin.post("/admin/posix-lock", data={"csrf": csrf_of(page), "uid": "jsmith", "lock": "1"})
+        assert "jsmith's POSIX password locked" in unquote_plus(r.headers["Location"]), r.headers["Location"]
+        assert wait_for(lambda: not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
+        assert samba_view("jsmith").sambaNTPassword.value == nt_hash(JS_UNIX), "Samba keeps working"
+        assert wait_for(lambda: Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind()), "others unaffected"
+        page = admin.get("/admin?tab=directory").data.decode()
+        js_row = page.split('id="panel-directory"')[1].split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
+        assert '<span class="pill locked">locked</span>' in js_row and "Unlock POSIX password" in js_row
+        assert "jsmith's POSIX password: locked (already)" in cli("posix-password", "lock", "--uid", "jsmith")
+        assert "locked one by one: jsmith" in cli("posix-password", "status")
+        # Everyone, new accounts included.
+        r = admin.post("/admin/posix-lock", data={"csrf": csrf_of(page), "lock": "1"})
+        assert "All POSIX passwords locked" in unquote_plus(r.headers["Location"])
+        assert wait_for(lambda: not Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
+        assert "sambaNTPassword" in samba_view("mlee")
+        page = admin.get("/admin?tab=directory").data.decode()
+        assert "All POSIX passwords are locked" in page and "Unlock all POSIX passwords" in page
+        assert "Lock POSIX password" not in page.split('id="panel-directory"')[1], "per-account buttons hidden"
+        assert "all POSIX passwords are locked" in cli("posix-password", "status")
+        run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
+        assert all(line.split(":")[1] in ("!", "*") for line in open(sh_file).read().splitlines()), "no NIS hashes"
+        # Unlocking everyone leaves the one-by-one lock in place.
+        out = cli("posix-password", "unlock", "--all")
+        assert "every account's POSIX password: unlocked" in out and "stay locked" in out, out
+        assert wait_for(lambda: Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
+        assert not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind()
+        assert "unlocked" in cli("posix-password", "unlock", "--uid", "jsmith")
+        assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
+        assert "no account 'nobody'" in run_cli_err(cfg_path, env, "posix-password", "lock", "--uid", "nobody")
 
         print("ALL CHECKS PASSED")
     finally:

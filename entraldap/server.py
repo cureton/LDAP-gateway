@@ -256,6 +256,8 @@ class Gateway:
 
     # ---- binds (blocking: PBKDF2 is slow on purpose) ----------------------
     def check_user_password(self, row, pw):
+        if row.get("posix_locked"):  # POSIX password locked: Linux logins by password are off
+            return False
         if row.get("pw_hash"):
             return check_password(pw, row["pw_hash"])
         if row.get("nt_hash_enc") and self.vault:

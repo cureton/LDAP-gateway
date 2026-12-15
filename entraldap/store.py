@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     last_seen     REAL,
     legacy_gecos  TEXT,                         -- original GECOS if imported, else NULL
     local         INTEGER NOT NULL DEFAULT 0,   -- no Entra identity, active anyway
+    posix_pw_locked INTEGER NOT NULL DEFAULT 0, -- POSIX password locked: no LDAP password
+                                                -- bind, no NIS hash; Samba unaffected
     locked_at     REAL,                         -- locked by an admin: when
     lock_reason   TEXT,                         -- ... and why
     source        TEXT,
@@ -114,6 +116,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
 MIGRATIONS = [
     ("unix_hashes", "aging", "TEXT NOT NULL DEFAULT ''"),   # shadow fields 4-9, as imported
     ("unix_hashes", "lastchg_raw", "TEXT"),                 # shadow field 3 as imported; NULL once replaced
+    ("accounts", "posix_pw_locked", "INTEGER NOT NULL DEFAULT 0"),  # no Linux/NIS password logins
 ]
 
 # Passwords that belong to the account itself, not to whoever it is linked to:
@@ -449,8 +452,11 @@ class Store:
                 LEFT JOIN passwords p ON p.uid=a.uid
                 LEFT JOIN unix_hashes u ON u.uid=a.uid
                 ORDER BY a.uid_number""")]
+        all_locked = self.posix_passwords_locked()
         for r in rows:
             r["samba"] = json.loads(r.pop("samba_json") or "{}")
+            r["posix_locked_all"] = all_locked
+            r["posix_locked"] = all_locked or bool(r["posix_pw_locked"])
             r["imported"] = r["tid"] is None  # no Entra identity (yet)
             if r["imported"] and not r["display_name"]:
                 r["display_name"] = (r["legacy_gecos"] or "").split(",")[0].strip() or None
@@ -757,6 +763,32 @@ class Store:
                 self._audit(c, None, None, None, "group_members_removed", source, f"{name}: {','.join(removed)}")
                 self._bump(c)
         return removed
+
+    # ---- POSIX password lock: Linux and NIS password logins off, Samba on ----
+    def posix_passwords_locked(self):
+        """True while the lock on every account's POSIX password is on."""
+        return self.meta_get("posix_passwords_locked") == "1"
+
+    def lock_posix_passwords(self, locked, uid=None, source=None):
+        """Lock (or unlock) one account's POSIX password, or with uid=None every
+        account's, new ones included. Returns False if nothing changed."""
+        with self._conn() as c:
+            if uid is None:
+                cur = c.execute("SELECT value FROM meta WHERE key='posix_passwords_locked'").fetchone()
+                if (cur and cur["value"] == "1") == bool(locked):
+                    return False
+                c.execute("INSERT OR REPLACE INTO meta VALUES ('posix_passwords_locked', ?)", ("1" if locked else "0",))
+                self._audit(c, None, None, None, "posix_passwords_locked" if locked else "posix_passwords_unlocked",
+                            source, "all accounts")
+            else:
+                a = self._account(c, uid)
+                if bool(a["posix_pw_locked"]) == bool(locked):
+                    return False
+                c.execute("UPDATE accounts SET posix_pw_locked=? WHERE uid=?", (1 if locked else 0, uid))
+                self._audit(c, a["tid"], a["oid"], uid,
+                            "posix_password_locked" if locked else "posix_password_unlocked", source, None)
+            self._bump(c)
+        return True
 
     def set_local(self, uid, local, source=None):
         """Make an account with no Entra identity active anyway (local=True), or

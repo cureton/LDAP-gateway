@@ -54,7 +54,8 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   {% if acct %}
     <dl><dt>Username</dt><dd>{{ acct.uid }}</dd>
         <dt>Last changed</dt><dd>{{ acct.last_set }}</dd>
-        {% if acct.locked %}<dt>Status</dt><dd>Locked after failed logins. Setting a new password unlocks it.</dd>{% endif %}</dl>
+        {% if acct.locked %}<dt>Status</dt><dd>Locked after failed logins. Setting a new password unlocks it.</dd>{% endif %}
+        {% if acct.posix_locked %}<dt>Linux</dt><dd>Password logins to Linux are turned off for your account: this password is for file shares.</dd>{% endif %}</dl>
     <form method="post" action="{{ url_for('change') }}" autocomplete="off">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="text" name="username" value="{{ acct.uid }}" autocomplete="username" hidden>
@@ -128,6 +129,10 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .locked{background:#fce8e6;color:var(--bad)}.nis{background:#f3e8fd;color:#6b2fa0}.small{font-size:12px}
  td.st{white-space:normal;min-width:150px}
  td.center{text-align:center}
+ .warnm{background:#fdf0e1;color:var(--warn)}.msg form.inline{display:inline-flex;margin-left:12px}
+ details.lock-all{margin:0 0 12px}details.lock-all[open]{max-width:560px}
+ td.posix{white-space:normal;min-width:150px}form.posix-toggle{margin-top:4px}
+ button.link{background:none;color:var(--accent);padding:0;font-weight:400;font-size:12px;text-decoration:underline;text-align:left}
  td.members{white-space:normal}td.members form.member{display:inline-flex;align-items:center;gap:2px;margin:0 6px 4px 0;
    padding:1px 2px 1px 9px;border:1px solid var(--line);border-radius:99px}
  form.member button{padding:0 6px;background:none;color:var(--muted);font-weight:400}form.member button:hover{color:var(--bad)}
@@ -214,25 +219,49 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 
 <section class="panel" id="panel-directory">
   <h2>All POSIX accounts in the directory</h2>
-  <p class="sub">Always published, so file ownership keeps resolving. Inactive accounts can't log in and have no Samba password.</p>
+  <p class="sub">Always published, so file ownership keeps resolving. Inactive accounts can't log in and have no Samba password.
+    The <b>Samba password</b> is what file shares check; the <b>POSIX password</b> is what Linux password logins (LDAP, through SSSD) and NIS check. Both are set together, in the portal or by an admin.</p>
+  {% if posix_locked_all %}
+  <div class="msg warnm">All POSIX passwords are locked: no Linux or NIS password logins, for any account. Samba passwords and SSH keys keep working.
+    <form method="post" action="{{ url_for('admin_posix_lock') }}" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="lock" value="0">
+      <button type="submit">Unlock all POSIX passwords</button></form></div>
+  {% else %}
+  <details class="undo lock-all"><summary>Lock all POSIX passwords…</summary>
+    <form method="post" action="{{ url_for('admin_posix_lock') }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="lock" value="1">
+      <button type="submit" class="danger">Lock every account's POSIX password</button>
+    </form>
+    <p class="muted">Linux and NIS password logins stop for everyone, new accounts included. Samba passwords, the portal and SSH keys keep working. Undo it here.</p>
+  </details>
+  {% endif %}
   {% if accounts %}
-  <table><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Status</th><th>Password</th><th>Last seen in Entra</th><th></th></tr>
+  <table><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Status</th><th>Samba password</th><th>POSIX password</th><th></th></tr>
   {% for a in accounts %}
     <tr><td>{{ a.uid }}</td><td class="num">{{ a.uid_number }} / {{ a.gid_number or a.uid_number }}</td>
       <td>{{ a.display_name or '' }}{% if a.upn and not a.imported %}<br><span class="muted">{{ a.upn }}</span>{% endif %}</td>
       <td class="st">{% if a.active %}<span class="pill active">active</span>{% if a.local %}<br><span class="muted small">local: no Entra identity</span>{% endif %}{% elif a.locked_at %}<span class="pill locked">locked by admin</span>{% else %}<span class="pill inactive">{{ a.status }}</span>{% endif %}
         {% if a.samba.get('locked') == '1' %}<span class="pill locked">locked out</span>{% endif %}
-        {% if a.locked_at %}<br><span class="muted small">{{ a.locked_fmt }}{% if a.lock_reason %} · {{ a.lock_reason }}{% endif %}</span>{% endif %}</td>
-      <td>{% if a.pw_set_fmt %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>{% elif a.unix_hash_enc %}<span class="muted">Unix password only</span>{% else %}<span class="muted">not set</span>{% endif %}
-        {% if a.unix_hash_enc %}<br><span class="pill nis" title="crypt hash for NIS, {{ a.unix_via }}">NIS hash</span>{% endif %}</td>
-      <td class="muted">{{ a.last_seen_fmt }}</td>
+        {% if a.locked_at %}<br><span class="muted small">{{ a.locked_fmt }}{% if a.lock_reason %} · {{ a.lock_reason }}{% endif %}</span>{% endif %}
+        {% if not a.imported %}<br><span class="muted small" title="last seen in Entra">seen {{ a.last_seen_fmt }}</span>{% endif %}</td>
+      <td>{% if a.nt_hash_enc %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>{% else %}<span class="muted">not set</span>{% endif %}</td>
+      <td class="posix">{% if a.posix_locked %}<span class="pill locked">locked</span>{% if a.posix_locked_all %}<br><span class="muted small">all POSIX passwords</span>{% endif %}<br>{% endif %}
+        {% if a.pw_hash %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>
+        {% elif a.nt_hash_enc %}<span class="muted small">the Samba password, until first login</span>
+        {% elif a.unix_hash_enc %}<span class="muted small">Unix password, until first login</span>
+        {% else %}<span class="muted">not set</span>{% endif %}
+        {% if a.unix_hash_enc %}<br><span class="pill nis" title="crypt hash for NIS, {{ a.unix_via }}">NIS hash</span>{% endif %}
+        {% if not a.posix_locked_all %}<form method="post" action="{{ url_for('admin_posix_lock') }}" class="posix-toggle">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
+          <input type="hidden" name="lock" value="{{ '0' if a.posix_pw_locked else '1' }}">
+          <button type="submit" class="link">{{ 'Unlock' if a.posix_pw_locked else 'Lock' }} POSIX password</button></form>{% endif %}</td>
       <td class="actions">{% if a.active or a.locked_at or a.samba.get('locked') == '1' %}
         {% if a.locked_at or a.samba.get('locked') == '1' %}
         <form method="post" action="{{ url_for('admin_unlock') }}">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
           <button type="submit">Unlock</button></form>
         {% endif %}{% if not a.locked_at %}
-        <details class="undo"><summary>Lock…</summary>
+        <details class="undo"><summary>Lock account…</summary>
           <form method="post" action="{{ url_for('admin_lock') }}">
             <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
             <input name="reason" maxlength="200" placeholder="reason (optional)" aria-label="reason" style="width:100%">
@@ -258,7 +287,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   <p class="sub">Imported from /etc/group or created here. Each user's own private group isn't listed: it holds just that user. Accounts whose primary gid is a group belong to it without being listed; they are shown as primary.</p>
   <form method="post" action="{{ url_for('admin_group_create') }}" class="create">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input name="name" placeholder="new group name" pattern="[a-z_][a-z0-9_.\-]{0,31}" required aria-label="new group name">
+    <input name="name" placeholder="new group name" pattern="[a-z_][a-z0-9_.\\-]{0,31}" required aria-label="new group name">
     <input name="gid" type="number" min="1" placeholder="gid (auto)" aria-label="gid, or empty for the next free one">
     <button type="submit">Create group</button>
   </form>
@@ -361,6 +390,7 @@ def create_app(cfg, store=None, vlt=None):
         return {"uid": row["uid"], "tid": row["tid"], "oid": row["oid"],
                 "display_name": row["display_name"],
                 "locked": row["samba"].get("locked") == "1",
+                "posix_locked": row["posix_locked"],
                 "last_set": time.strftime("%Y-%m-%d %H:%M", time.localtime(row["pwd_last_set"]))
                 if row["pwd_last_set"] else "never set"}, None
 
@@ -461,6 +491,7 @@ def create_app(cfg, store=None, vlt=None):
                     ("guests", "Guests", n_guests)]
         return render_template_string(ADMIN_PAGE, accounts=accounts, unallocated=unalloc, imported=imported,
                                       groups=groups, account_names={a["uid"] for a in accounts},
+                                      posix_locked_all=store.posix_passwords_locked(),
                                       tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,
                                       id_lo=cfg["posix"]["id_range"][0], csrf=session["csrf"], **kw)
 
@@ -561,6 +592,20 @@ def create_app(cfg, store=None, vlt=None):
         except ValueError as err:
             return render_admin(error=f"Could not create {name}: {err}", tab="groups")
         return redirect(url_for("admin", tab="groups", ok=f"Created group {name} (gid {n})."))
+
+    @app.post("/admin/posix-lock")
+    def admin_posix_lock():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        lock, uid = request.form.get("lock") == "1", request.form.get("uid") or None
+        try:
+            store.lock_posix_passwords(lock, uid, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not change: {err}", tab="directory")
+        who = f"{uid}'s POSIX password" if uid else "All POSIX passwords"
+        return redirect(url_for("admin", tab="directory", ok=f"{who} {'locked' if lock else 'unlocked'}."
+                                + (" Samba passwords keep working." if lock else "")))
 
     @app.post("/admin/lock")
     def admin_lock():

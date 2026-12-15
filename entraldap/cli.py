@@ -274,6 +274,14 @@ def main(argv=None):
         ga = gp.add_parser(verb, help=what)
         ga.add_argument("--group", required=True)
         ga.add_argument("--uid", required=True, action="append", help="username; repeat for several")
+    pp = sub.add_parser("posix-password", help="lock or unlock POSIX passwords (Linux and NIS password "
+                        "logins; Samba is unaffected)").add_subparsers(dest="ppcmd", required=True)
+    pp.add_parser("status", help="show whether all, or which, POSIX passwords are locked")
+    for verb in ("lock", "unlock"):
+        pl = pp.add_parser(verb, help=f"{verb} one account's POSIX password, or every account's")
+        who = pl.add_mutually_exclusive_group(required=True)
+        who.add_argument("--uid", help="username")
+        who.add_argument("--all", action="store_true", help="every account, new ones included")
     lc = sub.add_parser("local", help="keep an account with no Entra identity active anyway (or stop)")
     lc.add_argument("--uid", required=True, help="imported username")
     lc.add_argument("--off", action="store_true", help="inactive again, until linked")
@@ -496,6 +504,27 @@ def main(argv=None):
                 print(f"{args.group}: removed {', '.join(removed)}" if removed else f"{args.group}: not members")
         except ValueError as err:
             sys.exit(str(err))
+
+    elif args.cmd == "posix-password":
+        if args.ppcmd == "status":
+            locked = [a["uid"] for a in store.directory_rows(tenants, s["max_staleness_seconds"],
+                                                              s["require_account_enabled"]) if a["posix_pw_locked"]]
+            print("all POSIX passwords are locked" if store.posix_passwords_locked()
+                  else "POSIX passwords are not locked for everyone")
+            print(f"locked one by one: {', '.join(locked)}" if locked else "none locked one by one")
+        else:
+            lock = args.ppcmd == "lock"
+            try:
+                changed = store.lock_posix_passwords(lock, None if args.all else args.uid, source="cli")
+            except ValueError as err:
+                sys.exit(str(err))
+            what = "every account's POSIX password" if args.all else f"{args.uid}'s POSIX password"
+            print(f"{what}: {'locked' if lock else 'unlocked'}" + ("" if changed else " (already)"))
+            if lock:
+                print("Linux and NIS password logins stop; Samba passwords and SSH keys keep working")
+            elif args.all and any(a["posix_pw_locked"] for a in store.directory_rows(
+                    tenants, s["max_staleness_seconds"], s["require_account_enabled"])):
+                print("accounts locked one by one stay locked: see `posix-password status`")
 
     elif args.cmd == "local":
         try:

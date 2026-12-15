@@ -537,7 +537,7 @@ install, either reuse it or make two:
    document says `entra-ldap …`, run `python -m entraldap -c config.yaml …`.
 
 **Locking an account.** `lock --uid alice [--reason "left the company"]`, or
-**Lock…** on the Directory tab of `/admin`, stops an account everywhere, as
+**Lock account…** on the Directory tab of `/admin`, stops an account everywhere, as
 if it were disabled in Entra: no LDAP bind, no Samba password, and the
 `inactive_shell` as its login shell. It stays published, so files keep their
 owner, and it keeps its password. The user can't undo it by setting a new
@@ -545,8 +545,28 @@ password, as they can a lockout after failed logins. `unlock --uid alice`, or
 **Unlock**, clears both kinds of lock. Each lock and unlock is in the audit
 log, with who did it and the reason.
 
-The Directory tab also shows when each password was last set, and how: by
-the user (in the portal), by an admin, or imported from Samba.
+**Samba and POSIX passwords.** The Directory tab shows each account's two
+passwords in their own columns: the **Samba password** (the NT hash file
+shares check) and the **POSIX password** (what Linux password logins, LDAP
+binds through SSSD, and NIS check), with when each was set and how. Both are
+set together, in the portal or by an admin. An account imported with only a
+Samba or `/etc/shadow` hash shows "until first login": the first LDAP login
+with that password makes it the POSIX password too.
+
+**Locking POSIX passwords.** To stop Linux and NIS password logins while
+file shares keep working, lock the POSIX password:
+
+- one account: **Lock POSIX password** on the Directory tab, or
+  `entra-ldap posix-password lock --uid alice`
+- every account, new ones included: **Lock all POSIX passwords…** at the top
+  of the Directory tab, or `entra-ldap posix-password lock --all`
+
+A locked POSIX password refuses LDAP password binds, exports `!` in place of
+the NIS hash, and isn't learned from an imported hash. Samba passwords, the
+portal and SSH keys keep working, and the account stays active. `unlock`
+undoes it; unlocking everyone leaves accounts locked one by one as they are
+(`entra-ldap posix-password status` lists them). The user's own portal page
+says when Linux password logins are off. Every change is in the audit log.
 
 ## Signing in to the portal
 

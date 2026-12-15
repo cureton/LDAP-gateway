@@ -39,7 +39,8 @@ Entra account.
   account (Apache with mod_auth_openidc) and set the password they use for
   file shares and Linux logins. A password policy applies.
 - **An admin page.** Link existing accounts to Entra users, allocate
-  accounts, lock and unlock them, delete unwanted imports, keep service
+  accounts, lock and unlock them, lock Linux password logins while file
+  shares keep working (one account or everyone), delete unwanted imports, keep service
   accounts working without an Entra person, and manage POSIX groups and their
   members. Everything is in the audit log.
 - **Migration from what you have now.** Import accounts and groups from

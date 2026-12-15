@@ -10,7 +10,6 @@ The LDAP messages are decoded and encoded by ldapasn1.py (pyasn1); the tree
 and search semantics are in directory.py.
 """
 import asyncio
-import hmac
 import logging
 import ssl
 import unicodedata
@@ -23,7 +22,6 @@ from . import unixcrypt
 from .config import check_password, vault
 from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
-from .passwords import hash_password, nt_hash
 from .store import Store
 
 log = logging.getLogger("entraldap")
@@ -262,22 +260,11 @@ class Gateway:
             return check_password(pw, row["pw_hash"])
         if not self.vault:
             return False
+        # The POSIX password only: the one set in the portal (or by an admin), else the hash
+        # imported from /etc/shadow. A login only checks it, never stores or changes anything.
+        # Samba hashes are for Samba alone: never checked here.
         if row.get("unix_hash_enc") and self.cfg["shadow"]["enabled"]:
-            # Imported from /etc/shadow, it is the POSIX password: check only the crypt hash,
-            # then keep the password as the gateway's own (PBKDF2, and the NT hash unless
-            # Samba already has its own). The Samba password doesn't log in to Linux.
-            if not unixcrypt.verify(pw, self.vault.open(row["unix_hash_enc"])):
-                return False
-            nt = "" if row.get("nt_hash_enc") else self.vault.seal(nt_hash(pw))
-            self.store.learn_password(row["uid"], hash_password(pw), nt,
-                                      row.get("unix_last_change"), "shadow-import")
-            return True
-        if row.get("nt_hash_enc"):
-            # Only a Samba hash (pdbedit): it stands in for the POSIX password. Check it,
-            # then store a PBKDF2 hash for next time.
-            if hmac.compare_digest(nt_hash(pw), self.vault.open(row["nt_hash_enc"])):
-                self.store.set_bind_hash_if_empty(row["uid"], hash_password(pw))
-                return True
+            return unixcrypt.verify(pw, self.vault.open(row["unix_hash_enc"]))
         return False
 
     # ---- connections -----------------------------------------------------

@@ -75,11 +75,11 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 
 # How a password was set (passwords.changed_via), as the admin page says it.
 PASSWORD_VIA = {"portal": "by the user", "admin": "by an admin", "pdbedit-import": "imported from Samba",
-                "shadow-import": "Unix password, learned at login"}
+                "shadow-import": "learned at login (older version)"}
 
 # How the POSIX password (pw_hash) was set: passwords.posix_via.
-POSIX_VIA = {"portal": "by the user", "admin": "by an admin", "shadow-import": "Unix password, learned at login",
-             "pdbedit-import": "the Samba password, learned at login"}
+POSIX_VIA = {"portal": "by the user", "admin": "by an admin",
+             "shadow-import": "learned at login (older version)", "pdbedit-import": "learned at login (older version)"}
 
 # The admin page's tabs used to be ?tab=imported|unallocated|allocated: keep old links working.
 OLD_TAB_KEYS = {"imported": "link", "unallocated": "setup", "allocated": "directory"}
@@ -251,8 +251,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
       <td>{% if a.nt_hash_enc %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>{% else %}<span class="muted">not set</span>{% endif %}</td>
       <td class="posix">{% if a.posix_locked %}<span class="pill locked">locked</span>{% if a.posix_locked_all %}<br><span class="muted small">all POSIX passwords</span>{% endif %}<br>{% endif %}
         {% if a.pw_hash %}{{ a.posix_set_fmt or '' }}<br><span class="muted small">{{ a.posix_via_text }}</span>
-        {% elif a.unix_hash_enc and shadow_on %}<span class="muted small">from /etc/shadow, until first login</span>
-        {% elif a.nt_hash_enc %}<span class="muted small">the Samba password, until first login</span>
+        {% elif a.unix_hash_enc and shadow_on %}<span class="muted small">the /etc/shadow hash</span>
         {% else %}<span class="muted">not set</span>{% endif %}
         {% if a.unix_hash_enc %}<br><span class="pill nis" title="crypt hash for NIS, {{ a.unix_via }}">NIS hash</span>{% endif %}
         {% if not a.posix_locked_all %}<form method="post" action="{{ url_for('admin_posix_lock') }}" class="posix-toggle">

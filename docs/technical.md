@@ -110,8 +110,9 @@ shred -u smbpasswd.txt
   goes live when the account is linked (by `match --apply`, `link`, or the
   admin page), or made active without Entra (see below). Nothing is refused
   for lack of a link.
-- **LDAP logins** also accept the old password. The first successful login
-  quietly stores a PBKDF2 hash as well. The NT hash isn't changed.
+- The NT hash is for Samba only. It never logs anyone in to Linux: LDAP
+  logins check only the POSIX password (set in the portal, or imported from
+  `/etc/shadow`).
 
 **What is skipped and reported**
 
@@ -225,10 +226,10 @@ password set since in the portal or by an admin (`--overwrite` replaces it).
 While `shadow.enabled` is true (the default):
 
 - **NIS.** `export-nis --shadow` writes the hashes for NIS (see below).
-- **LDAP logins** accept the old Unix password. The first one checks it
-  against the crypt hash, then keeps it as the gateway's own password: the
-  PBKDF2 hash for LDAP, and the NT hash for Samba, unless the account already
-  has a Samba password imported with `import-smbpasswd`, which stays.
+- **LDAP logins** accept the old Unix password, checked against the crypt
+  hash. A login only checks it: nothing is stored or changed, and the
+  account gets no Samba password from it. For a new password, or a Samba
+  one, the user sets it in the portal.
 - **New passwords** set in the portal or by an admin get a fresh crypt hash
   too (`shadow.hash_method`: `sha512`, which every Linux reads, or
   `yescrypt`), so NIS logins follow the new password and the old one stops
@@ -550,14 +551,12 @@ passwords in their own columns: the **Samba password** (the NT hash file
 shares check) and the **POSIX password** (what Linux password logins, LDAP
 binds through SSSD, and NIS check), with when each was set and how. Both are
 set together, in the portal or by an admin. Each column shows its own date
-and source. Until an imported account's first Linux login, its POSIX
-password is its `/etc/shadow` hash, if it has one ("from /etc/shadow, until
-first login"): only that password logs in to Linux, and Samba keeps its own.
-With no shadow hash, the Samba password stands in ("the Samba password,
-until first login"). The first LDAP login checks the typed password against
-that hash and, as it now has the password, stores the gateway's own hash of
-it: the column then shows "learned at login", with the shadow (or Samba)
-date.
+and source. The two are kept apart: Samba checks only the Samba password,
+and Linux logins check only the POSIX password, never a Samba hash. An
+imported account's POSIX password is its `/etc/shadow` hash ("the
+/etc/shadow hash"); one with only a Samba hash has none ("not set") and
+can't log in to Linux by password until the user sets one in the portal.
+Logins only check passwords: they never store or change one.
 
 **Locking POSIX passwords.** To stop Linux and NIS password logins while
 file shares keep working, lock the POSIX password:
@@ -568,7 +567,7 @@ file shares keep working, lock the POSIX password:
   of the Directory tab, or `entra-ldap posix-password lock --all`
 
 A locked POSIX password refuses LDAP password binds, exports `!` in place of
-the NIS hash, and isn't learned from an imported hash. Samba passwords, the
+the NIS hash. Samba passwords, the
 portal and SSH keys keep working, and the account stays active. `unlock`
 undoes it; unlocking everyone leaves accounts locked one by one as they are
 (`entra-ldap posix-password status` lists them). The user's own portal page

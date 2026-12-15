@@ -552,13 +552,12 @@ def test_end_to_end():
         e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("mlee")))
         assert e.sambaNTPassword.value == nt_hash(OLD_NT4_PW) and e.sambaAcctFlags.value.startswith("[UX")
         assert "sambaNTPassword" not in samba_view("olduser"), "unlinked: hash held back"
-        # LDAP bind with the old password works, and upgrades to a PBKDF2 hash.
-        assert Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind()
-        assert not Connection(srv, f"uid=mlee,ou=people,{base}", "nope-Nope-1").bind()
+        # A Samba hash is for Samba only: never checked for a Linux (LDAP) login.
+        assert not Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind(), "Samba hash: Samba only"
         import sqlite3
         db = sqlite3.connect(cfg["db_path"])
-        assert wait_for(lambda: db.execute("SELECT pw_hash FROM passwords WHERE uid='mlee'").fetchone()[0].startswith("pbkdf2"))
-        assert Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind()
+        assert db.execute("SELECT pw_hash FROM passwords WHERE uid='mlee'").fetchone()[0] == "", "nothing learned"
+        has_nt = lambda uid: "sambaNTPassword" in samba_view(uid)  # noqa: E731
         # Re-import does not clobber; portal-set passwords are protected (checked for alice below).
 
         # --- Unlink undoes a link: back to imported, numbers kept, nothing retired ---
@@ -652,10 +651,10 @@ def test_end_to_end():
         assert r.status_code == 400
         r = admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "mlee", "reason": "lost laptop"})
         assert r.status_code == 302 and "Locked+mlee" in r.headers["Location"], r.headers.get("Location")
-        assert wait_for(lambda: not Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
+        assert wait_for(lambda: not has_nt("mlee"))
         assert "lost laptop" in admin.get("/admin?tab=directory").data.decode()
         assert "cleared: admin lock" in cli("unlock", "--uid", "mlee")
-        assert wait_for(lambda: Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
+        assert wait_for(lambda: has_nt("mlee"))
         assert "Could not lock" in admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "nobody"}).data.decode()
 
         from urllib.parse import unquote_plus
@@ -663,7 +662,7 @@ def test_end_to_end():
         # Its Samba password is imported like any other (the unlink above dropped the guest's).
         out = cli("import-smbpasswd", "--file", dump)
         assert "imported  olduser: NT hash (works once the account is linked to Entra or made local)" in out, out
-        assert not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind(), "inactive"
+        assert not has_nt("olduser"), "inactive"
         page = admin.get("/admin?tab=link").data.decode()
         link_tab = page.split('id="panel-link"')[1].split("</section>")[0]
         assert 'name="local" value="olduser" form="local-form"' in link_tab and 'id="local-form"' in link_tab
@@ -674,7 +673,7 @@ def test_end_to_end():
         assert r.status_code == 302 and "active without Entra: olduser" in unquote_plus(r.headers["Location"]), r.headers["Location"]
         o = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/bin/bash" else None)(entry("olduser")))
         assert "description" not in o and o.gecos.value == "Old Contractor,,,", "active, original GECOS"
-        assert Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind()
+        assert not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind(), "Samba only"
         so = samba_view("olduser")
         assert so.sambaNTPassword.value == nt_hash("Contractor-Pw-1") and so.sambaAcctFlags.value.startswith("[U")
         page = admin.get("/admin?tab=link").data.decode()
@@ -685,15 +684,15 @@ def test_end_to_end():
         assert "Unlink olduser" not in olduser_row
         # An admin lock overrides it; unlock restores it.
         cli("lock", "--uid", "olduser", "--reason", "test")
-        assert wait_for(lambda: not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind())
+        assert wait_for(lambda: not has_nt("olduser"))
         cli("unlock", "--uid", "olduser")
-        assert wait_for(lambda: Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind())
+        assert wait_for(lambda: has_nt("olduser"))
         # Only for accounts with no Entra identity; unticking (or `local --off`) makes it inactive again.
         assert "linked to Entra" in run_cli_err(cfg_path, env, "local", "--uid", "mlee")
         assert "local Old Contractor" in cli("imported")
         r = admin.post("/admin/local", data={"csrf": csrf_of(page), "uids": ["olduser"]})
         assert "inactive until linked: olduser" in unquote_plus(r.headers["Location"]), r.headers["Location"]
-        assert wait_for(lambda: not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind())
+        assert wait_for(lambda: not has_nt("olduser"))
         assert "active without Entra" in cli("local", "--uid", "olduser")
         assert "(already)" in cli("local", "--uid", "olduser")
         assert "inactive until linked" in cli("local", "--uid", "olduser", "--off")
@@ -803,34 +802,32 @@ carol:garbage$$:19000::::::
         assert "SKIP  root: unknown user" in out and "SKIP  daemon: no password" in out
         assert "SKIP  mlee: locked in /etc/shadow" in out and "SKIP  ghost: unknown user" in out
         assert "SKIP  carol: not a hash libcrypt can check" in out and "shred -u" in out
-        # An LDAP login with the old Unix password works, and the gateway keeps the password:
-        # PBKDF2 for LDAP, and the NT hash for Samba (jsmith had no Samba password).
+        # An LDAP login with the old Unix password works, and stores nothing: no Samba
+        # password appears for jsmith, who had none.
         assert not Connection(srv, f"uid=jsmith,ou=people,{base}", "wrong-Pass-1").bind()
         assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
-        e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("jsmith")))
-        assert e.sambaNTPassword.value == nt_hash(JS_UNIX), "learned at login"
-        assert int(e.sambaPwdLastSet.value) == 19500 * 86400, "keeps the shadow change date"
+        time.sleep(0.5)
+        assert "sambaNTPassword" not in samba_view("jsmith"), "nothing learned at login"
+        assert db.execute("SELECT count(*) FROM passwords WHERE uid='jsmith'").fetchone()[0] == 0
         row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
-        assert "NIS hash" in row("jsmith") and "learned at login" in row("jsmith"), row("jsmith")
-        assert "from /etc/shadow, until first login" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
+        assert "NIS hash" in row("jsmith") and "the /etc/shadow hash" in row("jsmith"), row("jsmith")
+        assert "the /etc/shadow hash" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
         # An account with both a Samba hash and a shadow hash: the shadow one is its POSIX
         # password, so only it logs in to Linux; Samba keeps its own.
         cli("import-smbpasswd", "--file", dump)  # olduser: Samba hash 'Contractor-Pw-1', no POSIX password yet
         cli("local", "--uid", "olduser")
         assert wait_for(lambda: (lambda e: e and e.loginShell.value == "/bin/bash")(entry("olduser")))
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
-        assert "from /etc/shadow, until first login" in row("olduser"), row("olduser")
+        assert "the /etc/shadow hash" in row("olduser"), row("olduser")
         assert not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind(), "not the Samba one"
         assert Connection(srv, f"uid=olduser,ou=people,{base}", "old-pw").bind()
+        assert Connection(srv, f"uid=olduser,ou=people,{base}", "old-pw").bind(), "and again: nothing changed"
         assert samba_view("olduser").sambaNTPassword.value == nt_hash("Contractor-Pw-1"), "Samba keeps its own"
-        allocated = wait_for(lambda: (lambda p: p if "learned at login" in p.split("<tr><td>olduser</td>")[1]
-                                      .split("</tr>")[0] else None)(
-            admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]))
-        olduser_row = row("olduser")
-        assert "2019-04-15" not in olduser_row and time.strftime("%Y-%m-%d", time.localtime(18000 * 86400)) \
-            in olduser_row and "Unix password, learned at login" in olduser_row, olduser_row
-        assert "imported from Samba" in olduser_row, "the Samba column keeps its own source"
+        time.sleep(0.5)
+        assert db.execute("SELECT pw_hash FROM passwords WHERE uid='olduser'").fetchone()[0] == ""
+        allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
+        assert "the /etc/shadow hash" in row("olduser") and "imported from Samba" in row("olduser"), row("olduser")
         cli("local", "--uid", "olduser", "--off")
         # export-nis --shadow: the hashes of active accounts, "!" for inactive ones.
         sh_file, pw_file = os.path.join(tmp, "nis-shadow"), os.path.join(tmp, "nis-passwd-x")
@@ -871,7 +868,7 @@ carol:garbage$$:19000::::::
         assert "deleted 3 crypt hashes" in cli("purge-shadow", "--yes")
         run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
         assert "jsmith:*:" in open(sh_file).read() and "$" not in open(sh_file).read()
-        assert Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind(), "the learned password stays"
+        assert wait_for(lambda: not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind()), "nothing learned"
 
         # --- export-nis: passwd and group files, line for line what LDAP publishes ---
         pw_file, gr_file = os.path.join(tmp, "nis-passwd"), os.path.join(tmp, "nis-group")
@@ -995,6 +992,7 @@ carol:garbage$$:19000::::::
         assert "primary: mlee" in users_row and 'value="alice"' in users_row
 
         # --- POSIX passwords: lock Linux/NIS password logins, keep Samba ---
+        assert "Password updated" in portal_set_password(cfg_path, JOHN, JS_UNIX)
         assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
         page = admin.get("/admin?tab=directory").data.decode()
         directory = page.split('id="panel-directory"')[1].split("</section>")[0]
@@ -1008,7 +1006,7 @@ carol:garbage$$:19000::::::
         assert "jsmith's POSIX password locked" in unquote_plus(r.headers["Location"]), r.headers["Location"]
         assert wait_for(lambda: not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
         assert samba_view("jsmith").sambaNTPassword.value == nt_hash(JS_UNIX), "Samba keeps working"
-        assert wait_for(lambda: Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind()), "others unaffected"
+        assert wait_for(lambda: Connection(srv, f"uid=dave,ou=people,{base}", DAVE_NEW).bind()), "others unaffected"
         page = admin.get("/admin?tab=directory").data.decode()
         js_row = page.split('id="panel-directory"')[1].split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
         assert '<span class="pill locked">locked</span>' in js_row and "Unlock POSIX password" in js_row
@@ -1017,8 +1015,8 @@ carol:garbage$$:19000::::::
         # Everyone, new accounts included.
         r = admin.post("/admin/posix-lock", data={"csrf": csrf_of(page), "lock": "1"})
         assert "All POSIX passwords locked" in unquote_plus(r.headers["Location"])
-        assert wait_for(lambda: not Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
-        assert "sambaNTPassword" in samba_view("mlee")
+        assert wait_for(lambda: not Connection(srv, f"uid=dave,ou=people,{base}", DAVE_NEW).bind())
+        assert has_nt("dave") and has_nt("mlee"), "Samba keeps working"
         page = admin.get("/admin?tab=directory").data.decode()
         assert "All POSIX passwords are locked" in page and "Unlock all POSIX passwords" in page
         assert "Lock POSIX password" not in page.split('id="panel-directory"')[1], "per-account buttons hidden"
@@ -1028,7 +1026,7 @@ carol:garbage$$:19000::::::
         # Unlocking everyone leaves the one-by-one lock in place.
         out = cli("posix-password", "unlock", "--all")
         assert "every account's POSIX password: unlocked" in out and "stay locked" in out, out
-        assert wait_for(lambda: Connection(srv, f"uid=mlee,ou=people,{base}", OLD_NT4_PW).bind())
+        assert wait_for(lambda: Connection(srv, f"uid=dave,ou=people,{base}", DAVE_NEW).bind())
         assert not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind()
         assert "unlocked" in cli("posix-password", "unlock", "--uid", "jsmith")
         assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())

@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS passwords (
     pwd_last_set  INTEGER NOT NULL,
     changed_via   TEXT NOT NULL,      -- portal, admin, pdbedit-import, shadow-import
     posix_set     INTEGER,            -- when pw_hash was set (NULL while it is ''), and how:
-    posix_via     TEXT                -- portal, admin, shadow-import, pdbedit-import (learned at login)
+    posix_via     TEXT                -- portal or admin (older versions: learned at login)
 );
 -- Attributes Samba itself maintains (bad-password counters, lockout, logon times).
 CREATE TABLE IF NOT EXISTS samba_attrs (
@@ -671,30 +671,6 @@ class Store:
             self._audit(c, None, None, None, "unix_hashes_purged", source, f"{n} hashes")
             self._bump(c)
         return n
-
-    def learn_password(self, uid, pw_hash, nt_hash_enc, pwd_last_set, via):
-        """After a login checked against an imported hash: keep the password as the
-        gateway's own. Adds the PBKDF2 hash, and the NT hash if there is none yet."""
-        with self._conn() as c:
-            when = int(pwd_last_set or time.time())
-            n = c.execute("""INSERT INTO passwords (uid, nt_hash_enc, pw_hash, pwd_last_set, changed_via,
-                               posix_set, posix_via) VALUES (?,?,?,?,?,?,?)
-                             ON CONFLICT(uid) DO UPDATE SET pw_hash=excluded.pw_hash,
-                               posix_set=excluded.posix_set, posix_via=excluded.posix_via
-                             WHERE passwords.pw_hash=''""",
-                          (uid, nt_hash_enc, pw_hash, when, via, when, via)).rowcount
-            if n:
-                a = self._account(c, uid)
-                self._audit(c, a["tid"], a["oid"], uid, "password_learned", "ldap-bind", via)
-                self._bump(c)
-
-    def set_bind_hash_if_empty(self, uid, pw_hash):
-        """After an NT-hash-verified bind, add a PBKDF2 hash (transparent upgrade)."""
-        with self._conn() as c:
-            n = c.execute("""UPDATE passwords SET pw_hash=?, posix_set=pwd_last_set, posix_via=changed_via
-                             WHERE uid=? AND pw_hash=''""", (pw_hash, uid)).rowcount
-            if n:
-                self._bump(c)
 
     def legacy_accounts(self):
         """Accounts with no Entra identity: imported, and not linked (yet).

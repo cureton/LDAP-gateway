@@ -109,11 +109,12 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .count{display:inline-block;min-width:22px;padding:0 6px;margin-left:4px;border-radius:99px;background:#e8e8ed;font-size:12px;text-align:center}
  .panel{display:none;border-top-left-radius:0}
  #tab-link:checked~.tabbar label[for=tab-link],#tab-setup:checked~.tabbar label[for=tab-setup],
- #tab-directory:checked~.tabbar label[for=tab-directory]{color:var(--fg);background:#fff;border-color:var(--line);border-bottom-color:#fff}
+ #tab-directory:checked~.tabbar label[for=tab-directory],#tab-groups:checked~.tabbar label[for=tab-groups]{color:var(--fg);background:#fff;border-color:var(--line);border-bottom-color:#fff}
  #tab-link:checked~#panel-link,#tab-setup:checked~#panel-setup,
- #tab-directory:checked~#panel-directory{display:block}
+ #tab-directory:checked~#panel-directory,#tab-groups:checked~#panel-groups{display:block}
  #tab-link:focus-visible~.tabbar label[for=tab-link],#tab-setup:focus-visible~.tabbar label[for=tab-setup],
- #tab-directory:focus-visible~.tabbar label[for=tab-directory]{outline:2px solid var(--accent)}
+ #tab-directory:focus-visible~.tabbar label[for=tab-directory],
+ #tab-groups:focus-visible~.tabbar label[for=tab-groups]{outline:2px solid var(--accent)}
  .filter{margin:0 0 12px;color:var(--muted)}.filter label{margin-left:12px;color:var(--accent);cursor:pointer}
  #who-all:checked~.filter label[for=who-all],#who-members:checked~.filter label[for=who-members],
  #who-guests:checked~.filter label[for=who-guests]{color:var(--fg);font-weight:600;cursor:default}
@@ -126,7 +127,11 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  details.delete-ticked{margin-top:12px}details.delete-ticked[open]{max-width:560px}
  .locked{background:#fce8e6;color:var(--bad)}.nis{background:#f3e8fd;color:#6b2fa0}.small{font-size:12px}
  td.st{white-space:normal;min-width:150px}
- td.center{text-align:center}th.narrow{white-space:normal;width:90px}th.del{width:56px}.savebar{margin-top:12px;gap:12px}.savebar .small{max-width:560px}
+ td.center{text-align:center}
+ td.members{white-space:normal}td.members form.member{display:inline-flex;align-items:center;gap:2px;margin:0 6px 4px 0;
+   padding:1px 2px 1px 9px;border:1px solid var(--line);border-radius:99px}
+ form.member button{padding:0 6px;background:none;color:var(--muted);font-weight:400}form.member button:hover{color:var(--bad)}
+ .create{margin:0 0 16px}.create input[name=gid]{width:120px}th.narrow{white-space:normal;width:90px}th.del{width:56px}.savebar{margin-top:12px;gap:12px}.savebar .small{max-width:560px}
  td.actions{white-space:normal;width:170px;min-width:170px}td.actions>form{margin-bottom:6px}
 </style></head><body><main>
 <header><h1>Directory admin</h1><span><a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
@@ -246,6 +251,34 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         </details>{% endif %}</td></tr>
   {% endfor %}</table>
   {% else %}<p class="muted">No accounts yet.</p>{% endif %}
+</section>
+
+<section class="panel" id="panel-groups">
+  <h2>POSIX groups</h2>
+  <p class="sub">Imported from /etc/group or created here. Each user's own private group isn't listed: it holds just that user. Accounts whose primary gid is a group belong to it without being listed; they are shown as primary.</p>
+  <form method="post" action="{{ url_for('admin_group_create') }}" class="create">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input name="name" placeholder="new group name" pattern="[a-z_][a-z0-9_.\-]{0,31}" required aria-label="new group name">
+    <input name="gid" type="number" min="1" placeholder="gid (auto)" aria-label="gid, or empty for the next free one">
+    <button type="submit">Create group</button>
+  </form>
+  {% if groups %}
+  <table><tr><th>Group</th><th>GID</th><th>Members</th><th>Add member</th></tr>
+  {% for g in groups %}
+    <tr><td>{{ g.name }}</td><td class="num">{{ g.gid_number }}</td>
+      <td class="members">{% for m in g.members %}<form method="post" action="{{ url_for('admin_group_remove') }}" class="member">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="group" value="{{ g.name }}">
+          <input type="hidden" name="uid" value="{{ m }}"><span{% if m not in account_names %} class="muted" title="not an account in the directory"{% endif %}>{{ m }}</span>
+          <button type="submit" title="remove {{ m }} from {{ g.name }}" aria-label="remove {{ m }} from {{ g.name }}">×</button></form>{% endfor %}
+        {% if g.primary %}<span class="muted small">primary: {{ g.primary|join(', ') }}</span>{% endif %}
+        {% if not g.members and not g.primary %}<span class="muted">no members</span>{% endif %}</td>
+      <td><form method="post" action="{{ url_for('admin_group_add') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="group" value="{{ g.name }}">
+        <input name="uid" list="account-names" autocomplete="off" placeholder="username" required aria-label="username to add to {{ g.name }}">
+        <button type="submit">Add</button></form></td></tr>
+  {% endfor %}</table>
+  <datalist id="account-names">{% for a in accounts %}<option value="{{ a.uid }}">{{ a.display_name or '' }}</option>{% endfor %}</datalist>
+  {% else %}<p class="muted">No groups yet: import them with <code>import-passwd --group</code>, or create one above.</p>{% endif %}
 </section>
 </div>
 </main></body></html>"""
@@ -409,10 +442,14 @@ def create_app(cfg, store=None, vlt=None):
         for u in unalloc:
             u["suggested"] = suggest_username(u["upn"], u["display_name"])
             u["maybe"] = maybe.get(u["oid"])
+        groups = store.posix_groups()
+        for grp in groups:
+            grp["primary"] = [a["uid"] for a in accounts
+                              if a["gid_number"] == grp["gid_number"] and a["uid"] not in grp["members"]]
         # The tab and the members/guests filter switch in the browser; these set how the
-        # page opens: ?tab=link|setup|directory, ?who=members|guests.
+        # page opens: ?tab=link|setup|directory|groups, ?who=members|guests.
         tabs = [("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
-                ("directory", "Directory", len(accounts))]
+                ("directory", "Directory", len(accounts)), ("groups", "Groups", len(groups))]
         tab = kw.pop("tab", None) or request.args.get("tab")
         tab = OLD_TAB_KEYS.get(tab, tab)
         if tab not in [t[0] for t in tabs]:
@@ -423,6 +460,7 @@ def create_app(cfg, store=None, vlt=None):
         who_tabs = [("", "All", len(unalloc)), ("members", "Members", len(unalloc) - n_guests),
                     ("guests", "Guests", n_guests)]
         return render_template_string(ADMIN_PAGE, accounts=accounts, unallocated=unalloc, imported=imported,
+                                      groups=groups, account_names={a["uid"] for a in accounts},
                                       tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,
                                       id_lo=cfg["posix"]["id_range"][0], csrf=session["csrf"], **kw)
 
@@ -491,6 +529,38 @@ def create_app(cfg, store=None, vlt=None):
             return render_admin(error=f"Nothing deleted: {err}", tab="link")
         return redirect(url_for("admin", tab="link",
                                 ok=f"Deleted {', '.join(gone)}. Their uid numbers are retired."))
+
+    def group_action(fn, ok):
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        group, uid = request.form.get("group", ""), request.form.get("uid", "").strip()
+        try:
+            done = fn(group, [uid], source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not change {group}: {err}", tab="groups")
+        return redirect(url_for("admin", tab="groups", ok=ok(group, uid) if done else "Nothing changed."))
+
+    @app.post("/admin/group/add")
+    def admin_group_add():
+        return group_action(store.group_add_members, lambda g, u: f"Added {u} to {g}.")
+
+    @app.post("/admin/group/remove")
+    def admin_group_remove():
+        return group_action(store.group_remove_members, lambda g, u: f"Removed {u} from {g}.")
+
+    @app.post("/admin/group/create")
+    def admin_group_create():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        name, gid = request.form.get("name", "").strip(), request.form.get("gid", "").strip()
+        try:
+            n = store.create_group(name, int(gid) if gid else None, tuple(cfg["posix"]["id_range"]),
+                                   cfg["posix"]["reserved_ids"], source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not create {name}: {err}", tab="groups")
+        return redirect(url_for("admin", tab="groups", ok=f"Created group {name} (gid {n})."))
 
     @app.post("/admin/lock")
     def admin_lock():

@@ -444,7 +444,8 @@ def test_end_to_end():
             assert open_tab(admin.get(f"/admin?tab={old}").data.decode()) == [new], "old links still work"
         for label in ("POSIX accounts to link", "Entra users to set up", "Directory"):
             assert f">{label} <span class=\"count\">" in page, label
-        assert "Imported" not in page and "Unallocated" not in page, "the old tab names are gone"
+        tabbar = page.split('<nav class="tabbar">')[1].split("</nav>")[0]
+        assert "Imported" not in tabbar and "Unallocated" not in tabbar, "the old tab names are gone"
         assert all(f'id="panel-{t}"' in page for t in ("link", "setup", "directory"))
         assert "<script" not in page, "the CSP allows no script: the tabs are CSS"
         assert 'may be POSIX account mlee' in page and '<label for="tab-link" class="pill' in page, \
@@ -500,7 +501,7 @@ def test_end_to_end():
 
         a = wait_for(lambda: entry("alice"))
         assert int(a.uidNumber.value) == 1001 and int(a.gidNumber.value) == 1001
-        assert a.gecos.value == f"Alice Angstrom PhD,{TID},{ALICE}"
+        assert a.gecos.value == f"Alice Angstrom PhD,,,,tid={TID} oid={ALICE}"
         assert a.loginShell.value == "/bin/bash" and a.sambaAcctFlags.value.startswith("[DUX")  # no password yet
         c = reader()
         c.search(f"ou=groups,{base}", "(cn=alice)", attributes=["gidNumber", "sambaSID"])
@@ -513,16 +514,17 @@ def test_end_to_end():
         assert "not in Entra" in cr.description.value
         c.search(f"ou=groups,{base}", "(cn=carol)")
         assert not c.entries, "adopted user joining an existing group gets no private group"
-        c.search(base, f"(gecos=*,{TID},{ALICE})", attributes=["uid"])
+        c.search(base, f"(gecos=*tid={TID} oid={ALICE})", attributes=["uid"])
         assert [e.uid.value for e in c.entries] == ["alice"]
 
         # --- Linked imported users keep numbers/home/shell, become active ---
         j = entry("jsmith")
         assert (int(j.uidNumber.value), int(j.gidNumber.value)) == (1000, 1000)
         assert j.homeDirectory.value == "/home/jsmith" and j.loginShell.value == "/bin/zsh"
-        assert j.gecos.value == f"John Smith,{TID},{JOHN}" and "description" not in j
+        assert j.gecos.value == f"John Smith,,,,tid={TID} oid={JOHN}" and "description" not in j
         m_ = entry("mlee")
         assert int(m_.gidNumber.value) == 100 and m_.loginShell.value == "/bin/bash"
+        assert m_.gecos.value == f"Mary Lee,Room 4,,,tid={TID} oid={MARY}", "imported room kept, Entra IDs in other"
         c.search(f"ou=groups,{base}", "(objectClass=posixGroup)", attributes=["cn", "gidNumber", "memberUid"])
         grp = {e.cn.value: e for e in c.entries}
         assert int(grp["jsmith"].gidNumber.value) == 1000 and int(grp["olduser"].gidNumber.value) == 1010
@@ -819,6 +821,11 @@ carol:garbage$$:19000::::::
         shadow = {line.split(":")[0]: line.split(":") for line in open(sh_file).read().splitlines()}
         assert unixcrypt.verify(JS_UNIX, shadow["jsmith"][1]) and shadow["jsmith"][2] == "19500"
         assert shadow["jsmith"][1].startswith("$y$") and len(shadow["jsmith"]) == 9
+        original = {line.split(":")[0]: line for line in open(shadow_src).read().splitlines()}
+        exported = {line.split(":")[0]: line for line in open(sh_file).read().splitlines()}
+        assert exported["jsmith"] == original["jsmith"], "an unchanged account comes back as imported"
+        assert exported["dave"] == original["dave"]
+        assert exported["olduser"] == "olduser:!:18000::::::", "inactive: '!', the rest as imported"
         assert unixcrypt.verify(DAVE_UNIX, shadow["dave"][1])
         assert shadow["alice"][1] == "!" and shadow["olduser"][1] == "!", "inactive: no NIS login"
         assert shadow["mlee"][1] == "*" and shadow["carol"][1] == "!"
@@ -829,6 +836,9 @@ carol:garbage$$:19000::::::
         run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
         dave_hash = [line for line in open(sh_file).read().splitlines() if line.startswith("dave:")][0].split(":")[1]
         assert dave_hash.startswith("$6$") and unixcrypt.verify(DAVE_NEW, dave_hash), dave_hash
+        dave_line = [line for line in open(sh_file).read().splitlines() if line.startswith("dave:")][0].split(":")
+        assert dave_line[2] == str(int(time.time()) // 86400) and dave_line[3:] == ["0", "99999", "7", "", "", ""], \
+            "a new password: changed today, the aging fields kept"
         assert not unixcrypt.verify(DAVE_UNIX, dave_hash)
         assert wait_for(lambda: Connection(srv, f"uid=dave,ou=people,{base}", DAVE_NEW).bind())
         assert not Connection(srv, f"uid=dave,ou=people,{base}", DAVE_UNIX).bind()
@@ -876,6 +886,96 @@ carol:garbage$$:19000::::::
         assert "--passwd FILE" in run_cli_err(cfg_path, env, "export-nis")
         assert "can't be empty" in run_cli_err(cfg_path, env, "export-nis", "--passwd", "-", "--password-field", "a:b")
         print(cli("map", "ls"))
+
+        # --- File names are relative to the folder the command was run from ---
+        # The Debian wrapper runs the CLI from /var/lib/entra-ldap and passes the
+        # caller's folder as ENTRALDAP_CWD; here the CLI runs from the repository.
+        caller = os.path.join(tmp, "caller")
+        os.mkdir(caller)
+        env_c = dict(env, ENTRALDAP_CWD=caller)
+        err = run_cli_err(cfg_path, env_c, "export-nis", "--passwd", "mypasswd", "--group", "sub/../mygroup",
+                          "--shadow", "myshadow")
+        for name in ("passwd", "group", "shadow"):
+            assert f"written to {caller}/my{name}" in err, err
+            assert os.path.exists(os.path.join(caller, f"my{name}"))
+            assert not os.path.exists(os.path.join(ROOT, f"my{name}")), "not where the CLI runs"
+        err = run_cli_err(cfg_path, env_c, "import-smbpasswd", "--file", "nope.txt")
+        assert err.strip() == f"no such file: {caller}/nope.txt", err
+        err = run_cli_err(cfg_path, env_c, "import-passwd", "--passwd", "nope", "--group", "")
+        assert err.strip() == f"no such file: {caller}/nope", err
+        if os.geteuid() != 0:  # root reads and writes anything
+            secret = os.path.join(caller, "locked.txt")
+            open(secret, "w").close()
+            os.chmod(secret, 0)
+            err = run_cli_err(cfg_path, env_c, "import-shadow", "--file", "locked.txt")
+            assert f"can't read {secret}: permission denied" in err and "/dev/stdin" in err, err
+            assert "Traceback" not in err
+            ro = os.path.join(caller, "ro")
+            os.mkdir(ro, 0o555)
+            err = run_cli_err(cfg_path, env_c, "export-nis", "--passwd", "ro/passwd")
+            assert f"can't write {ro}/passwd: permission denied" in err and "/var/lib/entra-ldap/nis" in err, err
+            err = run_cli_err(cfg_path, env_c, "export-ldif", "-o", "ro/dir.ldif")
+            assert f"can't write {ro}/dir.ldif: permission denied" in err and "Traceback" not in err, err
+        err = run_cli_err(cfg_path, env_c, "export-nis", "--passwd", "nodir/passwd")
+        assert f"can't write {caller}/nodir/passwd: its folder doesn't exist" in err and "Traceback" not in err, err
+
+        # --- Group members are listed alphabetically, ignoring case ---
+        with open(os.path.join(caller, "empty"), "w"):
+            pass
+        with open(os.path.join(caller, "ops-group"), "w") as f:
+            f.write("ops:x:1600:zoe,Bob,alice,mlee,_svc\n")
+        cli("import-passwd", "--passwd", os.path.join(caller, "empty"), "--group", os.path.join(caller, "ops-group"))
+        assert "ops:*:1600:_svc,alice,Bob,mlee,zoe" in cli("export-nis", "--group", "-").splitlines()
+        assert wait_for(lambda: (lambda c: c.search(f"ou=groups,{base}", "(cn=ops)", attributes=["memberUid"])
+                                 and c.entries[0].memberUid.values == ["_svc", "alice", "Bob", "mlee", "zoe"])(
+            reader()))
+
+        # --- Managing groups: the Groups tab and `entra-ldap group` ---
+        def members(cn):
+            c = reader()
+            c.search(f"ou=groups,{base}", f"(cn={cn})", attributes=["memberUid"])
+            return c.entries[0].memberUid.values if c.entries else None
+        page = admin.get("/admin?tab=groups").data.decode()
+        groups_tab = page.split('id="panel-groups"')[1].split("</section>")[0]
+        assert ">Groups <span" in page and "<td>ops</td>" in groups_tab and "<td>devs</td>" in groups_tab
+        assert '<span class="muted" title="not an account in the directory">zoe</span>' in groups_tab
+        assert '<option value="jsmith">' in groups_tab, "usernames suggested as you type"
+        assert "<td>alice</td>" not in groups_tab, "user private groups aren't listed"
+        r = admin.post("/admin/group/add", data={"csrf": "nope", "group": "ops", "uid": "jsmith"})
+        assert r.status_code == 400
+        r = admin.post("/admin/group/add", data={"csrf": csrf_of(page), "group": "ops", "uid": "jsmith"})
+        assert r.status_code == 302 and "Added jsmith to ops" in unquote_plus(r.headers["Location"])
+        assert wait_for(lambda: members("ops") == ["_svc", "alice", "Bob", "jsmith", "mlee", "zoe"])
+        assert "jsmith" in [x for x in cli("export-nis", "--group", "-").splitlines()
+                            if x.startswith("ops:")][0].split(":")[3].split(",")
+        r = admin.post("/admin/group/add", data={"csrf": csrf_of(page), "group": "ops", "uid": "ghost"})
+        assert "Could not change ops: no account &#39;ghost&#39;" in r.data.decode()
+        r = admin.post("/admin/group/add", data={"csrf": csrf_of(page), "group": "alice", "uid": "mlee"})
+        assert "user private groups can" in r.data.decode()
+        r = admin.post("/admin/group/remove", data={"csrf": csrf_of(page), "group": "ops", "uid": "zoe"})
+        assert "Removed zoe from ops" in unquote_plus(r.headers["Location"])
+        assert wait_for(lambda: "zoe" not in members("ops"))
+        r = admin.post("/admin/group/create", data={"csrf": csrf_of(page), "name": "web-team", "gid": ""})
+        assert r.status_code == 302 and "Created group web-team (gid" in unquote_plus(r.headers["Location"])
+        assert wait_for(lambda: members("web-team") == [])
+        r = admin.post("/admin/group/create", data={"csrf": csrf_of(page), "name": "dup", "gid": "1500"})
+        assert "gid 1500 is already &#39;devs&#39;" in r.data.decode()
+        r = admin.post("/admin/group/create", data={"csrf": csrf_of(page), "name": "jsmith", "gid": ""})
+        assert "already used" in r.data.decode()
+        # The CLI does the same.
+        assert "created group users (gid 100)" in cli("group", "create", "--name", "users", "--gid", "100")
+        ls = cli("group", "ls")
+        assert "users            gid=100      (primary: mlee,carol)" in ls, ls
+        assert "users: added alice, mlee" in cli("group", "add", "--group", "users", "--uid", "alice", "--uid", "mlee")
+        assert "already members" in cli("group", "add", "--group", "users", "--uid", "alice")
+        assert "no account 'nobody'" in run_cli_err(cfg_path, env, "group", "add", "--group", "users", "--uid", "nobody")
+        assert wait_for(lambda: members("users") == ["alice", "mlee"])
+        assert "users: removed mlee" in cli("group", "rm", "--group", "users", "--uid", "mlee")
+        assert "users: not members" in cli("group", "rm", "--group", "users", "--uid", "mlee")
+        page = admin.get("/admin?tab=groups").data.decode()
+        users_row = page.split("<td>users</td>")[1].split("</tr>")[0]
+        assert "primary: mlee" in users_row and 'value="alice"' in users_row
+
         print("ALL CHECKS PASSED")
     finally:
         proc.terminate()

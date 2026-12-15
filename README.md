@@ -4,7 +4,8 @@ entra-ldap is an LDAP directory for POSIX and Samba accounts, gated by
 Microsoft Entra. It is made of three parts:
 
 - **LDAP server.** Publishes `posixAccount` and `sambaSamAccount` entries.
-  Each entry's `tid,oid` is written into `gecos`.
+  Each entry's Entra identity is written into the "other" subfield of
+  `gecos`, as `tid=… oid=…`.
 - **Password store.** Holds the NT hash Samba needs, encrypted at rest, plus a
   salted PBKDF2 hash for LDAP simple binds.
 - **Self-service portal.** Users sign in with their Entra account, through
@@ -167,6 +168,28 @@ uid can't be imported again, unless you free the number (below). It is all or no
 unknown, nothing is deleted. A linked account must be unlinked first (or
 removed with `map rm`).
 
+**Groups**
+
+The **Groups** tab of `/admin` lists the POSIX groups, those imported from
+`/etc/group` and those created there, with their members. Add an account
+(usernames are suggested as you type) or remove one with its ×; create a
+group with the next free gid from `posix.id_range`, or one you give. Members
+are listed alphabetically; accounts whose primary gid is the group are
+members without being listed, and are shown as primary. Each user's own
+private group holds just that user and isn't listed. The same from the
+command line:
+
+```
+entra-ldap group ls
+entra-ldap group create --name web-team [--gid 1600]
+entra-ldap group add --group web-team --uid jsmith --uid mlee
+entra-ldap group rm --group web-team --uid mlee
+```
+
+Only accounts in the directory can be added; names an imported group lists
+that aren't accounts are kept, shown greyed, and can be removed. Changes
+reach LDAP and `export-nis` within seconds, and are written to the audit log.
+
 **Retired numbers**
 
 `entra-ldap retired` lists the numbers of deleted accounts, with the
@@ -237,13 +260,14 @@ then `entra-ldap purge-shadow --yes` to delete them all, and stop exporting
 `allocate --all` allocates every enabled user that is still unallocated,
 guests included.
 
-The `/admin` page has three tabs:
+The `/admin` page has four tabs:
 
 | Tab | Lists | CLI |
 |---|---|---|
 | **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity: link, keep **Active without Entra**, or delete | `imported`, `local`, `delete` |
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
 | **Directory** | every POSIX account published, linked or not | `map ls` |
+| **Groups** | POSIX groups and their members: add, remove, create | `group` |
 
 To link an imported account, type in its **Link to** box: it suggests Entra
 users with no POSIX account, by name or UPN, as you type.
@@ -298,7 +322,7 @@ enforces the password policy.
 dn: uid=alice,ou=people,dc=contoso,dc=com
 objectClass: inetOrgPerson, posixAccount, sambaSamAccount
 uid: alice                       uidNumber: 1001           gidNumber: 1001
-gecos: Alice Angstrom,11111111-2222-3333-4444-555555555555,aaaaaaaa-0000-0000-0000-000000000001
+gecos: Alice Angstrom,,,,tid=11111111-2222-3333-4444-555555555555 oid=aaaaaaaa-0000-0000-0000-000000000001
 sambaSID: S-1-5-21-…-3002        sambaPrimaryGroupSID: S-1-5-21-…-3003
 sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
 sambaNTPassword: 8846F7EA…       (role: samba only)
@@ -390,7 +414,11 @@ devs:*:1500:jsmith,mlee
 - **Stale tenants.** As with `export-ldif`, a tenant with no recent good sync
   exports its users as inactive, with a warning.
 - The Debian package's command runs as `entra-ldap`, so write to a folder
-  that user owns, such as `/var/lib/entra-ldap/nis`, and copy from there.
+  that user can write, such as `/var/lib/entra-ldap/nis`, and copy from
+  there. File names are relative to the folder you run the command from, and
+  the messages give each file's full path; a folder it can't write (such as
+  your home) gives an error saying so. Files to import that it can't read
+  can be piped in: `cat FILE | entra-ldap import-... --file /dev/stdin`.
 
 On a Debian NIS master (`ypserv`), point the maps at those files in
 `/var/yp/Makefile`, then rebuild them:

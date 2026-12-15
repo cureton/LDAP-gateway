@@ -20,8 +20,10 @@ posix:
   default_gid: null              # used when user_private_groups is false
   home_template: /home/{uid}
   default_shell: /bin/bash
-  # Fields available: {displayName} {tid} {oid} {upn} {uid}
-  gecos_template: "{displayName},{tid},{oid}"
+  # GECOS subfields: full name, room, work phone, home phone, other. Room and
+  # phones come from the original /etc/passwd GECOS of an imported account.
+  # Fields available: {displayName} {room} {work_phone} {home_phone} {tid} {oid} {upn} {uid}
+  gecos_template: "{displayName},{room},{work_phone},{home_phone},tid={tid} oid={oid}"
 
 samba:
   enabled: true

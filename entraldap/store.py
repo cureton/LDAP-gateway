@@ -88,9 +88,13 @@ CREATE TABLE IF NOT EXISTS retired_ids (
 );
 -- crypt(3) hashes from /etc/shadow, kept only for the move from NIS (the
 -- shadow settings). source: shadow (imported), portal or admin (made when the
--- password was set there).
+-- password was set there). aging holds shadow's min:max:warn:inactive:expire:
+-- reserved fields as imported, and lastchg_raw its last-change field as
+-- imported, so the export gives the same line back; a new password keeps
+-- the aging and sets the last change to today.
 CREATE TABLE IF NOT EXISTS unix_hashes (
-    uid TEXT PRIMARY KEY, hash_enc TEXT NOT NULL, last_change INTEGER NOT NULL, source TEXT NOT NULL
+    uid TEXT PRIMARY KEY, hash_enc TEXT NOT NULL, last_change INTEGER NOT NULL, source TEXT NOT NULL,
+    aging TEXT NOT NULL DEFAULT '', lastchg_raw TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
@@ -107,7 +111,10 @@ CREATE TABLE IF NOT EXISTS sync_state (
 """
 
 # Columns added after this schema; applied to existing databases on open.
-MIGRATIONS = []
+MIGRATIONS = [
+    ("unix_hashes", "aging", "TEXT NOT NULL DEFAULT ''"),   # shadow fields 4-9, as imported
+    ("unix_hashes", "lastchg_raw", "TEXT"),                 # shadow field 3 as imported; NULL once replaced
+]
 
 # Passwords that belong to the account itself, not to whoever it is linked to:
 # unlink keeps them.
@@ -434,6 +441,7 @@ class Store:
                        coalesce(e.mail, a.last_mail) AS mail,
                        p.nt_hash_enc, p.pw_hash, p.pwd_last_set, p.changed_via,
                        u.hash_enc AS unix_hash_enc, u.last_change AS unix_last_change, u.source AS unix_source,
+                       u.aging AS unix_aging, u.lastchg_raw AS unix_lastchg_raw,
                        (SELECT json_group_object(attr, value) FROM samba_attrs s
                          WHERE s.uid=a.uid) AS samba_json
                 FROM accounts a
@@ -527,7 +535,7 @@ class Store:
                     if old["name"] == g["name"] and old["gid_number"] == n:
                         if not dry_run:  # refresh membership
                             c.execute("UPDATE posix_groups SET members=? WHERE name=?",
-                                      (json.dumps(sorted(set(g["members"]))), g["name"]))
+                                      (json.dumps(sorted(set(g["members"]), key=lambda m: (m.casefold(), m))), g["name"]))
                         report["skipped"].append((f"group {g['name']}", "already imported (members refreshed)"))
                     else:
                         report["skipped"].append((f"group {g['name']}", f"CONFLICT with group {old['name']!r}"))
@@ -539,7 +547,7 @@ class Store:
                     continue
                 if not dry_run:
                     c.execute("INSERT INTO posix_groups VALUES (?,?,?,?,?)",
-                              (g["name"], n, json.dumps(sorted(set(g["members"]))), source, now))
+                              (g["name"], n, json.dumps(sorted(set(g["members"]), key=lambda m: (m.casefold(), m))), source, now))
                 report["groups"].append(g)
 
             if not dry_run:
@@ -630,8 +638,10 @@ class Store:
                         rep["skipped"].append((name, f"already has a newer password set via {newer}"))
                         continue
                 if not dry_run:
-                    c.execute("INSERT OR REPLACE INTO unix_hashes VALUES (?,?,?,?)",
-                              (name, seal(h), int(e.get("last_change") or now), "shadow"))
+                    c.execute("""INSERT OR REPLACE INTO unix_hashes
+                                   (uid, hash_enc, last_change, source, aging, lastchg_raw) VALUES (?,?,?,?,?,?)""",
+                              (name, seal(h), int(e.get("last_change") or now), "shadow",
+                               e.get("aging") or "", e.get("lastchg_raw")))
                     self._audit(c, m["tid"], m["oid"], name,
                                 "unix_hash_imported", source, h.split("$")[1] if h.startswith("$") else "des")
                 rep["imported"].append(name)
@@ -685,6 +695,68 @@ class Store:
         for r in rows:
             r["members"] = json.loads(r["members"])
         return rows
+
+    @staticmethod
+    def _sorted_members(names):
+        return sorted(set(names), key=lambda m: (m.casefold(), m))  # alphabetical
+
+    def _group(self, c, name):
+        g = c.execute("SELECT * FROM posix_groups WHERE name=?", (name,)).fetchone()
+        if not g:
+            raise ValueError(f"no group {name!r} (user private groups can't be edited)")
+        return g
+
+    def create_group(self, name, gid=None, id_range=(1001, 59999), reserved=(), source=None):
+        """A new POSIX group with no members. gid: the next free number from
+        id_range (unused by any account, group or retired number), or the one given."""
+        if not UID_RE.match(name):
+            raise ValueError(f"invalid group name: {name!r}")
+        with self._conn() as c:
+            self._check_name_free(c, name)
+            if gid is None:
+                gid = self._next_free_id(c, *id_range, reserved=reserved)
+            else:
+                clash = c.execute("SELECT name FROM posix_groups WHERE gid_number=?", (gid,)).fetchone() \
+                    or c.execute("SELECT uid AS name FROM accounts WHERE upg=1 AND gid_number=?", (gid,)).fetchone()
+                if clash:
+                    raise ValueError(f"gid {gid} is already {clash['name']!r}'s group")
+                if c.execute("SELECT 1 FROM retired_ids WHERE number=?", (gid,)).fetchone():
+                    raise ValueError(f"gid {gid} is retired")
+            c.execute("INSERT INTO posix_groups VALUES (?,?,?,?,?)", (name, gid, "[]", source, time.time()))
+            self._audit(c, None, None, None, "group_created", source, f"{name} gid={gid}")
+            self._bump(c)
+        return gid
+
+    def group_add_members(self, name, uids, source=None):
+        """Add accounts to a group. Each must be an account in the directory.
+        Returns the names that weren't members yet."""
+        with self._conn() as c:
+            g = self._group(c, name)
+            members = json.loads(g["members"])
+            for uid in uids:
+                if not c.execute("SELECT 1 FROM accounts WHERE uid=?", (uid,)).fetchone():
+                    raise ValueError(f"no account {uid!r}")
+            added = [u for u in dict.fromkeys(uids) if u not in members]
+            if added:
+                c.execute("UPDATE posix_groups SET members=? WHERE name=?",
+                          (json.dumps(self._sorted_members(members + added)), name))
+                self._audit(c, None, None, None, "group_members_added", source, f"{name}: {','.join(added)}")
+                self._bump(c)
+        return added
+
+    def group_remove_members(self, name, uids, source=None):
+        """Remove names from a group's member list (whether or not they are accounts).
+        Returns the names that were removed."""
+        with self._conn() as c:
+            g = self._group(c, name)
+            members = json.loads(g["members"])
+            removed = [u for u in dict.fromkeys(uids) if u in members]
+            if removed:
+                c.execute("UPDATE posix_groups SET members=? WHERE name=?",
+                          (json.dumps([m for m in members if m not in removed]), name))
+                self._audit(c, None, None, None, "group_members_removed", source, f"{name}: {','.join(removed)}")
+                self._bump(c)
+        return removed
 
     def set_local(self, uid, local, source=None):
         """Make an account with no Entra identity active anyway (local=True), or
@@ -860,7 +932,9 @@ class Store:
         with self._conn() as c:
             a = self._account(c, uid)
             if unix_hash_enc:
-                c.execute("INSERT OR REPLACE INTO unix_hashes VALUES (?,?,?,?)",
+                c.execute("""INSERT INTO unix_hashes (uid, hash_enc, last_change, source) VALUES (?,?,?,?)
+                             ON CONFLICT(uid) DO UPDATE SET hash_enc=excluded.hash_enc,
+                               last_change=excluded.last_change, source=excluded.source, lastchg_raw=NULL""",
                           (uid, unix_hash_enc, int(time.time()), via))
             else:
                 c.execute("DELETE FROM unix_hashes WHERE uid=?", (uid,))

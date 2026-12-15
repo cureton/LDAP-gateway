@@ -16,6 +16,9 @@ if [ "$(id -u)" -eq 0 ]; then
 		fi
 	done
 	set +a
+	# It runs from a folder entra-ldap can open; file names given relative to
+	# the folder this was run from still mean that folder (ENTRALDAP_CWD).
+	export ENTRALDAP_CWD="$PWD"
 	cd /var/lib/entra-ldap
 	exec runuser -u entra-ldap -- python3 -P -m entraldap -c "$CONF" "$@"
 fi

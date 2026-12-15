@@ -51,7 +51,7 @@ def lines(entries, password_field=PASSWORD_FIELD):
             else:
                 passwd.append((int(f[2]), ":".join(f)))
         elif _has_class(e, "posixGroup"):
-            members = _all(e, "memberUid")
+            members = sorted(_all(e, "memberUid"), key=lambda m: (m.casefold(), m))  # alphabetical
             f = _clean([_first(e, "cn"), password_field, _first(e, "gidNumber"), ",".join(members)])
             if f is None or any("," in m for m in members):
                 skipped.append(f"group {_first(e, 'cn')!r}: a field contains ':', ',' or a line break")
@@ -74,15 +74,21 @@ def shadow_lines(entries, rows_by_uid, open_hash, enabled=True):
             continue
         uid = _first(e, "uid")
         row = rows_by_uid.get(uid.casefold(), {})
-        h, lastchg = "*", ""
-        if not row.get("active"):
+        h, lastchg, aging = "*", "", ":::::"
+        if enabled and row.get("unix_hash_enc"):
+            # The last change and aging fields as imported (or the last change of a
+            # password set since), so an unchanged account exports its original line.
+            lastchg = row.get("unix_lastchg_raw")
+            if lastchg is None:
+                lastchg = str(int(row.get("unix_last_change") or 0) // 86400 or "")
+            aging = row.get("unix_aging") or aging
+            h = open_hash(row["unix_hash_enc"]) if row.get("active") else "!"
+        elif not row.get("active"):
             h = "!"
-        elif enabled and row.get("unix_hash_enc"):
-            h = open_hash(row["unix_hash_enc"])
-            lastchg = str(int(row.get("unix_last_change") or 0) // 86400 or "")
-        if ":" in h or "\n" in h or _clean([uid]) is None:
+        if any(":" in x or "\n" in x for x in (h, lastchg)) or aging.count(":") != 5 or "\n" in aging \
+                or _clean([uid]) is None:
             continue
-        out.append((int(_first(e, "uidNumber")), f"{uid}:{h}:{lastchg}::::::"))
+        out.append((int(_first(e, "uidNumber")), f"{uid}:{h}:{lastchg}:{aging}"))
     return [line for _, line in sorted(out)]
 
 

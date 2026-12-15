@@ -83,9 +83,12 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
         active = r.get("active", True)
         display = r["display_name"] or uid
         if r.get("tid"):
+            # An imported account keeps its room and phone numbers (GECOS subfields 2-4).
+            old = ((r.get("legacy_gecos") or "").split(",") + [""] * 4)[1:4]
             gecos = posix["gecos_template"].format(
                 displayName=gecos_safe(display), tid=r["tid"], oid=r["oid"],
-                upn=gecos_safe(r["upn"]), uid=uid)
+                upn=gecos_safe(r["upn"]), uid=uid,
+                room=gecos_safe(old[0]), work_phone=gecos_safe(old[1]), home_phone=gecos_safe(old[2]))
         else:  # no Entra identity (imported): keep the original /etc/passwd GECOS
             gecos = (r.get("legacy_gecos") or uid).replace(":", "")
         attrs = {
@@ -133,7 +136,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
         g = {"objectClass": ["top", "posixGroup"], "cn": [grp["name"]],
              "gidNumber": [str(grp["gid_number"])]}
         if grp["members"]:
-            g["memberUid"] = grp["members"]
+            g["memberUid"] = sorted(grp["members"], key=lambda m: (m.casefold(), m))
         if samba:
             g["objectClass"].append("sambaGroupMapping")
             g["sambaSID"] = [f"{domain_sid}-{grp['gid_number'] * 2 + rid_base + 1}"]

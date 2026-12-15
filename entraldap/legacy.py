@@ -157,5 +157,8 @@ def parse_shadow(text):
         if len(f) < 3 or not f[0]:
             raise ValueError(f"shadow line {n}: expected name:hash:lastchg:...")
         out.append({"uid": f[0], "hash": f[1],
-                    "last_change": int(f[2]) * 86400 if f[2].isdigit() and int(f[2]) > 0 else None})
+                    "last_change": int(f[2]) * 86400 if f[2].isdigit() and int(f[2]) > 0 else None,
+                    # kept as written, so an export gives back the same line
+                    "lastchg_raw": f[2],
+                    "aging": ":".join((f[3:9] + [""] * 6)[:6])})
     return out

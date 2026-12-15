@@ -13,6 +13,58 @@ def _fmt_ts(ts):
     return datetime.datetime.fromtimestamp(ts).isoformat(timespec="seconds") if ts else "never"
 
 
+# Options that name files. The entra-ldap wrapper runs the command as the
+# entra-ldap user from /var/lib/entra-ldap, and passes the folder it was run
+# from as ENTRALDAP_CWD: a relative path means that folder, as typed.
+FILE_OPTIONS = {"export-nis": ("passwd", "group", "shadow"), "export-ldif": ("output",),
+                "import-passwd": ("passwd", "group"), "import-smbpasswd": ("file",), "import-shadow": ("file",)}
+WRITABLE_HINT = "use a folder the entra-ldap user can write, such as /var/lib/entra-ldap/nis"
+
+
+def _abs(path):
+    if not path or path == "-":
+        return path
+    return os.path.normpath(os.path.join(os.environ.get("ENTRALDAP_CWD") or os.getcwd(), path))
+
+
+def _who():
+    import pwd
+    return pwd.getpwuid(os.geteuid()).pw_name
+
+
+def _read(path):
+    """A file's text, or exit with one line saying why it can't be read."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        sys.exit(f"no such file: {path}")
+    except PermissionError:
+        sys.exit(f"can't read {path}: permission denied for user {_who()}. Pipe it in instead: "
+                 f"cat {path} | entra-ldap ... /dev/stdin")
+    except OSError as e:
+        sys.exit(f"can't read {path}: {e.strerror}")
+
+
+def _warn_if_shared(path):
+    """Warn if a file of password hashes is readable by group or others."""
+    import stat
+    try:
+        st = os.stat(path)
+    except OSError:
+        return  # _read reports it
+    if stat.S_ISREG(st.st_mode) and st.st_mode & (stat.S_IRGRP | stat.S_IROTH):
+        print(f"warning: {path} is readable by other users; it contains password hashes", file=sys.stderr)
+
+
+def _write_error(path, e):
+    if isinstance(e, PermissionError):
+        return f"can't write {path}: permission denied for user {_who()}: {WRITABLE_HINT}"
+    if isinstance(e, FileNotFoundError):
+        return f"can't write {path}: its folder doesn't exist"
+    return f"can't write {path}: {e.strerror or e}"
+
+
 def _tenant_for(cfg, tid):
     tids = [t["tenant_id"] for t in cfg["tenants"]]
     if tid:
@@ -74,7 +126,7 @@ def _export_nis(cfg, store, args):
         try:
             changed = nisfiles.write(path, out, mode)
         except OSError as e:
-            sys.exit(f"can't write {path}: {e}")
+            sys.exit(_write_error(path, e))
         print(f"{what}: {len(out)} entries, {'written to' if changed else 'unchanged in'} {path}",
               file=sys.stderr)
 
@@ -103,6 +155,8 @@ def _export_ldif(cfg, store, args):
             fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
             sys.exit(f"{args.output} exists: give a new file name")
+        except OSError as e:
+            sys.exit(_write_error(args.output, e))
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             ldif.write(f, entries, comments)
         print(f"wrote {len(entries)} entries to {args.output}", file=sys.stderr)
@@ -171,6 +225,16 @@ def main(argv=None):
     sub.add_parser("retired", help="list retired uid/gid numbers (of deleted accounts)")
     ur = sub.add_parser("unretire", help="free a retired number so it can be imported or allocated again")
     ur.add_argument("--number", required=True, type=int, action="append", help="repeat for several")
+    gp = sub.add_parser("group", help="POSIX groups: list, create, add and remove members"
+                        ).add_subparsers(dest="gcmd", required=True)
+    gp.add_parser("ls", help="list groups with their members")
+    gc = gp.add_parser("create", help="create a group with no members")
+    gc.add_argument("--name", required=True)
+    gc.add_argument("--gid", type=int, help="default: the next free number in posix.id_range")
+    for verb, what in (("add", "add accounts to a group"), ("rm", "remove accounts from a group")):
+        ga = gp.add_parser(verb, help=what)
+        ga.add_argument("--group", required=True)
+        ga.add_argument("--uid", required=True, action="append", help="username; repeat for several")
     lc = sub.add_parser("local", help="keep an account with no Entra identity active anyway (or stop)")
     lc.add_argument("--uid", required=True, help="imported username")
     lc.add_argument("--off", action="store_true", help="inactive again, until linked")
@@ -209,6 +273,9 @@ def main(argv=None):
     m.add_parser("ls")
 
     args = p.parse_args(argv)
+    for opt in FILE_OPTIONS.get(args.cmd, ()):
+        if getattr(args, opt, None):
+            setattr(args, opt, _abs(getattr(args, opt)))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     if args.cmd == "gen-key":
@@ -263,12 +330,8 @@ def main(argv=None):
 
     elif args.cmd == "import-passwd":
         from .legacy import parse_group, parse_passwd
-        with open(args.passwd) as f:
-            users = parse_passwd(f.read())
-        groups = []
-        if args.group:
-            with open(args.group) as f:
-                groups = parse_group(f.read())
+        users = parse_passwd(_read(args.passwd))
+        groups = parse_group(_read(args.group)) if args.group else []
         rep = store.import_passwd(users, groups, args.min_id, args.max_id, set(args.exclude),
                                   source=f"import:{args.passwd}", dry_run=args.dry_run)
         tag = "would import" if args.dry_run else "imported"
@@ -297,14 +360,9 @@ def main(argv=None):
             print("next: run a sync, then `match` to link these accounts to Entra users")
 
     elif args.cmd == "import-smbpasswd":
-        import stat
         from .legacy import parse_smbpasswd
-        st = os.stat(args.file)
-        if st.st_mode & (stat.S_IRGRP | stat.S_IROTH):
-            print(f"warning: {args.file} is readable by other users; it contains password hashes",
-                  file=sys.stderr)
-        with open(args.file) as f:
-            entries = parse_smbpasswd(f.read())
+        _warn_if_shared(args.file)
+        entries = parse_smbpasswd(_read(args.file))
         vlt = config_mod.vault(cfg)
         rep = store.import_smbpasswd(entries, vlt.seal, args.overwrite, args.include_disabled,
                                      args.ignore_uid_mismatch, source=f"smbpasswd:{args.file}",
@@ -318,18 +376,14 @@ def main(argv=None):
             print(f"SKIP  {n}: {why}")
         print(f"{len(rep['imported'])} live, {len(rep['pending_link'])} waiting for a link or `local`, "
               f"{len(rep['skipped'])} skipped")
-        if not args.dry_run and (rep["imported"] or rep["pending_link"]):
+        if not args.dry_run and (rep["imported"] or rep["pending_link"]) and not args.file.startswith("/dev/"):
             print(f"the dump is password-equivalent: securely delete it (shred -u {args.file})")
 
     elif args.cmd == "import-shadow":
-        import stat
         from . import unixcrypt
         from .legacy import parse_shadow
-        if os.stat(args.file).st_mode & (stat.S_IRGRP | stat.S_IROTH):
-            print(f"warning: {args.file} is readable by other users; it contains password hashes",
-                  file=sys.stderr)
-        with open(args.file) as f:
-            entries = parse_shadow(f.read())
+        _warn_if_shared(args.file)
+        entries = parse_shadow(_read(args.file))
         vlt = config_mod.vault(cfg)
         rep = store.import_shadow(entries, vlt.seal, unixcrypt.usable, args.overwrite,
                                   source=f"shadow:{args.file}", dry_run=args.dry_run)
@@ -341,7 +395,7 @@ def main(argv=None):
         print(f"{len(rep['imported'])} imported, {len(rep['skipped'])} skipped")
         if not cfg["shadow"]["enabled"]:
             print("note: shadow.enabled is false, so these hashes aren't used until it is true")
-        if not args.dry_run and rep["imported"]:
+        if not args.dry_run and rep["imported"] and not args.file.startswith("/dev/"):
             print(f"securely delete the copy when done (shred -u {args.file})")
 
     elif args.cmd == "purge-shadow":
@@ -379,6 +433,28 @@ def main(argv=None):
                 sys.exit(str(err))
             print(f"{n} (was {r['uid'] or 'unknown'}) is free again: whoever gets it next owns "
                   f"any file still carrying it")
+
+    elif args.cmd == "group":
+        try:
+            if args.gcmd == "ls":
+                primary = {}
+                for a in store.directory_rows(tenants, s["max_staleness_seconds"], s["require_account_enabled"]):
+                    primary.setdefault(a["gid_number"], []).append(a["uid"])
+                for g in store.posix_groups():
+                    prim = [u for u in primary.get(g["gid_number"], []) if u not in g["members"]]
+                    print(f"{g['name']:<16} gid={g['gid_number']:<6} {','.join(g['members'])}"
+                          + (f"  (primary: {','.join(prim)})" if prim else ""))
+            elif args.gcmd == "create":
+                gid = store.create_group(args.name, args.gid, tuple(px["id_range"]), px["reserved_ids"], source="cli")
+                print(f"created group {args.name} (gid {gid})")
+            elif args.gcmd == "add":
+                added = store.group_add_members(args.group, args.uid, source="cli")
+                print(f"{args.group}: added {', '.join(added)}" if added else f"{args.group}: already members")
+            elif args.gcmd == "rm":
+                removed = store.group_remove_members(args.group, args.uid, source="cli")
+                print(f"{args.group}: removed {', '.join(removed)}" if removed else f"{args.group}: not members")
+        except ValueError as err:
+            sys.exit(str(err))
 
     elif args.cmd == "local":
         try:

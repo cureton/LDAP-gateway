@@ -280,6 +280,11 @@ The `/admin` page has four tabs:
 | **POSIX groups** | Shared groups and their members (add, remove, create), and user private groups | `group` |
 | **Directory** | every POSIX account published, linked or not: the result | `map ls` |
 
+**Audit log**, at the top of `/admin`, shows the `audit` table, newest
+first, 100 at a time: what happened, to which account, and who did it (an
+admin by name, the user from their address, the `entra-ldap` command, or an
+import and its file). Filter it by account or by event.
+
 To link an imported account, type in its **Link to** box: it suggests Entra
 users with no POSIX account, by name or UPN, as you type.
 
@@ -601,7 +606,7 @@ of two ways:
 The headers below are the same either way.
 
 ```
- browser ──HTTPS──► Apache + mod_auth_openidc ──HTTP, 127.0.0.1──► portal
+ browser ──HTTPS──► Apache + mod_auth_openidc ──mod_wsgi (or HTTP, 127.0.0.1)──► portal
                     │ signs in with Entra        X-EntraLDAP-Claims: {"tid":…,"oid":…,"iat":…,"roles":[…]}
                     │ checks the ID token        X-EntraLDAP-Proxy-Secret: <shared secret>
 ```
@@ -613,9 +618,14 @@ The headers below are the same either way.
   `tenants` is refused.
 - **Proxy secret.** Apache also sends `X-EntraLDAP-Proxy-Secret`, which the
   portal compares with `ENTRALDAP_PORTAL_PROXY_SECRET`. A request without it
-  gets 403. Behind a reverse proxy, this stops a local user from connecting
-  to port 8080 directly and sending made-up claims. Apache first removes both headers from what the
-  browser sent.
+  gets 403. Under mod_wsgi the portal has no port, so this is a second
+  check; behind a reverse proxy, keep the portal on `127.0.0.1`, where it
+  stops a local user from connecting to port 8080 directly and sending
+  made-up claims. Apache first removes both headers from what the browser
+  sent. The secret, like the OIDC client secret, is in files only root and
+  `entra-ldap` can read: `/etc/apache2/entra-ldap-web-secrets.conf` (root
+  only), and `/etc/entra-ldap/web.env` and `secrets.env` (root and the
+  `entra-ldap` group).
 - **Signing in again.** A password change needs a sign-in from the last 10
   minutes (`reauth_max_age_seconds`), and the admin page one from the last
   hour. When it's older, the portal sends the browser to mod_auth_openidc's
@@ -656,6 +666,7 @@ ldap_default_bind_dn = cn=sssd,dc=contoso,dc=com
 ldap_default_authtok = <password>
 ldap_schema = rfc2307
 # optional: auth_provider = ldap   → Linux logins use the portal password via user binds
+# keep ldap_tls_reqcert = demand (the default): a fake server could otherwise collect passwords
 ```
 
 **Signing in to Samba with the Microsoft login (UPN).** Each account linked
@@ -685,30 +696,21 @@ no Entra identity have no UPN: their users sign in with the Unix username.
 
 ## Security notes
 
-- **NT hashes are password-equivalent.** That is how NTLM works, not something
-  this server adds. They are Fernet-encrypted in SQLite under `ENTRALDAP_KEY`
-  and sent only to the `samba` role. Always serve LDAPS in production.
-  Restrict the `samba` bind account to the file server.
-- The portal requires a sign-in no older than 10 minutes to change a password.
-  Apache's mod_auth_openidc checks the ID token's signature, issuer, audience
-  and nonce, and uses PKCE. The portal trusts its claims only with the proxy
-  secret, uses CSRF tokens, and limits each user to 5 password changes per
-  hour. Every login, password change and lockout is written to the `audit`
-  table.
-- Keep the portal on `127.0.0.1`. Anyone who learns the proxy secret can act
-  as any user on the portal, so keep it, like the client secret, in files only
-  root and the service can read.
-- Deleting or disabling a user in Entra makes their account inactive at the
-  next sync. That blocks LDAP binds, Samba and interactive logins, but their
-  entry stays published.
-- Every allocation, mapping change, password change and lockout is written to
+- **Password-equivalent material.** Samba's NT hashes and imported crypt
+  hashes are stored encrypted under `ENTRALDAP_KEY`. NT hashes go only to the
+  `samba` bind account; crypt hashes are never published over LDAP.
+- **Use LDAPS.** Linux logins send the typed password to the gateway, which
+  checks it and keeps nothing. Keep SSSD's certificate check on.
+- **The portal** sits behind Apache: Entra sign-in, a recent sign-in to
+  change a password, CSRF tokens, and a limit on password changes. Its
+  secrets are readable only by root and `entra-ldap`
+  ([details](#signing-in-to-the-portal)).
+- **Leaving Entra** makes an account inactive at the next sync: no logins,
+  no Samba, but its numbers stay published.
+- **NIS** hands password hashes to any client that asks: end it when you can
+  ([how](#bringing-unix-passwords-across-etcshadow)).
+- **Audit.** Every allocation, link, password change, lock and lockout is in
   the `audit` table.
-- **Crypt hashes in NIS can be cracked offline.** NIS hands its passwd maps
-  (with `MERGE_PASSWD`, the hashes too) to any client that asks, which is why
-  the move from NIS should end. The gateway stores them encrypted, never
-  publishes them over LDAP, writes `--shadow` readable by its owner only, and
-  gives inactive and locked accounts `!`. `shadow.enabled: false` and
-  `purge-shadow --yes` end it.
 
 ## Tests
 

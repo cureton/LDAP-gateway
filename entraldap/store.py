@@ -977,6 +977,36 @@ class Store:
         with self._conn() as c:
             self._audit(c, tid, oid, uid, event, source, detail)
 
+    def audit_log(self, limit=100, before=None, uid=None, event=None):
+        """Audit entries, newest first: up to limit, older than rowid before, for one
+        account (uid) and/or one event. Each has the Entra name of its user and, for a
+        portal admin's action, of the admin, where the sync knows them."""
+        where, args = [], []
+        if before:
+            where.append("a.rowid < ?"); args.append(int(before))
+        if uid:
+            where.append("COALESCE(a.uid, acc.uid) = ?"); args.append(uid)
+        if event:
+            where.append("a.event = ?"); args.append(event)
+        # An entry by Entra identity alone (a portal sign-in) shows the account it is linked to.
+        sql = f"""SELECT a.rowid AS id, a.ts, a.tid, a.oid, COALESCE(a.uid, acc.uid) AS uid, a.event,
+                         a.source, a.detail, e.upn AS upn, e.display_name AS display_name,
+                         adm.display_name AS by_name, adm.upn AS by_upn
+                  FROM audit a
+                  LEFT JOIN accounts acc ON a.uid IS NULL AND acc.tid = a.tid AND acc.oid = a.oid
+                  LEFT JOIN entra_users e ON e.tid = a.tid AND e.oid = a.oid
+                  LEFT JOIN entra_users adm ON a.source LIKE 'portal:%'
+                       AND adm.oid = substr(a.source, 8)
+                  {"WHERE " + " AND ".join(where) if where else ""}
+                  GROUP BY a.rowid ORDER BY a.rowid DESC LIMIT ?"""
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(sql, (*args, int(limit)))]
+
+    def audit_events(self):
+        """The events the audit log holds, for filtering."""
+        with self._conn() as c:
+            return [r[0] for r in c.execute("SELECT DISTINCT event FROM audit ORDER BY event")]
+
     def recent_audit(self, tid, oid, event, since):
         with self._conn() as c:
             return c.execute("SELECT COUNT(*) FROM audit WHERE tid=? AND oid=? AND event=? AND ts>=?",

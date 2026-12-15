@@ -5,6 +5,7 @@ claims on (see proxyauth.py and apache-entra-ldap-portal.conf). The tid/oid
 claims identify the mapping. A password can be set only if that mapping is
 currently publishable (exists in Entra, enabled, fresh sync).
 """
+import ipaddress
 import logging
 import os
 import secrets
@@ -133,6 +134,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  td.center{text-align:center}
  .warnm{background:#fdf0e1;color:var(--warn)}.msg form.inline{display:inline-flex;margin-left:12px}
  details.lock-all{margin:0 0 12px}details.lock-all[open]{max-width:560px}
+ .audit-filter select{width:auto;background:#fff;padding:7px 8px;border:1px solid var(--line);border-radius:8px;font:inherit}
+ table.audit a{color:var(--accent)}
+ table.audit td.detail{white-space:normal;word-break:break-word;color:var(--muted);font-size:13px}
  h2.section{margin-top:28px}.pill-member{display:inline-block;background:#eef0f4;border-radius:999px;padding:2px 10px}
  td.posix{white-space:normal;min-width:150px}form.posix-toggle{margin-top:4px}
  button.link{background:none;color:var(--accent);padding:0;font-weight:400;font-size:12px;text-decoration:underline;text-align:left}
@@ -142,7 +146,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .create{margin:0 0 16px}.create input[name=gid]{width:120px}th.narrow{white-space:normal;width:90px}th.del{width:56px}.savebar{margin-top:12px;gap:12px}.savebar .small{max-width:560px}
  td.actions{white-space:normal;width:170px;min-width:170px}td.actions>form{margin-bottom:6px}
 </style></head><body><main>
-<header><h1>Directory admin</h1><span><a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<header><h1>Directory admin</h1><span><a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
 {% if error %}<div class="msg err">{{ error }}</div>{% endif %}
 {% if ok %}<div class="msg okm">{{ ok }}</div>{% endif %}
 
@@ -327,6 +331,75 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 </section>
 </div>
 </main></body></html>"""
+
+
+# The audit log page: the admin page's look, its own body.
+AUDIT_PAGE = ADMIN_PAGE[:ADMIN_PAGE.index("<body>")].replace("<title>Directory admin</title>", "<title>Audit log</title>") \
+    + """<body><main>
+<header><h1>Audit log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<section>
+  <p class="sub">Every change to the directory, newest first: who it was about, who did it and from where. Kept in the database's <code>audit</code> table.</p>
+  <form method="get" action="{{ url_for('admin_audit') }}" class="create audit-filter">
+    <input name="uid" value="{{ uid or '' }}" list="audit-accounts" autocomplete="off" placeholder="account" aria-label="only this account">
+    <select name="event" aria-label="only this event"><option value="">all events</option>
+      {% for ev in events %}<option value="{{ ev }}"{% if ev == event %} selected{% endif %}>{{ label(ev) }}</option>{% endfor %}</select>
+    <button type="submit">Show</button>{% if uid or event %} <a href="{{ url_for('admin_audit') }}">clear</a>{% endif %}
+  </form>
+  <datalist id="audit-accounts">{% for a in accounts %}<option value="{{ a }}">{% endfor %}</datalist>
+  {% if rows %}
+  <table class="audit"><tr><th>When</th><th>Event</th><th>Account</th><th>By</th><th>Details</th></tr>
+  {% for r in rows %}
+    <tr><td class="num">{{ r.when }}</td><td>{{ label(r.event) }}</td>
+      <td>{% if r.uid %}<a href="{{ url_for('admin_audit', uid=r.uid, event=event or None) }}">{{ r.uid }}</a>{% endif %}
+        {% if r.display_name or r.upn %}{% if r.uid %}<br>{% endif %}<span class="muted small">{{ r.display_name or r.upn }}</span>{% endif %}</td>
+      <td>{{ r.by }}{% if r.by_detail %}<br><span class="muted small">{{ r.by_detail }}</span>{% endif %}</td>
+      <td class="detail">{{ r.detail or '' }}</td></tr>
+  {% endfor %}</table>
+  {% if more %}<p><a href="{{ url_for('admin_audit', uid=uid or None, event=event or None, before=rows[-1].id) }}">Older entries →</a></p>{% endif %}
+  {% else %}<p class="muted">Nothing logged{% if uid or event %} that matches{% endif %}.</p>{% endif %}
+</section>
+</main></body></html>"""
+
+# How the audit log says each event.
+AUDIT_EVENTS = {
+    "allocated": "account set up for an Entra user", "mapped": "account mapped", "unmapped": "account removed",
+    "imported": "account imported", "linked": "linked to Entra", "unlinked": "unlinked from Entra",
+    "made_local": "made active without Entra", "local_ended": "no longer active without Entra",
+    "deleted": "imported account deleted", "unretired": "number freed for reuse",
+    "admin_locked": "locked by an admin", "admin_unlocked": "unlocked by an admin",
+    "account_locked": "locked out (failed logins)", "account_unlocked": "lockout cleared", "locked": "locked out",
+    "password_set": "password set", "password_cleared": "password cleared", "password_imported": "password imported",
+    "portal_login": "signed in to the portal", "unix_hashes_purged": "Unix (crypt) hashes purged",
+    "posix_password_locked": "POSIX password locked", "posix_password_unlocked": "POSIX password unlocked",
+    "posix_passwords_locked": "all POSIX passwords locked", "posix_passwords_unlocked": "all POSIX passwords unlocked",
+    "group_created": "group created", "group_members_added": "added to group",
+    "group_members_removed": "removed from group",
+}
+
+
+def audit_label(event):
+    return AUDIT_EVENTS.get(event, (event or "").replace("_", " "))
+
+
+def audit_by(row):
+    """Who did it, and a detail line: an admin on the portal by name, the user
+    themselves (from their address), the CLI, or an import from a file."""
+    src = row.get("source") or ""
+    try:  # the portal records a user's own sign-in and password change by address
+        ipaddress.ip_address(src)
+        return "the user", f"from {src}"
+    except ValueError:
+        pass
+    kind, _, rest = src.partition(":")
+    if kind == "portal":  # an admin on the portal: source is portal:<their oid>
+        if row.get("by_name"):
+            return row["by_name"], row.get("by_upn")
+        return row.get("by_upn") or "an admin on the portal", None
+    if kind == "cli":
+        return "entra-ldap command", rest or None
+    if kind in ("import", "shadow", "smbpasswd"):
+        return "import", rest or None
+    return src, None
 
 
 def create_app(cfg, store=None, vlt=None):
@@ -540,6 +613,25 @@ def create_app(cfg, store=None, vlt=None):
     @app.get("/admin")
     def admin():
         return render_admin(ok=request.args.get("ok"))
+
+    @app.get("/admin/audit")
+    def admin_audit():
+        require_admin()
+        page_size = 100
+        uid = (request.args.get("uid") or "").strip() or None
+        event = request.args.get("event") or None
+        before = request.args.get("before")
+        before = int(before) if before and before.isdigit() else None
+        rows = store.audit_log(limit=page_size + 1, before=before, uid=uid, event=event)
+        more = len(rows) > page_size
+        rows = rows[:page_size]
+        for r in rows:
+            r["when"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"]))
+            r["by"], r["by_detail"] = audit_by(r)
+        accounts = sorted({a["uid"] for a in store.list_mappings()} | {a["uid"] for a in store.legacy_accounts()},
+                          key=str.casefold)
+        return render_template_string(AUDIT_PAGE, rows=rows, more=more, uid=uid, event=event,
+                                      events=store.audit_events(), accounts=accounts, label=audit_label)
 
     @app.post("/admin/allocate")
     def admin_allocate():

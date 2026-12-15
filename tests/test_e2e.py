@@ -1048,6 +1048,37 @@ carol:garbage$$:19000::::::
         assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
         assert "no account 'nobody'" in run_cli_err(cfg_path, env, "posix-password", "lock", "--uid", "nobody")
 
+        # --- The audit log page ---
+        assert portal_login(cfg_path, ALICE).get("/admin/audit").status_code == 403, "admins only"
+        page = admin.get("/admin").data.decode()
+        assert '<a href="/admin/audit">Audit log</a>' in page
+        log_page = admin.get("/admin/audit").data.decode()
+        assert "<h1>Audit log</h1>" in log_page and '<table class="audit">' in log_page
+        rows = log_page.split('<table class="audit">')[1].split("</table>")[0].split("<tr>")[2:]
+        changes = [r for r in rows if "signed in to the portal" not in r]  # the logins just above
+        assert "POSIX password unlocked" in changes[0] and "jsmith" in changes[0], ("newest first", changes[:2])
+        assert "entra-ldap command" in changes[0]
+        assert "signed in to the portal" in log_page and "the user" in log_page and "from 127.0.0.1" in log_page
+        assert "Dave" in log_page, "a portal admin's action names the admin"
+        assert "account set up for an Entra user" in log_page and "group created" in log_page
+        only = admin.get("/admin/audit?uid=olduser").data.decode()
+        body = only.split('<table class="audit">')[1].split("</table>")[0]
+        assert "made active without Entra" in body and "jsmith" not in body, "one account"
+        only = admin.get("/admin/audit?event=group_created").data.decode()
+        body = only.split('<table class="audit">')[1].split("</table>")[0]
+        assert body.count("<tr>") - 1 == body.count("group created") and "web-team" in body
+        dave_log = admin.get("/admin/audit?uid=dave").data.decode()
+        assert "signed in to the portal" in dave_log, "a sign-in shows under the account it is linked to"
+        assert "Nothing logged that matches" in admin.get("/admin/audit?uid=nobody").data.decode()
+        # Paging: 100 at a time, then "Older entries".
+        first = admin.get("/admin/audit").data.decode()
+        n_total = sqlite3.connect(cfg["db_path"]).execute("SELECT count(*) FROM audit").fetchone()[0]
+        if n_total > 100:
+            older = re.search(r'href="(/admin/audit\?before=\d+)">Older entries', first).group(1)
+            assert admin.get(older).status_code == 200
+        else:
+            assert "Older entries" not in first
+
         print("ALL CHECKS PASSED")
     finally:
         proc.terminate()

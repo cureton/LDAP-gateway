@@ -324,6 +324,22 @@ class Store:
                 self._bump(c)
         return [r["uid"] for r in rows]
 
+    def retired(self):
+        """Numbers of deleted accounts, held back so files they own never change hands."""
+        with self._conn() as c:
+            return [dict(r) for r in c.execute("SELECT * FROM retired_ids ORDER BY number")]
+
+    def unretire(self, number, source="cli"):
+        """Free a retired number for use again: whoever gets it next owns any file
+        still carrying it. Returns the row that was freed."""
+        with self._conn() as c:
+            r = c.execute("SELECT * FROM retired_ids WHERE number=?", (number,)).fetchone()
+            if not r:
+                raise ValueError(f"{number} isn't retired")
+            c.execute("DELETE FROM retired_ids WHERE number=?", (number,))
+            self._audit(c, r["tid"], r["oid"], r["uid"], "unretired", source, f"number={number}")
+        return dict(r)
+
     def unallocated(self, tenants, guests=None):
         """Entra users (from the latest snapshot) that have no account yet.
 

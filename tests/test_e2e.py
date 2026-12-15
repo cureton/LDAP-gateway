@@ -724,6 +724,15 @@ def test_end_to_end():
         assert wait_for(lambda: not entry("svc2"))
         out = cli("import-passwd", "--passwd", extra, "--group", "")
         assert "SKIP  svc1: CONFLICT: uid 1030 was retired" in out, out
+        retired = cli("retired")
+        assert "1030    svc1" in retired and "1031    svc2" in retired, retired
+        assert "1030 (was svc1) is free again" in cli("unretire", "--number", "1030")
+        assert "isn't retired" in run_cli_err(cfg_path, env, "unretire", "--number", "1030")
+        assert "1030" not in cli("retired")
+        out = cli("import-passwd", "--passwd", extra, "--group", "")
+        assert "imported user  svc1" in out and "SKIP  svc2: CONFLICT: uid 1031 was retired" in out, out
+        assert wait_for(lambda: entry("svc1"))
+        cli("delete", "--uid", "svc1")
         with open(os.path.join(tmp, "alice.txt"), "w") as f:
             f.write(f"alice:1001:{'X' * 32}:{nt_hash('Alice-Old-1')}:[U          ]:LCT-675C9A2B:\n")
         assert "already has a password set via portal" in cli("import-smbpasswd", "--file", os.path.join(tmp, "alice.txt"))

@@ -163,9 +163,17 @@ to link** tab, then **Delete ticked accounts…** and confirm; or run
 `entra-ldap delete --uid olduser --uid svc2`. They leave the directory with
 their passwords (imported NT and crypt hashes included). Their uid numbers
 are retired like any deleted account's: never handed out again, and the same
-uid can't be imported again. It is all or nothing: if one name is linked or
+uid can't be imported again, unless you free the number (below). It is all or nothing: if one name is linked or
 unknown, nothing is deleted. A linked account must be unlinked first (or
 removed with `map rm`).
+
+**Retired numbers**
+
+`entra-ldap retired` lists the numbers of deleted accounts, with the
+username and when. `entra-ldap unretire --number 1030` frees one, for
+example to import an account deleted by mistake again with its uid. Whoever
+gets the number next owns every file that still carries it, so free a number
+only when that's what you want. Unretiring is written to the audit log.
 
 ### Bringing Unix passwords across (/etc/shadow)
 

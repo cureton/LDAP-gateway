@@ -168,6 +168,9 @@ def main(argv=None):
     sub.add_parser("imported", help="list imported accounts not linked to Entra")
     dl = sub.add_parser("delete", help="delete imported accounts not linked to Entra (numbers are retired)")
     dl.add_argument("--uid", required=True, action="append", help="username; repeat for several")
+    sub.add_parser("retired", help="list retired uid/gid numbers (of deleted accounts)")
+    ur = sub.add_parser("unretire", help="free a retired number so it can be imported or allocated again")
+    ur.add_argument("--number", required=True, type=int, action="append", help="repeat for several")
     lc = sub.add_parser("local", help="keep an account with no Entra identity active anyway (or stop)")
     lc.add_argument("--uid", required=True, help="imported username")
     lc.add_argument("--off", action="store_true", help="inactive again, until linked")
@@ -360,6 +363,22 @@ def main(argv=None):
         except ValueError as err:
             sys.exit(f"nothing deleted: {err}")
         print(f"deleted {', '.join(gone)}; their uid numbers are retired and will not be reissued")
+
+    elif args.cmd == "retired":
+        rows = store.retired()
+        for r in rows:
+            print(f"{r['number']:<8}{r['uid'] or '-':<16}{_fmt_ts(r['retired_at'])}")
+        if not rows:
+            print("no retired numbers")
+
+    elif args.cmd == "unretire":
+        for n in args.number:
+            try:
+                r = store.unretire(n, source="cli")
+            except ValueError as err:
+                sys.exit(str(err))
+            print(f"{n} (was {r['uid'] or 'unknown'}) is free again: whoever gets it next owns "
+                  f"any file still carrying it")
 
     elif args.cmd == "local":
         try:

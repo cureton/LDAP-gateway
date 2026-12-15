@@ -1,0 +1,9 @@
+[Unit]
+Description=Export the entra-ldap directory to NIS every 5 minutes, when it changes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

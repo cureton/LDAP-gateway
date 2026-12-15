@@ -5,6 +5,8 @@
 #   entra-ldap-web  Apache with mod_auth_openidc, running the portal through
 #                   mod_wsgi; asks for the tenant ID, client ID and secret,
 #                   domain name and the portal's host name
+#   entra-ldap-nis  entra-ldap-nis-sync and its timer: keeps an NIS master's
+#                   passwd, group and shadow up to date
 #
 # Usage: packaging/debian/build.sh
 # Needs dpkg-deb; no root. Packages are written to
@@ -127,3 +129,43 @@ Description: Apache sign-in with Microsoft Entra ID for the entra-ldap portal
 EOF
 dpkg-deb --root-owner-group -Zxz --build "$root" "$dist/entra-ldap-web_${VERSION}_all.deb" >/dev/null
 echo "$dist/entra-ldap-web_${VERSION}_all.deb"
+
+# ---- entra-ldap-nis -----------------------------------------------------------
+n=$here/nis
+root=$work/entra-ldap-nis
+install -d -m 755 "$root/DEBIAN" "$root/usr/sbin" "$root/usr/lib/systemd/system" "$root/etc/default"
+install -m 755 "$n/entra-ldap-nis-sync" "$root/usr/sbin/entra-ldap-nis-sync"
+install -m 644 "$n/entra-ldap-nis-sync.service" "$n/entra-ldap-nis-sync.timer" "$root/usr/lib/systemd/system/"
+install -m 644 "$n/entra-ldap-nis.default" "$root/etc/default/entra-ldap-nis"
+echo /etc/default/entra-ldap-nis > "$root/DEBIAN/conffiles"
+chmod 644 "$root/DEBIAN/conffiles"
+docs entra-ldap-nis "$root"
+install -m 644 "$n/README.Debian" "$root/usr/share/doc/entra-ldap-nis/README.Debian"
+for f in postinst prerm postrm; do
+	install -m 755 "$n/$f" "$root/DEBIAN/$f"
+done
+size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
+cat > "$root/DEBIAN/control" <<EOF
+Package: entra-ldap-nis
+Version: $VERSION
+Architecture: all
+Maintainer: $maintainer
+Installed-Size: $size
+Depends: entra-ldap (= $VERSION), util-linux, coreutils, diffutils, mawk | awk, init-system-helpers
+Recommends: rsync, openssh-client
+Suggests: ypserv
+Section: net
+Priority: optional
+Homepage: https://github.com/cureton/LDAP-gateway
+Description: keep an NIS master's files up to date from entra-ldap
+ entra-ldap-nis-sync exports the entra-ldap directory as passwd, group and
+ shadow files and, when they differ from the ones in use, installs them and
+ rebuilds the NIS maps, here or on an NIS master reached over SSH. A
+ systemd timer runs it every 5 minutes once turned on.
+ .
+ The shadow file's password hashes are staged where only entra-ldap can
+ read them, installed readable by root only and never shown in messages.
+ A run that would drop many accounts at once is refused until confirmed.
+EOF
+dpkg-deb --root-owner-group -Zxz --build "$root" "$dist/entra-ldap-nis_${VERSION}_all.deb" >/dev/null
+echo "$dist/entra-ldap-nis_${VERSION}_all.deb"

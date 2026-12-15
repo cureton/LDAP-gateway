@@ -1,0 +1,19 @@
+entra-ldap-nis for Debian
+-------------------------
+
+entra-ldap-nis-sync exports the entra-ldap directory as passwd, group and
+shadow files and, when they differ from the ones in use, installs them and
+rebuilds the NIS maps.
+
+1. Set NIS_DIR and REBUILD in /etc/default/entra-ldap-nis: by default the NIS
+   master is on this host and reads /var/yp/entra (set YPPWDDIR = /var/yp/entra
+   and MERGE_PASSWD = true in /var/yp/Makefile). For a master elsewhere, the
+   file has an example that pushes the files over SSH.
+2. Try it:   entra-ldap-nis-sync --check
+3. Turn it on (every 5 minutes):
+             systemctl enable --now entra-ldap-nis-sync.timer
+4. Its runs: journalctl -u entra-ldap-nis-sync
+
+The shadow file holds password hashes: it is installed root:root 600, and no
+message ever shows a line of it. See "Exporting passwd and group files for
+NIS" in /usr/share/doc/entra-ldap/technical.md.gz.

@@ -63,6 +63,47 @@ jobs:
           grep -q '^svcx:\*:1777:1777:Service X,,,:/srv/svcx:' /var/lib/entra-ldap/nis/passwd
           entra-ldap delete --uid svcx
 
+      - name: entra-ldap-nis-sync installs the NIS files when they change
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get install -y --no-install-recommends ./dist/entra-ldap-nis_*_all.deb
+          test -x /usr/sbin/entra-ldap-nis-sync && test -e /usr/lib/systemd/system/entra-ldap-nis-sync.timer
+          cd /root/import
+          for i in 0 1 2 3 4 5 6 7 8 9; do echo "nis$i:x:180$i:180$i:NIS $i,,,:/home/nis$i:/bin/sh"; done > p2
+          for i in 0 1 2 3 4 5 6 7 8 9; do echo "nis$i:x:180$i:"; done > g2
+          entra-ldap import-passwd --passwd p2 --group g2
+          printf 'NIS_DIR=/srv/nis\nREBUILD="touch /srv/rebuilt"\n' > /etc/default/entra-ldap-nis
+          # No Entra sync has ever run here: by default nothing is installed.
+          rc=0; entra-ldap-nis-sync 2>err || rc=$?; cat err
+          test "$rc" = 2 && grep -q 'kept the files in use' err && test ! -e /srv/nis/passwd
+          echo 'ON_STALE=apply' >> /etc/default/entra-ldap-nis
+          entra-ldap-nis-sync --check | tee out
+          grep -q 'would install: passwd group shadow' out && test ! -e /srv/nis/passwd
+          entra-ldap-nis-sync | tee out
+          grep -q 'installed: passwd group shadow' out && test -e /srv/rebuilt
+          stat -c '%U:%G %a %n' /srv/nis/passwd /srv/nis/group /srv/nis/shadow
+          test "$(stat -c '%U:%G %a' /srv/nis/shadow)" = "root:root 600"
+          test "$(stat -c '%a' /srv/nis/passwd)" = 644
+          grep -q '^nis1:x:1801:1801:' /srv/nis/passwd && grep -q '^nis1:' /srv/nis/shadow
+          ls /var/lib/entra-ldap
+          if ls -d /var/lib/entra-ldap/nis-sync.* 2>/dev/null; then echo "staging left behind"; exit 1; fi
+          # Unchanged: nothing installed, no rebuild.
+          rm /srv/rebuilt
+          entra-ldap-nis-sync | tee out
+          grep -q 'no changes' out && test ! -e /srv/rebuilt
+          # A change: only that file, then a rebuild; messages name accounts, never show shadow lines.
+          entra-ldap group add --group nis1 --uid nis2
+          entra-ldap-nis-sync | tee out
+          grep -q 'changed: nis1$' out && grep -q 'installed: group$' out && test -e /srv/rebuilt
+          if grep -q 'nis1:' out; then exit 1; fi
+          # More than 10% of the accounts gone: refused unless --force.
+          entra-ldap delete --uid nis8 --uid nis9
+          rc=0; entra-ldap-nis-sync 2>err || rc=$?; cat err
+          test "$rc" = 3 && grep -q '^nis9:' /srv/nis/passwd
+          entra-ldap-nis-sync --force | tee out
+          grep -q 'removed: nis8 nis9' out && ! grep -q '^nis9:' /srv/nis/passwd
+
       - name: Test
         run: |
           apt-get install -y --no-install-recommends python3-ldap3 libldap2

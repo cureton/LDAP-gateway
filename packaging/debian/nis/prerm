@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+	deb-systemd-invoke stop entra-ldap-nis-sync.timer entra-ldap-nis-sync.service >/dev/null || true
+fi
+exit 0

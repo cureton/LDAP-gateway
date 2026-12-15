@@ -1,0 +1,12 @@
+[Unit]
+Description=Export the entra-ldap directory to NIS when it changes
+Documentation=file:///usr/share/doc/entra-ldap/technical.md.gz
+After=entra-ldap.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/entra-ldap-nis-sync
+# Runs as root: it installs the NIS source files and rebuilds the maps, and a
+# REBUILD that pushes to another host uses root's SSH key in /root/.ssh.
+UMask=0077
+PrivateTmp=yes

@@ -347,7 +347,7 @@ sambaNTPassword: 8846F7EA…       (role: samba only)
 
 ## Debian packages
 
-`packaging/debian/build.sh` builds two packages into `dist/`:
+`packaging/debian/build.sh` builds three packages into `dist/`:
 
 - **`entra-ldap`**: the LDAP service (LDAPS on port 636), the portal's code
   and the admin command `entra-ldap`. It creates the `entra-ldap` user and
@@ -356,6 +356,9 @@ sambaNTPassword: 8846F7EA…       (role: samba only)
   name and the portal's host name, then sets up Apache with
   mod_auth_openidc and the gateway's tenant. One app registration both
   signs people in and reads users from Graph.
+- **`entra-ldap-nis`** (optional): `entra-ldap-nis-sync` and its timer, which
+  keep an NIS master's files up to date
+  ([details](#exporting-passwd-and-group-files-for-nis)).
 
 ```
 packaging/debian/build.sh
@@ -458,14 +461,35 @@ comments off these lines: make keeps the spaces before a trailing comment in
 the value. The Makefile leaves out uids and gids below `MINUID` and `MINGID`
 (1000), as the import does by default.
 
+**Keeping NIS up to date.** The `entra-ldap-nis` package's
+`entra-ldap-nis-sync` does the whole round as root: it exports the three files, compares them with the ones in use, and
+only when one differs installs it and rebuilds the maps. Its timer runs it
+every 5 minutes; turn it on with
+
 ```
-# on the gateway, as root, from cron:
-install -d -o entra-ldap -m 700 /var/lib/entra-ldap/nis
-entra-ldap export-nis --passwd /var/lib/entra-ldap/nis/passwd --group /var/lib/entra-ldap/nis/group \
-    --shadow /var/lib/entra-ldap/nis/shadow
-rsync -p /var/lib/entra-ldap/nis/{passwd,group,shadow} nis-master:/var/yp/entra/
-ssh nis-master 'make -C /var/yp'
+systemctl enable --now entra-ldap-nis-sync.timer
 ```
+
+Settings are in `/etc/default/entra-ldap-nis`:
+
+| Setting | Default | |
+|---|---|---|
+| `NIS_DIR` | `/var/yp/entra` | the files in use: `YPPWDDIR` of a master on this host, or the copy last pushed to one elsewhere |
+| `REBUILD` | `make -C /var/yp` | what makes a change take effect; for a master elsewhere, push and rebuild there (an example is in the file) |
+| `ON_STALE` | `skip` | a tenant with no recent good sync: `skip` keeps the files in use, `apply` installs its users as inactive |
+| `MIN_KEEP_PERCENT` | `90` | refuse an export with fewer accounts than this share of the files in use |
+
+- **Shadow stays private.** The export goes to a folder only `entra-ldap`
+  can open and is shredded after; `shadow` is installed `root:root 600`.
+  Messages name the accounts that changed in `passwd` and `group`, and only
+  count those in `shadow`: no line of it is ever shown.
+- **Safe to apply.** Each file is written beside the old one and renamed
+  over it. A failed rebuild is retried on the next run, even with no
+  changes. A run that would drop more than 10% of the accounts is refused
+  (exit 3) until you check and run `entra-ldap-nis-sync --force`.
+- `entra-ldap-nis-sync --check` shows what would change, installing nothing.
+  Its runs are in `journalctl -u entra-ldap-nis-sync`; exit 2 means a stale
+  tenant kept the files as they were.
 
 The primary group of an imported account whose gid wasn't imported (such as
 `users`, 100) isn't in the group file: it is only a number on the account,

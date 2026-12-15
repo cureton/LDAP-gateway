@@ -1,0 +1,19 @@
+# Settings for entra-ldap-nis-sync (the NIS export run by entra-ldap-nis-sync.timer).
+
+# The files in use: where this host's NIS master reads them (YPPWDDIR in
+# /var/yp/Makefile), or the copy last pushed to a master elsewhere.
+#NIS_DIR=/var/yp/entra
+
+# What makes a change take effect. It runs with NIS_DIR in its environment.
+# The NIS master on this host:
+#REBUILD="make -C /var/yp"
+# The NIS master elsewhere (root's SSH key on it; rsync -p keeps shadow at 600):
+#REBUILD='rsync -p "$NIS_DIR"/passwd "$NIS_DIR"/group "$NIS_DIR"/shadow nis-master:/var/yp/entra/ && ssh nis-master make -C /var/yp'
+
+# A tenant with no recent good Entra sync exports its users as inactive.
+# skip: keep the files in use (and exit 2). apply: install them anyway.
+#ON_STALE=skip
+
+# Refuse an export whose passwd has fewer accounts than this percentage of the
+# one in use (run entra-ldap-nis-sync --force to apply it anyway).
+#MIN_KEEP_PERCENT=90

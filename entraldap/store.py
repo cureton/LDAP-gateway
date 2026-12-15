@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS passwords (
     pwd_last_set  INTEGER NOT NULL,
     changed_via   TEXT NOT NULL,      -- portal, admin, pdbedit-import, shadow-import
     posix_set     INTEGER,            -- when pw_hash was set (NULL while it is ''), and how:
-    posix_via     TEXT                -- portal or admin (older versions: learned at login)
+    posix_via     TEXT                -- portal or admin
 );
 -- Attributes Samba itself maintains (bad-password counters, lockout, logon times).
 CREATE TABLE IF NOT EXISTS samba_attrs (
@@ -113,15 +113,6 @@ CREATE TABLE IF NOT EXISTS sync_state (
     user_count    INTEGER
 );
 """
-
-# Columns added after this schema; applied to existing databases on open.
-MIGRATIONS = [
-    ("unix_hashes", "aging", "TEXT NOT NULL DEFAULT ''"),   # shadow fields 4-9, as imported
-    ("unix_hashes", "lastchg_raw", "TEXT"),                 # shadow field 3 as imported; NULL once replaced
-    ("accounts", "posix_pw_locked", "INTEGER NOT NULL DEFAULT 0"),  # no Linux/NIS password logins
-    ("passwords", "posix_set", "INTEGER"),                  # when pw_hash (the POSIX password) was set
-    ("passwords", "posix_via", "TEXT"),                     # ... and how
-]
 
 # Passwords that belong to the account itself, not to whoever it is linked to:
 # unlink keeps them.
@@ -177,16 +168,7 @@ class Store:
                     if "locked" not in str(e) or attempt == 99:
                         raise
                     time.sleep(0.1)
-            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mappings'").fetchone():
-                raise RuntimeError(f"{path} was made by entra-ldap 1.1 or earlier, which this version "
-                                   "can't read: move it aside and import again")
             c.executescript(SCHEMA)
-            c.execute("BEGIN IMMEDIATE")
-            for table, col, decl in MIGRATIONS:
-                cols = {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
-                if col not in cols:
-                    c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
-            c.execute("COMMIT")
         finally:
             c.close()
 

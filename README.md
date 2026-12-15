@@ -104,6 +104,5 @@ Samba at `ldaps://<host>`.
 - [Samba file server](docs/technical.md#samba-file-server)
 - [LDIF export](docs/technical.md#exporting-as-ldif) and
   [NIS export](docs/technical.md#exporting-passwd-and-group-files-for-nis)
-- [Upgrading from 1.1](docs/technical.md#upgrading-from-11),
-  [security notes](docs/technical.md#security-notes) and
+- [Security notes](docs/technical.md#security-notes) and
   [tests](docs/technical.md#tests)

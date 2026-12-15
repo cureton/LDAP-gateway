@@ -683,31 +683,6 @@ password in a root-only file (`chmod 600`, no newline at the end). It
 escapes the characters that mean something in an LDAP filter. Accounts with
 no Entra identity have no UPN: their users sign in with the Unix username.
 
-## Upgrading from 1.1
-
-The database layout changed in 1.2 (one table of accounts, with passwords by
-username), and 1.2 refuses a 1.1 database instead of guessing. Move it aside
-and build it again:
-
-```
-systemctl stop entra-ldap
-mv /var/lib/entra-ldap/entraldap.db /var/lib/entra-ldap/entraldap.db.1.1
-systemctl start entra-ldap        # a new, empty database
-entra-ldap sync
-entra-ldap import-passwd --passwd passwd.txt --group group.txt
-entra-ldap match --apply          # then link or allocate the rest on /admin
-entra-ldap import-smbpasswd --file smbpasswd.txt
-```
-
-Keep in mind:
-- **Domain SID.** A new database makes a new Samba domain SID unless
-  `samba.domain_sid` is set in the configuration: copy it from the old one
-  first (`sqlite3 /var/lib/entra-ldap/entraldap.db.1.1 "SELECT value FROM meta WHERE key='domain_sid'"`).
-- **Allocated numbers.** Accounts allocated for Entra users get the lowest
-  free number again, which may differ from before: allocate them in the same
-  order, or pin each with `map add --uid-number`.
-- **Passwords set in the portal** are gone: users set them again.
-
 ## Security notes
 
 - **NT hashes are password-equivalent.** That is how NTLM works, not something

@@ -74,12 +74,10 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 </main></body></html>"""
 
 # How a password was set (passwords.changed_via), as the admin page says it.
-PASSWORD_VIA = {"portal": "by the user", "admin": "by an admin", "pdbedit-import": "imported from Samba",
-                "shadow-import": "learned at login (older version)"}
+PASSWORD_VIA = {"portal": "by the user", "admin": "by an admin", "pdbedit-import": "imported from Samba"}
 
 # How the POSIX password (pw_hash) was set: passwords.posix_via.
-POSIX_VIA = {"portal": "by the user", "admin": "by an admin",
-             "shadow-import": "learned at login (older version)", "pdbedit-import": "learned at login (older version)"}
+POSIX_VIA = {"portal": "by the user", "admin": "by an admin"}
 
 # The admin page's tabs used to be ?tab=imported|unallocated|allocated: keep old links working.
 OLD_TAB_KEYS = {"imported": "link", "unallocated": "setup", "allocated": "directory"}
@@ -477,8 +475,8 @@ def create_app(cfg, store=None, vlt=None):
             a["pw_set_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(a["pwd_last_set"])) \
                 if has_pw and a.get("pwd_last_set") else None
             a["pw_via"] = PASSWORD_VIA.get(a.get("changed_via"), a.get("changed_via") or "")
-            # The POSIX password's own date and source (older rows have none: the Samba one's).
-            posix_when, posix_via = a.get("posix_set") or a.get("pwd_last_set"), a.get("posix_via") or a.get("changed_via")
+            # The POSIX password's own date and source.
+            posix_when, posix_via = a.get("posix_set"), a.get("posix_via")
             a["posix_set_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(posix_when)) \
                 if a.get("pw_hash") and posix_when else None
             a["posix_via_text"] = POSIX_VIA.get(posix_via, posix_via or "")

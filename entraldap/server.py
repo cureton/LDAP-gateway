@@ -104,6 +104,9 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
             attrs["givenName"] = [r["given_name"]]
         if r["mail"]:
             attrs["mail"] = [r["mail"]]
+        if r.get("tid") and r.get("upn"):
+            # The Entra sign-in name, so Samba's username map can turn it into the uid.
+            attrs["userPrincipalName"] = [r["upn"]]
         if samba:
             s = r.get("samba", {})
             has_pw = active and bool(r.get("nt_hash_enc"))

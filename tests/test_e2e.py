@@ -446,6 +446,8 @@ def test_end_to_end():
             assert f">{label} <span class=\"count\">" in page, label
         tabbar = page.split('<nav class="tabbar">')[1].split("</nav>")[0]
         assert "Imported" not in tabbar and "Unallocated" not in tabbar, "the old tab names are gone"
+        order = [tabbar.index(f'for="tab-{k}"') for k in ("link", "setup", "groups", "directory")]
+        assert order == sorted(order), "Directory, the result, is the last tab"
         assert all(f'id="panel-{t}"' in page for t in ("link", "setup", "directory"))
         assert "<script" not in page, "the CSP allows no script: the tabs are CSS"
         assert 'may be POSIX account mlee' in page and '<label for="tab-link" class="pill' in page, \
@@ -522,6 +524,11 @@ def test_end_to_end():
         assert (int(j.uidNumber.value), int(j.gidNumber.value)) == (1000, 1000)
         assert j.homeDirectory.value == "/home/jsmith" and j.loginShell.value == "/bin/zsh"
         assert j.gecos.value == f"John Smith,,,,tid={TID} oid={JOHN}" and "description" not in j
+        # The Entra sign-in name (UPN), for Samba's username map: its own attribute, not mail.
+        assert j.userPrincipalName.value == "john.smith@contoso.com"
+        c = reader()
+        c.search(f"ou=people,{base}", "(userPrincipalName=John.Smith@CONTOSO.com)", attributes=["uid"])
+        assert [e.uid.value for e in c.entries] == ["jsmith"], "found whatever the case"
         m_ = entry("mlee")
         assert int(m_.gidNumber.value) == 100 and m_.loginShell.value == "/bin/bash"
         assert m_.gecos.value == f"Mary Lee,Room 4,,,tid={TID} oid={MARY}", "imported room kept, Entra IDs in other"
@@ -945,17 +952,26 @@ carol:garbage$$:19000::::::
                                  and c.entries[0].memberUid.values == ["_svc", "alice", "Bob", "mlee", "zoe"])(
             reader()))
 
-        # --- Managing groups: the Groups tab and `entra-ldap group` ---
+        # --- Managing groups: the POSIX groups tab and `entra-ldap group` ---
         def members(cn):
             c = reader()
             c.search(f"ou=groups,{base}", f"(cn={cn})", attributes=["memberUid"])
             return c.entries[0].memberUid.values if c.entries else None
         page = admin.get("/admin?tab=groups").data.decode()
         groups_tab = page.split('id="panel-groups"')[1].split("</section>")[0]
-        assert ">Groups <span" in page and "<td>ops</td>" in groups_tab and "<td>devs</td>" in groups_tab
+        assert ">POSIX groups <span" in page and "<td>ops</td>" in groups_tab and "<td>devs</td>" in groups_tab
         assert '<span class="muted" title="not an account in the directory">zoe</span>' in groups_tab
         assert '<option value="jsmith">' in groups_tab, "usernames suggested as you type"
-        assert "<td>alice</td>" not in groups_tab, "user private groups aren't listed"
+        shared = groups_tab.split('id="shared-groups"')[1].split("</table>")[0]
+        private = groups_tab.split('id="user-groups"')[1].split("</table>")[0]
+        assert "<h2>Shared groups</h2>" in groups_tab and "User private groups</h2>" in groups_tab
+        assert "<td>ops</td>" in shared and "<td>devs</td>" in shared
+        assert "<td>alice</td>" not in shared and "<td>jsmith</td>" not in shared, "private groups apart"
+        alice_g = private.split("<tr><td>alice</td>")[1].split("</tr>")[0]
+        assert "made with the account" in alice_g and "remove alice" not in alice_g, "read-only"
+        jsmith_g = private.split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
+        assert "John Smith" in jsmith_g and 'aria-label="username to add to jsmith"' in jsmith_g, "imported: editable"
+        assert "<td>mlee</td>" not in private, "mlee's primary group is users (gid 100): no private group"
         r = admin.post("/admin/group/add", data={"csrf": "nope", "group": "ops", "uid": "jsmith"})
         assert r.status_code == 400
         r = admin.post("/admin/group/add", data={"csrf": csrf_of(page), "group": "ops", "uid": "jsmith"})

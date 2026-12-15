@@ -176,14 +176,19 @@ removed with `map rm`).
 
 **Groups**
 
-The **Groups** tab of `/admin` lists the POSIX groups, those imported from
-`/etc/group` and those created there, with their members. Add an account
-(usernames are suggested as you type) or remove one with its ×; create a
-group with the next free gid from `posix.id_range`, or one you give. Members
-are listed alphabetically; accounts whose primary gid is the group are
-members without being listed, and are shown as primary. Each user's own
-private group holds just that user and isn't listed. The same from the
-command line:
+The **POSIX groups** tab of `/admin` has two sections.
+
+- **Shared groups**: groups not tied to one user, imported from
+  `/etc/group` or created there, with their members. Add an account
+  (usernames are suggested as you type) or remove one with its ×; create a
+  group with the next free gid from `posix.id_range`, or one you give.
+  Members are listed alphabetically; accounts whose primary gid is the group
+  are members without being listed, and are shown as primary.
+- **User private groups**: each user's own group, named after the user with
+  the user's primary gid. One the gateway made with the account holds just
+  that user and can't be edited; one imported from `/etc/group` can.
+
+The same from the command line:
 
 ```
 entra-ldap group ls
@@ -272,8 +277,8 @@ The `/admin` page has four tabs:
 |---|---|---|
 | **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity: link, keep **Active without Entra**, or delete | `imported`, `local`, `delete` |
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
-| **Directory** | every POSIX account published, linked or not | `map ls` |
-| **Groups** | POSIX groups and their members: add, remove, create | `group` |
+| **POSIX groups** | Shared groups and their members (add, remove, create), and user private groups | `group` |
+| **Directory** | every POSIX account published, linked or not: the result | `map ls` |
 
 To link an imported account, type in its **Link to** box: it suggests Entra
 users with no POSIX account, by name or UPN, as you type.
@@ -329,6 +334,7 @@ dn: uid=alice,ou=people,dc=contoso,dc=com
 objectClass: inetOrgPerson, posixAccount, sambaSamAccount
 uid: alice                       uidNumber: 1001           gidNumber: 1001
 gecos: Alice Angstrom,,,,tid=11111111-2222-3333-4444-555555555555 oid=aaaaaaaa-0000-0000-0000-000000000001
+mail: alice@contoso.com          userPrincipalName: alice@contoso.com   (linked accounts)
 sambaSID: S-1-5-21-…-3002        sambaPrimaryGroupSID: S-1-5-21-…-3003
 sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
 sambaNTPassword: 8846F7EA…       (role: samba only)
@@ -370,6 +376,9 @@ The Debian package's `entra-ldap` command runs as the `entra-ldap` user, so
 and closed to others. Move the file out (as root) and delete it when done.
 
 - Without `--with-secrets` it's the reader's view, with no password hashes.
+- Linked accounts carry `userPrincipalName`, which OpenLDAP's standard
+  schemas don't define: load a schema with it first, or leave it out
+  (`grep -v '^userPrincipalName:'`).
 - `--with-secrets` adds `sambaNTPassword`, which is as good as the password
   for Samba logins. It needs `-o`, and creates that file (it won't overwrite
   one) readable by its owner only.
@@ -648,6 +657,31 @@ ldap_default_authtok = <password>
 ldap_schema = rfc2307
 # optional: auth_provider = ldap   → Linux logins use the portal password via user binds
 ```
+
+**Signing in to Samba with the Microsoft login (UPN).** Each account linked
+to Entra carries its Entra sign-in name, the `userPrincipalName` (UPN), in
+its own attribute: not `mail`, which can differ. Matching ignores case.
+Samba's `username map script` can turn the UPN a user types into their Unix
+username:
+
+```ini
+[global]
+  username map script = /usr/local/sbin/smb-upn-map
+```
+
+```sh
+#!/bin/sh
+# /usr/local/sbin/smb-upn-map: print the uid for a UPN; print nothing otherwise.
+case "$1" in *@*) ;; *) exit 0 ;; esac
+upn=$(printf '%s' "$1" | sed -e 's/\\/\\5c/g' -e 's/\*/\\2a/g' -e 's/(/\\28/g' -e 's/)/\\29/g')
+ldapsearch -LLL -x -H ldaps://ldap.contoso.com -D cn=sssd,dc=contoso,dc=com -y /etc/samba/ldap-reader.pw \
+  -b ou=people,dc=contoso,dc=com "(userPrincipalName=$upn)" uid | sed -n 's/^uid: //p' | head -n 1
+```
+
+The script binds as a reader (anonymous reads are refused), with the
+password in a root-only file (`chmod 600`, no newline at the end). It
+escapes the characters that mean something in an LDAP filter. Accounts with
+no Entra identity have no UPN: their users sign in with the Unix username.
 
 ## Upgrading from 1.1
 

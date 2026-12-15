@@ -135,6 +135,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  td.center{text-align:center}
  .warnm{background:#fdf0e1;color:var(--warn)}.msg form.inline{display:inline-flex;margin-left:12px}
  details.lock-all{margin:0 0 12px}details.lock-all[open]{max-width:560px}
+ h2.section{margin-top:28px}.pill-member{display:inline-block;background:#eef0f4;border-radius:999px;padding:2px 10px}
  td.posix{white-space:normal;min-width:150px}form.posix-toggle{margin-top:4px}
  button.link{background:none;color:var(--accent);padding:0;font-weight:400;font-size:12px;text-decoration:underline;text-align:left}
  td.members{white-space:normal}td.members form.member{display:inline-flex;align-items:center;gap:2px;margin:0 6px 4px 0;
@@ -286,18 +287,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 </section>
 
 <section class="panel" id="panel-groups">
-  <h2>POSIX groups</h2>
-  <p class="sub">Imported from /etc/group or created here. Each user's own private group isn't listed: it holds just that user. Accounts whose primary gid is a group belong to it without being listed; they are shown as primary.</p>
-  <form method="post" action="{{ url_for('admin_group_create') }}" class="create">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input name="name" placeholder="new group name" pattern="[a-z_][a-z0-9_.\\-]{0,31}" required aria-label="new group name">
-    <input name="gid" type="number" min="1" placeholder="gid (auto)" aria-label="gid, or empty for the next free one">
-    <button type="submit">Create group</button>
-  </form>
-  {% if groups %}
-  <table><tr><th>Group</th><th>GID</th><th>Members</th><th>Add member</th></tr>
-  {% for g in groups %}
-    <tr><td>{{ g.name }}</td><td class="num">{{ g.gid_number }}</td>
+  {% macro members_cell(g) -%}
       <td class="members">{% for m in g.members %}<form method="post" action="{{ url_for('admin_group_remove') }}" class="member">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="group" value="{{ g.name }}">
           <input type="hidden" name="uid" value="{{ m }}"><span{% if m not in account_names %} class="muted" title="not an account in the directory"{% endif %}>{{ m }}</span>
@@ -307,10 +297,35 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
       <td><form method="post" action="{{ url_for('admin_group_add') }}">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="group" value="{{ g.name }}">
         <input name="uid" list="account-names" autocomplete="off" placeholder="username" required aria-label="username to add to {{ g.name }}">
-        <button type="submit">Add</button></form></td></tr>
+        <button type="submit">Add</button></form></td>
+  {%- endmacro %}
+  <h2>Shared groups</h2>
+  <p class="sub">Groups not tied to one user: imported from /etc/group or created here. Accounts whose primary gid is a group belong to it without being listed; they are shown as primary.</p>
+  <form method="post" action="{{ url_for('admin_group_create') }}" class="create">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input name="name" placeholder="new group name" pattern="[a-z_][a-z0-9_.\\-]{0,31}" required aria-label="new group name">
+    <input name="gid" type="number" min="1" placeholder="gid (auto)" aria-label="gid, or empty for the next free one">
+    <button type="submit">Create group</button>
+  </form>
+  {% if shared_groups %}
+  <table id="shared-groups"><tr><th>Group</th><th>GID</th><th>Members</th><th>Add member</th></tr>
+  {% for g in shared_groups %}
+    <tr><td>{{ g.name }}</td><td class="num">{{ g.gid_number }}</td>{{ members_cell(g) }}</tr>
   {% endfor %}</table>
+  {% else %}<p class="muted">No shared groups yet: import them with <code>import-passwd --group</code>, or create one above.</p>{% endif %}
+
+  <h2 class="section">User private groups</h2>
+  <p class="sub">Each user's own group: named after the user, with the user's primary gid. A group made with the account holds just that user and can't be edited; one imported from /etc/group can.</p>
+  {% if user_groups %}
+  <table id="user-groups"><tr><th>Group</th><th>GID</th><th>User</th><th>Members</th><th>Add member</th></tr>
+  {% for g in user_groups %}
+    <tr><td>{{ g.name }}</td><td class="num">{{ g.gid_number }}</td>
+      <td>{{ g.user.display_name or '' }}{% if not g.user.active %}<br><span class="muted small">{{ g.user.status }}</span>{% endif %}</td>
+      {% if g.imported %}{{ members_cell(g) }}
+      {% else %}<td class="members"><span class="pill-member">{{ g.name }}</span></td><td class="muted small">made with the account</td>{% endif %}</tr>
+  {% endfor %}</table>
+  {% else %}<p class="muted">No user private groups.</p>{% endif %}
   <datalist id="account-names">{% for a in accounts %}<option value="{{ a.uid }}">{{ a.display_name or '' }}</option>{% endfor %}</datalist>
-  {% else %}<p class="muted">No groups yet: import them with <code>import-passwd --group</code>, or create one above.</p>{% endif %}
 </section>
 </div>
 </main></body></html>"""
@@ -481,13 +496,32 @@ def create_app(cfg, store=None, vlt=None):
             u["suggested"] = suggest_username(u["upn"], u["display_name"])
             u["maybe"] = maybe.get(u["oid"])
         groups = store.posix_groups()
+        by_uid = {a["uid"]: a for a in accounts}
+        # The gid each account's entry has (as the server publishes it).
+        def gid_of(a):
+            return a["gid_number"] or (a["uid_number"] if a.get("upg", 1) and cfg["posix"]["user_private_groups"]
+                                       else cfg["posix"]["default_gid"])
+        shared_groups, user_groups = [], []
         for grp in groups:
             grp["primary"] = [a["uid"] for a in accounts
-                              if a["gid_number"] == grp["gid_number"] and a["uid"] not in grp["members"]]
+                              if gid_of(a) == grp["gid_number"] and a["uid"] not in grp["members"]]
+            owner = by_uid.get(grp["name"])
+            if owner and gid_of(owner) == grp["gid_number"]:
+                # Named after a user, and that user's primary gid: their private group, imported.
+                grp["primary"] = [u for u in grp["primary"] if u != owner["uid"]]
+                user_groups.append(dict(grp, user=owner, imported=True))
+            else:
+                shared_groups.append(grp)
+        imported_names = {g["name"] for g in groups}
+        for a in accounts:  # private groups the gateway makes with each account
+            if a.get("upg", 1) and cfg["posix"]["user_private_groups"] and a["uid"] not in imported_names:
+                user_groups.append({"name": a["uid"], "gid_number": gid_of(a), "user": a, "imported": False})
+        user_groups.sort(key=lambda g: g["gid_number"])
         # The tab and the members/guests filter switch in the browser; these set how the
-        # page opens: ?tab=link|setup|directory|groups, ?who=members|guests.
+        # page opens: ?tab=link|setup|groups|directory, ?who=members|guests. Directory is last:
+        # it is the result, what the directory publishes.
         tabs = [("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
-                ("directory", "Directory", len(accounts)), ("groups", "Groups", len(groups))]
+                ("groups", "POSIX groups", len(shared_groups) + len(user_groups)), ("directory", "Directory", len(accounts))]
         tab = kw.pop("tab", None) or request.args.get("tab")
         tab = OLD_TAB_KEYS.get(tab, tab)
         if tab not in [t[0] for t in tabs]:
@@ -498,7 +532,8 @@ def create_app(cfg, store=None, vlt=None):
         who_tabs = [("", "All", len(unalloc)), ("members", "Members", len(unalloc) - n_guests),
                     ("guests", "Guests", n_guests)]
         return render_template_string(ADMIN_PAGE, accounts=accounts, unallocated=unalloc, imported=imported,
-                                      groups=groups, account_names={a["uid"] for a in accounts},
+                                      shared_groups=shared_groups, user_groups=user_groups,
+                                      account_names={a["uid"] for a in accounts},
                                       posix_locked_all=store.posix_passwords_locked(),
                                       shadow_on=cfg["shadow"]["enabled"],
                                       tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,

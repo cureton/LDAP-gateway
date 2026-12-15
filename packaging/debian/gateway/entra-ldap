@@ -1,8 +1,10 @@
 #!/bin/sh
 # entra-ldap: the gateway's admin command, with this host's configuration.
 #   entra-ldap unallocated | allocate --oid <oid> | map ls | passwd --uid <u> | ...
-# Run it as root. It loads the secrets, then runs as the entra-ldap user, so
-# the database keeps its owner, and any file it writes belongs to entra-ldap.
+# Run it as root. It loads the secrets; the command opens the files you give
+# it to import read-only as root, then runs as the entra-ldap user, reading
+# them through those handles. The database keeps its owner, and any file it
+# writes belongs to entra-ldap.
 set -e
 
 CONF=/etc/entra-ldap/config.yaml
@@ -20,6 +22,7 @@ if [ "$(id -u)" -eq 0 ]; then
 	# the folder this was run from still mean that folder (ENTRALDAP_CWD).
 	export ENTRALDAP_CWD="$PWD"
 	cd /var/lib/entra-ldap
-	exec runuser -u entra-ldap -- python3 -P -m entraldap -c "$CONF" "$@"
+	export ENTRALDAP_RUN_AS=entra-ldap     # the CLI switches to it after reading its input
+	exec python3 -P -m entraldap -c "$CONF" "$@"
 fi
 exec python3 -P -m entraldap -c "$CONF" "$@"

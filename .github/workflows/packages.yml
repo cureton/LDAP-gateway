@@ -43,6 +43,26 @@ jobs:
           test -s /etc/entra-ldap/secrets.env
           entra-ldap --help >/dev/null
 
+      - name: The admin command reads root-only files, then runs as entra-ldap
+        run: |
+          mkdir -m 700 /root/import && cd /root/import
+          printf 'svcx:x:1777:1777:Service X,,,:/srv/svcx:/bin/sh\n' > passwd
+          printf 'svcx:x:1777:\nteamx:x:1778:svcx\n' > group
+          chmod 600 passwd group
+          out=$(entra-ldap import-passwd --passwd passwd --group group)
+          echo "$out"
+          echo "$out" | grep -q 'imported user  svcx'
+          echo "$out" | grep -q 'imported group teamx'
+          test "$(stat -c %U /var/lib/entra-ldap/entraldap.db)" = entra-ldap
+          # Writes happen as entra-ldap: a folder only root can write is refused, clearly.
+          if entra-ldap export-nis --passwd out-passwd 2>err; then exit 1; fi
+          grep -q "can't write /root/import/out-passwd: permission denied for user entra-ldap" err
+          install -d -o entra-ldap -m 700 /var/lib/entra-ldap/nis
+          entra-ldap export-nis --passwd /var/lib/entra-ldap/nis/passwd
+          test "$(stat -c %U /var/lib/entra-ldap/nis/passwd)" = entra-ldap
+          grep -q '^svcx:\*:1777:1777:Service X,,,:/srv/svcx:' /var/lib/entra-ldap/nis/passwd
+          entra-ldap delete --uid svcx
+
       - name: Test
         run: |
           apt-get install -y --no-install-recommends python3-ldap3 libldap2

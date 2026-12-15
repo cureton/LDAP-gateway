@@ -27,6 +27,38 @@ def _abs(path):
     return os.path.normpath(os.path.join(os.environ.get("ENTRALDAP_CWD") or os.getcwd(), path))
 
 
+# Files the import commands read. Run by root through the Debian wrapper, the
+# CLI only opens them as root, then becomes the entra-ldap user and reads them
+# through the open handles: so a file only root can read, in a folder only root
+# can open, works as typed, and nothing is read as root.
+READ_OPTIONS = {"import-passwd": ("passwd", "group"), "import-smbpasswd": ("file",), "import-shadow": ("file",)}
+_OPENED = {}  # path -> open file, or the OSError opening it raised
+
+
+def _open_inputs(args):
+    for opt in READ_OPTIONS.get(args.cmd, ()):
+        path = getattr(args, opt, None)
+        if not path or path == "-" or path in _OPENED:
+            continue
+        try:
+            _OPENED[path] = open(path, "r", encoding="utf-8")  # read-only: O_RDONLY
+        except OSError as e:
+            _OPENED[path] = e
+
+
+def _drop_privileges():
+    """Become the user ENTRALDAP_RUN_AS names (the wrapper sets entra-ldap), if root."""
+    user = os.environ.pop("ENTRALDAP_RUN_AS", None)
+    if not user or os.geteuid() != 0:
+        return
+    import pwd
+    pw = pwd.getpwnam(user)
+    os.initgroups(user, pw.pw_gid)
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+    os.environ.update(HOME=pw.pw_dir, USER=user, LOGNAME=user)
+
+
 def _who():
     import pwd
     return pwd.getpwuid(os.geteuid()).pw_name
@@ -35,13 +67,16 @@ def _who():
 def _read(path):
     """A file's text, or exit with one line saying why it can't be read."""
     try:
-        with open(path, encoding="utf-8") as f:
+        got = _OPENED.get(path)
+        if isinstance(got, OSError):
+            raise got
+        with got or open(path, encoding="utf-8") as f:
             return f.read()
     except FileNotFoundError:
         sys.exit(f"no such file: {path}")
     except PermissionError:
-        sys.exit(f"can't read {path}: permission denied for user {_who()}. Pipe it in instead: "
-                 f"cat {path} | entra-ldap ... /dev/stdin")
+        sys.exit(f"can't read {path}: permission denied for user {_who()}"
+                 + ("" if os.geteuid() == 0 else ": run entra-ldap as root"))
     except OSError as e:
         sys.exit(f"can't read {path}: {e.strerror}")
 
@@ -49,11 +84,15 @@ def _read(path):
 def _warn_if_shared(path):
     """Warn if a file of password hashes is readable by group or others."""
     import stat
-    try:
-        st = os.stat(path)
-    except OSError:
-        return  # _read reports it
-    if stat.S_ISREG(st.st_mode) and st.st_mode & (stat.S_IRGRP | stat.S_IROTH):
+    got = _OPENED.get(path)
+    if got is not None and not isinstance(got, OSError):
+        mode = os.fstat(got.fileno()).st_mode
+    else:
+        try:
+            mode = os.stat(path).st_mode
+        except OSError:
+            return  # _read reports it
+    if stat.S_ISREG(mode) and mode & (stat.S_IRGRP | stat.S_IROTH):
         print(f"warning: {path} is readable by other users; it contains password hashes", file=sys.stderr)
 
 
@@ -166,7 +205,7 @@ def _export_ldif(cfg, store, args):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="entraldap", description="LDAP server publishing Entra-backed POSIX/Samba accounts")
+    p = argparse.ArgumentParser(prog="entra-ldap", description="LDAP server publishing Entra-backed POSIX/Samba accounts")
     p.add_argument("-c", "--config", default="config.yaml")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -276,6 +315,8 @@ def main(argv=None):
     for opt in FILE_OPTIONS.get(args.cmd, ()):
         if getattr(args, opt, None):
             setattr(args, opt, _abs(getattr(args, opt)))
+    _open_inputs(args)
+    _drop_privileges()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     if args.cmd == "gen-key":

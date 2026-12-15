@@ -908,7 +908,7 @@ carol:garbage$$:19000::::::
             open(secret, "w").close()
             os.chmod(secret, 0)
             err = run_cli_err(cfg_path, env_c, "import-shadow", "--file", "locked.txt")
-            assert f"can't read {secret}: permission denied" in err and "/dev/stdin" in err, err
+            assert f"can't read {secret}: permission denied" in err and "run entra-ldap as root" in err, err
             assert "Traceback" not in err
             ro = os.path.join(caller, "ro")
             os.mkdir(ro, 0o555)

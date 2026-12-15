@@ -1,0 +1,701 @@
+# entra-ldap: technical documentation
+
+How entra-ldap works and how to run it: migration, the admin page, what is
+published to whom, the Debian packages, Entra setup, the portal sign-in,
+Samba, exports, upgrades, security and tests. For what it is and why, see
+the [README](../README.md).
+
+It is made of three parts:
+
+- **LDAP server.** Publishes `posixAccount` and `sambaSamAccount` entries.
+  Each entry's Entra identity is written into the "other" subfield of
+  `gecos`, as `tid=… oid=…`.
+- **Password store.** Holds the NT hash Samba needs, encrypted at rest, plus a
+  salted PBKDF2 hash for LDAP simple binds.
+- **Self-service portal.** Users sign in with their Entra account, through
+  Apache's mod_auth_openidc, and set their file-share and Linux password.
+
+```
+ Graph sync ─► entra_users (snapshot per tenant) ─┐
+ admin ──────► accounts (uid → numbers, optional  ├─ JOIN ─► LDAP tree ─► SSSD / Samba (ldapsam)
+               Entra tid/oid, local flag)         │          ▲ rebuilt within ~2 s of any change
+ portal ─────► passwords (NT hash enc., PBKDF2) ──┘
+```
+
+## Migrating existing /etc/passwd users
+
+Use this to bring existing Linux accounts into the directory and link them to
+Entra identities, keeping their numbers so files on disk stay theirs.
+
+```
+entra-ldap import-passwd --passwd /etc/passwd --group /etc/group --dry-run
+entra-ldap import-passwd --passwd /etc/passwd --group /etc/group
+entra-ldap match            # proposals, strongest first
+entra-ldap match --apply    # link only the unambiguous strong matches
+entra-ldap link --uid mlee --to mary.lee@contoso.com   # the rest, by hand
+entra-ldap unlink --uid mlee                           # undo a wrong link
+```
+
+You can also do the matching and linking in the portal's `/admin` page.
+
+**What import does**
+
+- **Users:** imports those with uid between `--min-id` and `--max-id`
+  (1000–60000 by default), so system accounts and `nobody` are left out.
+  Each keeps its exact uid, gid, home, shell and GECOS.
+- **Groups:** imports those with a gid in the same range, with their member
+  lists. A primary gid outside the range, such as `users` (100), is still
+  published on the account as a number.
+- **Before linking:** imported accounts are published straight away as
+  inactive, so `ls -l` keeps resolving. They can't log in, and they keep
+  their original GECOS.
+- **Conflicts:** an entry whose name or number collides with an existing
+  account, private group or retired number is skipped and reported.
+- **Re-running:** running the import again is safe. Group memberships are
+  refreshed.
+- **Passwords:** `/etc/shadow` hashes are **not** imported. They can't be
+  turned into the NT hash Samba needs, so each user sets a password in the
+  portal after linking.
+
+**How matching works**
+
+Matching uses the Graph user list the gateway already syncs. It skips Entra
+users who are already mapped. Signals, strongest first:
+
+| Score | Signal |
+|---|---|
+| 100 | Entra `onPremisesSamAccountName` equals the username (hybrid AD tenants) |
+| 90 | the UPN before the `@` equals the username |
+| 80 | the mail address before the `@` equals the username |
+| 70 | Entra display name equals the GECOS full name |
+| 50 | the username fits a name pattern (`jsmith`, `john.smith`, `smithj`, …) |
+
+`match --apply` links an account only when its best candidate scores 80 or
+more, is more than 10 points ahead of the runner-up, and is not also the best
+candidate for another imported account. Anything else waits for an admin.
+
+On the admin page, Entra users who look like an imported account are flagged
+"may be imported account X — link instead". This stops someone allocating them
+a second, new UID by mistake.
+
+**What linking does**
+
+- The account keeps its uid, gid, home and shell.
+- Its GECOS switches to `Name,tid,oid`.
+- It becomes active.
+- It does not get a second private group: the imported group stays.
+
+### Bringing existing Samba (NT4 / tdbsam) passwords across
+
+Run this on the old Samba server:
+
+```
+pdbedit -L -w > /root/smbpasswd.txt      # or: pdbedit -e smbpasswd:/root/smbpasswd.txt
+chmod 600 /root/smbpasswd.txt
+```
+
+Copy the file to the gateway and import it **after** `import-passwd`:
+
+```
+entra-ldap import-smbpasswd --file smbpasswd.txt --dry-run
+entra-ldap import-smbpasswd --file smbpasswd.txt
+shred -u smbpasswd.txt
+```
+
+**What the import does with each user**
+
+- Already linked to Entra: the NT hash goes live immediately, so the user's
+  old password works on the new Samba server straight away.
+- Not linked to Entra: the hash is encrypted and stored with the account. It
+  goes live when the account is linked (by `match --apply`, `link`, or the
+  admin page), or made active without Entra (see below). Nothing is refused
+  for lack of a link.
+- **LDAP logins** also accept the old password. The first successful login
+  quietly stores a PBKDF2 hash as well. The NT hash isn't changed.
+
+**What is skipped and reported**
+
+- machine and trust accounts (`$`, `[W]`, `[S]`, `[I]`)
+- accounts with no password
+- `[D]` disabled accounts (unless `--include-disabled`)
+- users who aren't in the directory
+- **UID mismatches**: the dump's UID differs from the directory's, which
+  probably means a different person with the same name
+  (`--ignore-uid-mismatch` overrides this)
+
+**Other rules**
+
+- A password the user has already set in the portal is never overwritten
+  unless you pass `--overwrite`.
+- LM hashes are ignored.
+- Imported hashes keep their original last-changed time (`LCT`).
+- Imported passwords are not checked against the password policy, because
+  they can't be. To force everyone onto a policy-checked password, ask users
+  to set a new one in the portal.
+
+The dump is password-equivalent: anyone holding it can authenticate as those
+users over NTLM. Treat it like the passwords themselves.
+
+**Undoing a link**
+
+`unlink --uid mlee`, or **Unlink…** on the Directory tab of `/admin`, puts a
+linked account back to having no Entra identity. It keeps its uid, gid, home
+and shell, gets its original GECOS back, and is inactive until linked again
+(or made active without Entra). No number is retired, so files keep their
+owner. A password set since the link belonged to whoever it was linked to, so
+it is removed; one imported from the old Samba server or `/etc/shadow` that
+is still current stays with the account. Only accounts that were imported
+and then linked can be unlinked: for an allocated account, `map rm` is the
+only way, and it retires the numbers.
+
+**Accounts with no Entra equivalent**
+
+Some imported accounts have no person in Entra: service, shared or
+application accounts. Tick **Active without Entra** for them on the **POSIX
+accounts to link** tab and **Save**, or run `entra-ldap local --uid backup`
+(`--off` undoes it). Such an account is *local*: published as active with its
+own shell and GECOS, it can log in over LDAP and Samba with its password, and
+it appears as active (local) on the Directory tab. Its password is the one
+imported with `import-smbpasswd` or `import-shadow`, or one an admin sets with
+`entra-ldap passwd --uid backup`; it can't use the portal, which needs an
+Entra sign-in. Lock and unlock work as for any account. Linking it to an Entra
+user later clears the flag: from then on Entra decides.
+
+**Deleting imported accounts you don't want**
+
+An import can bring in accounts you don't need. Delete them, as long as they
+aren't linked to Entra: tick **Delete** on their rows of the **POSIX accounts
+to link** tab, then **Delete ticked accounts…** and confirm; or run
+`entra-ldap delete --uid olduser --uid svc2`. They leave the directory with
+their passwords (imported NT and crypt hashes included). Their uid numbers
+are retired like any deleted account's: never handed out again, and the same
+uid can't be imported again, unless you free the number (below). It is all or nothing: if one name is linked or
+unknown, nothing is deleted. A linked account must be unlinked first (or
+removed with `map rm`).
+
+**Groups**
+
+The **Groups** tab of `/admin` lists the POSIX groups, those imported from
+`/etc/group` and those created there, with their members. Add an account
+(usernames are suggested as you type) or remove one with its ×; create a
+group with the next free gid from `posix.id_range`, or one you give. Members
+are listed alphabetically; accounts whose primary gid is the group are
+members without being listed, and are shown as primary. Each user's own
+private group holds just that user and isn't listed. The same from the
+command line:
+
+```
+entra-ldap group ls
+entra-ldap group create --name web-team [--gid 1600]
+entra-ldap group add --group web-team --uid jsmith --uid mlee
+entra-ldap group rm --group web-team --uid mlee
+```
+
+Only accounts in the directory can be added; names an imported group lists
+that aren't accounts are kept, shown greyed, and can be removed. Changes
+reach LDAP and `export-nis` within seconds, and are written to the audit log.
+
+**Retired numbers**
+
+`entra-ldap retired` lists the numbers of deleted accounts, with the
+username and when. `entra-ldap unretire --number 1030` frees one, for
+example to import an account deleted by mistake again with its uid. Whoever
+gets the number next owns every file that still carries it, so free a number
+only when that's what you want. Unretiring is written to the audit log.
+
+### Bringing Unix passwords across (/etc/shadow)
+
+For the move from NIS, the gateway can keep the `crypt(3)` hashes from the
+old server's `/etc/shadow`, so people log in with their current Unix
+password until they set a new one. Import **after** `import-passwd`:
+
+```
+entra-ldap import-shadow --file shadow.txt --dry-run
+entra-ldap import-shadow --file shadow.txt
+shred -u shadow.txt
+```
+
+Hashes are matched to accounts by username and stored encrypted (with
+`ENTRALDAP_KEY`). Every format libcrypt reads is accepted: yescrypt (`$y$`,
+Debian's default), SHA-512 (`$6$`), SHA-256, bcrypt, MD5 and DES. Skipped and
+reported: entries with no password (`*`, `!!`), locked ones (`!...`),
+unknown users, anything that isn't a usable hash, and accounts with a
+password set since in the portal or by an admin (`--overwrite` replaces it).
+
+While `shadow.enabled` is true (the default):
+
+- **NIS.** `export-nis --shadow` writes the hashes for NIS (see below).
+- **LDAP logins** accept the old Unix password. The first one checks it
+  against the crypt hash, then keeps it as the gateway's own password: the
+  PBKDF2 hash for LDAP, and the NT hash for Samba, unless the account already
+  has a Samba password imported with `import-smbpasswd`, which stays.
+- **New passwords** set in the portal or by an admin get a fresh crypt hash
+  too (`shadow.hash_method`: `sha512`, which every Linux reads, or
+  `yescrypt`), so NIS logins follow the new password and the old one stops
+  working. `shadow.all_users: true` also gives one to accounts that never had
+  one.
+- Unlinking keeps an imported hash and drops one made since the link.
+  Clearing a password, or `map rm`, drops it.
+- The Directory tab of `/admin` marks accounts that have a crypt hash.
+
+To end the move: set `shadow.enabled: false` (no hashes are exported,
+checked or made any more; the next password change removes an account's),
+then `entra-ldap purge-shadow --yes` to delete them all, and stop exporting
+`--shadow`.
+
+## Onboarding a user
+
+1. Add the user in Entra.
+2. At the next sync they appear as **unallocated**. You can see them in the
+   portal's `/admin` page or with `entra-ldap unallocated`. Both can
+   show only members of the tenant or only B2B guests (Entra's `userType`):
+   **Show: Members / Guests** on the `/admin` page's **Entra users to set up** tab, or
+   `unallocated --members` and `unallocated --guests`.
+3. Click **Allocate**, or run `allocate --oid <oid>`. The user gets the lowest
+   free number at or above `id_range[0]` (1001 by default). The same number is
+   used for the uid and for the gid of their private group.
+   - The username defaults to the part of the UPN before the `@`. You can edit
+     it first.
+   - The allocator skips any number that is already used as a uid or gid
+     (including imported users and groups), is listed in `reserved_ids`, or
+     has been retired.
+   - A username that is already taken by a user or a group is refused.
+4. The user signs in to the portal and sets their password.
+
+`allocate --all` allocates every enabled user that is still unallocated,
+guests included.
+
+The `/admin` page has four tabs:
+
+| Tab | Lists | CLI |
+|---|---|---|
+| **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity: link, keep **Active without Entra**, or delete | `imported`, `local`, `delete` |
+| **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
+| **Directory** | every POSIX account published, linked or not | `map ls` |
+| **Groups** | POSIX groups and their members: add, remove, create | `group` |
+
+To link an imported account, type in its **Link to** box: it suggests Entra
+users with no POSIX account, by name or UPN, as you type.
+
+To adopt numbers that already own files, use
+`map add --uid-number N [--gid-number G] [--force]`. This is for migrations.
+
+## Publishing rules
+
+**Every allocated account is always published.** That includes users who have
+left Entra, so their uid and gid numbers (and their private group) keep
+resolving for files on disk. Each account is in one of two states:
+
+| | Active | Inactive |
+|---|---|---|
+| When | In a fresh Entra sync and enabled, or local (active without Entra) | Removed or disabled in Entra, the sync is older than `max_staleness_seconds`, locked by an admin, or imported, not linked and not local |
+| uid/gid, name, gecos, group | published | published, using the last-known name |
+| `loginShell` | configured shell | `/usr/sbin/nologin` |
+| `description` | — | `inactive: not in Entra` (or the reason) |
+| Samba | `sambaNTPassword` (samba role), `[UX]` | no hash, `[DUX]` |
+| LDAP bind, portal | allowed | refused |
+
+If a user comes back to Entra, they become active again with the same numbers
+and their old password.
+
+Mappings are never meant to be deleted. If you do delete one (`map rm`), its
+numbers are recorded as **retired** and are never issued again.
+
+An active user's Samba account also stays `D` (disabled) until they have set a
+password.
+
+## Who sees what
+
+| Bind | Sees | Can write |
+|---|---|---|
+| `role: samba` (Samba's `ldap admin dn`) | everything, including `sambaNTPassword` | `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`, the `sambaNext*Rid` counters |
+| `role: reader` (SSSD etc.) | POSIX and Samba attributes, no hashes | nothing |
+| a user (`uid=alice,ou=people,…`) | same as reader | nothing |
+| anonymous | rootDSE only (unless `allow_anonymous`) | nothing |
+
+`userPassword` is never published. Compare requests on hash attributes are
+refused, so they can't be used to test guesses.
+
+Passwords can be changed only through the portal or the admin CLI. Samba
+cannot write `sambaNTPassword`, so Windows Ctrl-Alt-Del password changes and
+`smbpasswd` from clients are refused. Every change goes through one place that
+enforces the password policy.
+
+## Entry shape
+
+```
+dn: uid=alice,ou=people,dc=contoso,dc=com
+objectClass: inetOrgPerson, posixAccount, sambaSamAccount
+uid: alice                       uidNumber: 1001           gidNumber: 1001
+gecos: Alice Angstrom,,,,tid=11111111-2222-3333-4444-555555555555 oid=aaaaaaaa-0000-0000-0000-000000000001
+sambaSID: S-1-5-21-…-3002        sambaPrimaryGroupSID: S-1-5-21-…-3003
+sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
+sambaNTPassword: 8846F7EA…       (role: samba only)
+```
+
+## Debian packages
+
+`packaging/debian/build.sh` builds two packages into `dist/`:
+
+- **`entra-ldap`**: the LDAP service (LDAPS on port 636), the portal's code
+  and the admin command `entra-ldap`. It creates the `entra-ldap` user and
+  the encryption key. Every dependency is a Debian package.
+- **`entra-ldap-web`**: asks for the tenant ID, client ID and secret, domain
+  name and the portal's host name, then sets up Apache with
+  mod_auth_openidc and the gateway's tenant. One app registration both
+  signs people in and reads users from Graph.
+
+```
+packaging/debian/build.sh
+apt install ./dist/entra-ldap_*_all.deb ./dist/entra-ldap-web_*_all.deb
+```
+
+After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
+
+## Exporting as LDIF
+
+`entra-ldap export-ldif` writes the directory as the server publishes it,
+in LDIF (RFC 2849), parents first, so it loads into OpenLDAP with `slapadd`
+or `ldapadd` (with the `nis` and Samba schemas). It reads the database, so
+the server needn't be running.
+
+```
+entra-ldap export-ldif > directory.ldif                    # what SSSD sees: no hashes
+entra-ldap export-ldif --with-secrets -o /var/lib/entra-ldap/samba.ldif   # what Samba sees
+```
+
+The Debian package's `entra-ldap` command runs as the `entra-ldap` user, so
+`-o` must be somewhere that user can write: `/var/lib/entra-ldap` is its own
+and closed to others. Move the file out (as root) and delete it when done.
+
+- Without `--with-secrets` it's the reader's view, with no password hashes.
+- `--with-secrets` adds `sambaNTPassword`, which is as good as the password
+  for Samba logins. It needs `-o`, and creates that file (it won't overwrite
+  one) readable by its owner only.
+- If a tenant's last good sync is older than `sync.max_staleness_seconds`,
+  its users are exported as inactive, as the server publishes them; the
+  command warns, and says so in the file's header.
+
+`tests/test_ldap_libldap.py` reads the export with OpenLDAP's LDIF reader
+and checks it against what the server returns to the same account.
+
+## Exporting passwd and group files for NIS
+
+`entra-ldap export-nis` writes the directory as `passwd(5)` and `group(5)`
+files, for an NIS server's maps. Every account and group is in them, as LDAP
+publishes it, not only those linked to Entra:
+
+- every allocated account, active or not: one disabled in Entra, gone from
+  it, or locked keeps its numbers and gets the `inactive_shell`
+- imported accounts not linked to Entra, with their original GECOS:
+  inactive, or active if made local
+- user private groups, and the groups imported from `/etc/group` with their
+  members
+
+```
+entra-ldap export-nis --passwd /var/lib/entra-ldap/nis/passwd --group /var/lib/entra-ldap/nis/group
+entra-ldap export-nis --group -                  # one of them to standard output
+entra-ldap export-nis --passwd ... --group ... --shadow /var/lib/entra-ldap/nis/shadow
+```
+
+```
+jsmith:*:1000:1000:John Smith,<tid>,<oid>:/home/jsmith:/bin/zsh
+olduser:*:1010:1010:Old Contractor,,,:/home/olduser:/usr/sbin/nologin
+devs:*:1500:jsmith,mlee
+```
+
+- **Passwords.** Without `--shadow` the password field is `*`, so nobody
+  can log in with a password through NIS: clients look up names and numbers
+  in NIS and authenticate against LDAP, through SSSD. During the move from
+  NIS, `--shadow FILE` also writes a `shadow(5)` file with the crypt hashes
+  (see [Bringing Unix passwords across](#bringing-unix-passwords-across-etcshadow)),
+  and the passwd field becomes `x`. An active account with a hash gets it; an
+  inactive or locked one gets `!`, so no NIS login works for it; any other
+  gets `*`. The file is created readable by its owner only, and never goes
+  to standard output. `--password-field` sets the passwd field yourself.
+- **Files are replaced atomically**, only when their content changes, and
+  the command says which (`written to` or `unchanged in`), so a cron job can
+  run it often. Lines are in uid and gid order.
+- **Stale tenants.** As with `export-ldif`, a tenant with no recent good sync
+  exports its users as inactive, with a warning.
+- The Debian package's command opens the files you give it to import
+  read-only as root, then runs as `entra-ldap` and reads them through those
+  handles, so a file only root can read works as typed. It writes only where
+  `entra-ldap` can:
+  write to a folder such as `/var/lib/entra-ldap/nis`, and copy from there.
+  File names are relative to the folder you run the command from, and the
+  messages give each file's full path; a folder it can't write (such as your
+  home) gives an error saying so.
+
+On a Debian NIS master (`ypserv`), point the maps at those files in
+`/var/yp/Makefile`, then rebuild them:
+
+```
+YPPWDDIR = /var/yp/entra
+MERGE_PASSWD = true
+MERGE_GROUP = false
+```
+
+`YPPWDDIR` is where the files are copied to. `MERGE_PASSWD = true` puts the
+`shadow` hashes into the passwd maps, as NIS clients expect; once you stop
+exporting `--shadow`, set it to `false`. There is no gshadow file. Keep
+comments off these lines: make keeps the spaces before a trailing comment in
+the value. The Makefile leaves out uids and gids below `MINUID` and `MINGID`
+(1000), as the import does by default.
+
+```
+# on the gateway, as root, from cron:
+install -d -o entra-ldap -m 700 /var/lib/entra-ldap/nis
+entra-ldap export-nis --passwd /var/lib/entra-ldap/nis/passwd --group /var/lib/entra-ldap/nis/group \
+    --shadow /var/lib/entra-ldap/nis/shadow
+rsync -p /var/lib/entra-ldap/nis/{passwd,group,shadow} nis-master:/var/yp/entra/
+ssh nis-master 'make -C /var/yp'
+```
+
+The primary group of an imported account whose gid wasn't imported (such as
+`users`, 100) isn't in the group file: it is only a number on the account,
+as in LDAP, so the NIS server's own `group` must define it.
+
+## Entra app registration
+
+`packaging/entra/app-registration.json` defines the one app registration the
+Debian packages use (installed as
+`/usr/share/doc/entra-ldap/app-registration.json`):
+
+- Web redirect URI `https://ldap.contoso.com/oidc/redirect`. Put your
+  portal's host name in its place.
+- Microsoft Graph permissions: `openid` and `profile` (delegated, for
+  signing in) and `User.Read.All` (application, for the sync).
+- The app roles `LDAPgateway.admin`, for `/admin`, and `LDAPgateway.user`,
+  for everyone else you assign.
+
+Create it with the Azure CLI, signed in (`az login`) as an admin who can
+grant consent:
+
+```
+sed 's/ldap\.contoso\.com/ldap.example.org/' packaging/entra/app-registration.json > app.json
+app=$(az rest --method POST --uri https://graph.microsoft.com/v1.0/applications \
+      --headers Content-Type=application/json --body @app.json --query appId -o tsv)
+az ad sp create --id "$app"                   # the enterprise application
+az ad app permission admin-consent --id "$app"
+az ad app credential reset --id "$app" --display-name entra-ldap --years 1 \
+      --query password -o tsv                 # the client secret: answer it to entra-ldap-web
+echo "client ID: $app"
+```
+
+Then, under **Enterprise applications → LDAP gateway → Users and groups**,
+assign the `LDAPgateway.admin` role to the admins. If you turn on
+**Assignment required**, assign everyone else `LDAPgateway.user`; otherwise
+everyone in the tenant can sign in to change their own password. Check the
+role on every assignment: an app with a single role gives it to every
+assignment, so without `LDAPgateway.user` each person you add becomes an
+admin.
+
+Without the CLI, create the registration in the Entra admin center (single
+tenant, Web redirect URI as above), open its **Manifest**, and paste in the
+`appRoles` and `requiredResourceAccess` sections from the file. Then grant
+admin consent under **API permissions** and create a secret under
+**Certificates & secrets**.
+
+The secret expires (one year above): put the new one in with
+`dpkg-reconfigure entra-ldap-web` before it does.
+
+## Setup
+
+The Debian packages use one app registration (see above). For a manual
+install, either reuse it or make two:
+
+1. **Graph sync app**, one per tenant. Give it the *Application* permission
+   `User.Read.All`, grant admin consent, and create a client secret.
+2. **Portal app.** A Web platform app with redirect URI
+   `https://<portal>/oidc/redirect`, and a client secret. It needs no API
+   permissions beyond `openid profile`. Apache uses it, not the portal.
+3. Install and create the keys:
+   ```
+   pip install -r requirements.txt
+   python -m entraldap gen-key              # → ENTRALDAP_KEY (back this up!)
+   python -m entraldap hash-password        # for each bind account
+   openssl rand -hex 32                     # → ENTRALDAP_PORTAL_PROXY_SECRET
+   cp config.example.yaml config.yaml       # edit
+   ```
+4. **Apache with mod_auth_openidc** in front of the portal. See
+   [Signing in to the portal](#signing-in-to-the-portal).
+5. Give admins the `LDAPgateway.admin` app role on the portal app registration,
+   or list them under `portal.admins`.
+6. Start both services, then allocate users:
+   ```
+   python -m entraldap serve                # LDAP + sync
+   python -m entraldap portal               # self-service + /admin, behind Apache
+   python -m entraldap unallocated
+   python -m entraldap allocate --oid <oid> [--uid alice]
+   python -m entraldap map ls               # UID / GID / STATUS / PASSWORD
+   ```
+   Admin commands: `passwd --uid alice` (reset), `passwd --uid alice --unlock`,
+   `passwd --uid alice --clear`.
+
+   Without the Debian package there is no `entra-ldap` command: where this
+   document says `entra-ldap …`, run `python -m entraldap -c config.yaml …`.
+
+**Locking an account.** `lock --uid alice [--reason "left the company"]`, or
+**Lock…** on the Directory tab of `/admin`, stops an account everywhere, as
+if it were disabled in Entra: no LDAP bind, no Samba password, and the
+`inactive_shell` as its login shell. It stays published, so files keep their
+owner, and it keeps its password. The user can't undo it by setting a new
+password, as they can a lockout after failed logins. `unlock --uid alice`, or
+**Unlock**, clears both kinds of lock. Each lock and unlock is in the audit
+log, with who did it and the reason.
+
+The Directory tab also shows when each password was last set, and how: by
+the user (in the portal), by an admin, or imported from Samba.
+
+## Signing in to the portal
+
+The portal doesn't talk to Entra itself. Apache's
+[mod_auth_openidc](https://github.com/OpenIDC/mod_auth_openidc) signs people in
+with Entra, checks the ID token, and hands the request to the portal in one
+of two ways:
+
+- **mod_wsgi**, as the `entra-ldap-web` Debian package sets it up. Apache runs
+  the portal in a daemon process as the `entra-ldap` user, through
+  `entraldap/wsgi.py`, which reads `secrets.env` and `web.env` itself. The
+  portal has no port of its own.
+- **A reverse proxy** to the standalone portal (`python -m entraldap portal`,
+  which uses waitress) on `127.0.0.1:8080`, set by `portal.listen_port`.
+  [`apache-entra-ldap-portal.conf`](../apache-entra-ldap-portal.conf) is a
+  complete example.
+
+The headers below are the same either way.
+
+```
+ browser ──HTTPS──► Apache + mod_auth_openidc ──HTTP, 127.0.0.1──► portal
+                    │ signs in with Entra        X-EntraLDAP-Claims: {"tid":…,"oid":…,"iat":…,"roles":[…]}
+                    │ checks the ID token        X-EntraLDAP-Proxy-Secret: <shared secret>
+```
+
+- **Claims.** With `OIDCPassIDTokenAs payload`, Apache has the ID token's
+  claims as JSON and passes them in `X-EntraLDAP-Claims`. The portal uses
+  `tid` and `oid` to find the account, `name` to greet the user, `roles` for
+  the admin page and `iat` as the time of sign-in. A `tid` that isn't one of
+  `tenants` is refused.
+- **Proxy secret.** Apache also sends `X-EntraLDAP-Proxy-Secret`, which the
+  portal compares with `ENTRALDAP_PORTAL_PROXY_SECRET`. A request without it
+  gets 403. Behind a reverse proxy, this stops a local user from connecting
+  to port 8080 directly and sending made-up claims. Apache first removes both headers from what the
+  browser sent.
+- **Signing in again.** A password change needs a sign-in from the last 10
+  minutes (`reauth_max_age_seconds`), and the admin page one from the last
+  hour. When it's older, the portal sends the browser to mod_auth_openidc's
+  sign-out (`/oidc/redirect?logout=…`), which ends Apache's session and comes
+  back, so Apache signs the user in again. Because `iat` stands for the time
+  of sign-in, don't let mod_auth_openidc refresh ID tokens in the background.
+- **Sign out** works the same way, through mod_auth_openidc.
+- **More than one tenant.** The example is for one tenant. For several, set up
+  mod_auth_openidc's multi-provider discovery (`OIDCMetadataDir`) or use the
+  `organizations` endpoint and limit issuers there; the portal still accepts
+  only the tenants in `config.yaml`.
+
+## Samba file server
+
+```ini
+[global]
+  netbios name = FILESRV          # must equal samba.domain in config.yaml
+  workgroup = CONTOSO
+  server role = standalone server
+  passdb backend = ldapsam:ldaps://ldap.contoso.com
+  ldap suffix = dc=contoso,dc=com
+  ldap user suffix = ou=people
+  ldap group suffix = ou=groups
+  ldap admin dn = cn=samba,dc=contoso,dc=com
+  ldap passwd sync = no
+```
+Then run `smbpasswd -w <samba bind password>` once on that server.
+
+Samba also has to resolve `alice` as a Unix user. Point SSSD at the same LDAP
+with the `reader` account:
+
+```ini
+[domain/entra]
+id_provider = ldap
+ldap_uri = ldaps://ldap.contoso.com
+ldap_search_base = dc=contoso,dc=com
+ldap_default_bind_dn = cn=sssd,dc=contoso,dc=com
+ldap_default_authtok = <password>
+ldap_schema = rfc2307
+# optional: auth_provider = ldap   → Linux logins use the portal password via user binds
+```
+
+## Upgrading from 1.1
+
+The database layout changed in 1.2 (one table of accounts, with passwords by
+username), and 1.2 refuses a 1.1 database instead of guessing. Move it aside
+and build it again:
+
+```
+systemctl stop entra-ldap
+mv /var/lib/entra-ldap/entraldap.db /var/lib/entra-ldap/entraldap.db.1.1
+systemctl start entra-ldap        # a new, empty database
+entra-ldap sync
+entra-ldap import-passwd --passwd passwd.txt --group group.txt
+entra-ldap match --apply          # then link or allocate the rest on /admin
+entra-ldap import-smbpasswd --file smbpasswd.txt
+```
+
+Keep in mind:
+- **Domain SID.** A new database makes a new Samba domain SID unless
+  `samba.domain_sid` is set in the configuration: copy it from the old one
+  first (`sqlite3 /var/lib/entra-ldap/entraldap.db.1.1 "SELECT value FROM meta WHERE key='domain_sid'"`).
+- **Allocated numbers.** Accounts allocated for Entra users get the lowest
+  free number again, which may differ from before: allocate them in the same
+  order, or pin each with `map add --uid-number`.
+- **Passwords set in the portal** are gone: users set them again.
+
+## Security notes
+
+- **NT hashes are password-equivalent.** That is how NTLM works, not something
+  this server adds. They are Fernet-encrypted in SQLite under `ENTRALDAP_KEY`
+  and sent only to the `samba` role. Always serve LDAPS in production.
+  Restrict the `samba` bind account to the file server.
+- The portal requires a sign-in no older than 10 minutes to change a password.
+  Apache's mod_auth_openidc checks the ID token's signature, issuer, audience
+  and nonce, and uses PKCE. The portal trusts its claims only with the proxy
+  secret, uses CSRF tokens, and limits each user to 5 password changes per
+  hour. Every login, password change and lockout is written to the `audit`
+  table.
+- Keep the portal on `127.0.0.1`. Anyone who learns the proxy secret can act
+  as any user on the portal, so keep it, like the client secret, in files only
+  root and the service can read.
+- Deleting or disabling a user in Entra makes their account inactive at the
+  next sync. That blocks LDAP binds, Samba and interactive logins, but their
+  entry stays published.
+- Every allocation, mapping change, password change and lockout is written to
+  the `audit` table.
+- **Crypt hashes in NIS can be cracked offline.** NIS hands its passwd maps
+  (with `MERGE_PASSWD`, the hashes too) to any client that asks, which is why
+  the move from NIS should end. The gateway stores them encrypted, never
+  publishes them over LDAP, writes `--shadow` readable by its owner only, and
+  gives inactive and locked accounts `!`. `shadow.enabled: false` and
+  `purge-shadow --yes` end it.
+
+## Tests
+
+`python tests/test_e2e.py` runs:
+
+- a fake Entra endpoint (Graph paging)
+- the LDAP server, read with `ldap3`
+- the portal flow, with the headers Apache would send (Apache itself isn't run)
+- role and attribute access checks
+- a real `smbd` with the `ldapsam` backend, logging in with `smbclient` using
+  the password set in the portal
+
+The Samba part needs root and `smbd`, and is skipped otherwise.
+
+`python3 tests/test_ldap_libldap.py` checks the LDAP server, over plain LDAP
+and LDAPS, against OpenLDAP's client library (what SSSD uses): binds, nested
+filters, scopes, limits, paged results, compare, Samba's lockout writes, the
+writes it refuses, and bytes that aren't LDAP.
+
+The GitHub workflow `.github/workflows/packages.yml` builds both packages on
+Debian trixie for every push and pull request, installs the gateway package
+with apt, and runs both tests. The packages are kept as the run's
+`debian-packages` artifact; pushing a tag `v*` also attaches them to a GitHub
+release (the version comes from the tag: `v0.1.0` builds `0.1.0`).

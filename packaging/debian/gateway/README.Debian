@@ -38,7 +38,7 @@ application permission User.Read.All with admin consent, and a client
 secret. Give admins the LDAPgateway.admin app role.
 
 app-registration.json, in this folder, defines that registration. Put your
-host name in it and create the app with the Azure CLI (see README.md,
+host name in it and create the app with the Azure CLI (see technical.md,
 "Entra app registration"):
 
   sed 's/ldap\.contoso\.com/ldap.example.org/' \
@@ -79,5 +79,5 @@ the portal on 127.0.0.1:8080 for use behind another web server. entra-ldap-web
 doesn't use it and turns it off.
 
 The admin command runs "python3 -m entraldap" with this host's config and
-secrets, as the entra-ldap user; see /usr/share/doc/entra-ldap/README.md
+secrets, as the entra-ldap user; see /usr/share/doc/entra-ldap/technical.md.gz
 for every subcommand.

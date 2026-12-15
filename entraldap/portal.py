@@ -77,6 +77,10 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 PASSWORD_VIA = {"portal": "by the user", "admin": "by an admin", "pdbedit-import": "imported from Samba",
                 "shadow-import": "Unix password, learned at login"}
 
+# How the POSIX password (pw_hash) was set: passwords.posix_via.
+POSIX_VIA = {"portal": "by the user", "admin": "by an admin", "shadow-import": "Unix password, learned at login",
+             "pdbedit-import": "the Samba password, learned at login"}
+
 # The admin page's tabs used to be ?tab=imported|unallocated|allocated: keep old links working.
 OLD_TAB_KEYS = {"imported": "link", "unallocated": "setup", "allocated": "directory"}
 
@@ -246,9 +250,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         {% if not a.imported %}<br><span class="muted small" title="last seen in Entra">seen {{ a.last_seen_fmt }}</span>{% endif %}</td>
       <td>{% if a.nt_hash_enc %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>{% else %}<span class="muted">not set</span>{% endif %}</td>
       <td class="posix">{% if a.posix_locked %}<span class="pill locked">locked</span>{% if a.posix_locked_all %}<br><span class="muted small">all POSIX passwords</span>{% endif %}<br>{% endif %}
-        {% if a.pw_hash %}{{ a.pw_set_fmt }}<br><span class="muted small">{{ a.pw_via }}</span>
+        {% if a.pw_hash %}{{ a.posix_set_fmt or '' }}<br><span class="muted small">{{ a.posix_via_text }}</span>
+        {% elif a.unix_hash_enc and shadow_on %}<span class="muted small">from /etc/shadow, until first login</span>
         {% elif a.nt_hash_enc %}<span class="muted small">the Samba password, until first login</span>
-        {% elif a.unix_hash_enc %}<span class="muted small">Unix password, until first login</span>
         {% else %}<span class="muted">not set</span>{% endif %}
         {% if a.unix_hash_enc %}<br><span class="pill nis" title="crypt hash for NIS, {{ a.unix_via }}">NIS hash</span>{% endif %}
         {% if not a.posix_locked_all %}<form method="post" action="{{ url_for('admin_posix_lock') }}" class="posix-toggle">
@@ -459,6 +463,11 @@ def create_app(cfg, store=None, vlt=None):
             a["pw_set_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(a["pwd_last_set"])) \
                 if has_pw and a.get("pwd_last_set") else None
             a["pw_via"] = PASSWORD_VIA.get(a.get("changed_via"), a.get("changed_via") or "")
+            # The POSIX password's own date and source (older rows have none: the Samba one's).
+            posix_when, posix_via = a.get("posix_set") or a.get("pwd_last_set"), a.get("posix_via") or a.get("changed_via")
+            a["posix_set_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(posix_when)) \
+                if a.get("pw_hash") and posix_when else None
+            a["posix_via_text"] = POSIX_VIA.get(posix_via, posix_via or "")
             a["unix_via"] = {"shadow": "imported from /etc/shadow"}.get(a.get("unix_source"),
                                                                        PASSWORD_VIA.get(a.get("unix_source"), ""))
             a["locked_fmt"] = time.strftime("locked %Y-%m-%d %H:%M", time.localtime(a["locked_at"])) \
@@ -492,6 +501,7 @@ def create_app(cfg, store=None, vlt=None):
         return render_template_string(ADMIN_PAGE, accounts=accounts, unallocated=unalloc, imported=imported,
                                       groups=groups, account_names={a["uid"] for a in accounts},
                                       posix_locked_all=store.posix_passwords_locked(),
+                                      shadow_on=cfg["shadow"]["enabled"],
                                       tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,
                                       id_lo=cfg["posix"]["id_range"][0], csrf=session["csrf"], **kw)
 

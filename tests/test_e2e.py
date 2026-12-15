@@ -813,7 +813,25 @@ carol:garbage$$:19000::::::
         row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
         assert "NIS hash" in row("jsmith") and "learned at login" in row("jsmith"), row("jsmith")
-        assert "Unix password, until first login" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
+        assert "from /etc/shadow, until first login" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
+        # An account with both a Samba hash and a shadow hash: the shadow one is its POSIX
+        # password, so only it logs in to Linux; Samba keeps its own.
+        cli("import-smbpasswd", "--file", dump)  # olduser: Samba hash 'Contractor-Pw-1', no POSIX password yet
+        cli("local", "--uid", "olduser")
+        assert wait_for(lambda: (lambda e: e and e.loginShell.value == "/bin/bash")(entry("olduser")))
+        allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
+        assert "from /etc/shadow, until first login" in row("olduser"), row("olduser")
+        assert not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind(), "not the Samba one"
+        assert Connection(srv, f"uid=olduser,ou=people,{base}", "old-pw").bind()
+        assert samba_view("olduser").sambaNTPassword.value == nt_hash("Contractor-Pw-1"), "Samba keeps its own"
+        allocated = wait_for(lambda: (lambda p: p if "learned at login" in p.split("<tr><td>olduser</td>")[1]
+                                      .split("</tr>")[0] else None)(
+            admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]))
+        olduser_row = row("olduser")
+        assert "2019-04-15" not in olduser_row and time.strftime("%Y-%m-%d", time.localtime(18000 * 86400)) \
+            in olduser_row and "Unix password, learned at login" in olduser_row, olduser_row
+        assert "imported from Samba" in olduser_row, "the Samba column keeps its own source"
+        cli("local", "--uid", "olduser", "--off")
         # export-nis --shadow: the hashes of active accounts, "!" for inactive ones.
         sh_file, pw_file = os.path.join(tmp, "nis-shadow"), os.path.join(tmp, "nis-passwd-x")
         run_cli_err(cfg_path, env, "export-nis", "--passwd", pw_file, "--shadow", sh_file)

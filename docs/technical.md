@@ -549,9 +549,15 @@ log, with who did it and the reason.
 passwords in their own columns: the **Samba password** (the NT hash file
 shares check) and the **POSIX password** (what Linux password logins, LDAP
 binds through SSSD, and NIS check), with when each was set and how. Both are
-set together, in the portal or by an admin. An account imported with only a
-Samba or `/etc/shadow` hash shows "until first login": the first LDAP login
-with that password makes it the POSIX password too.
+set together, in the portal or by an admin. Each column shows its own date
+and source. Until an imported account's first Linux login, its POSIX
+password is its `/etc/shadow` hash, if it has one ("from /etc/shadow, until
+first login"): only that password logs in to Linux, and Samba keeps its own.
+With no shadow hash, the Samba password stands in ("the Samba password,
+until first login"). The first LDAP login checks the typed password against
+that hash and, as it now has the password, stores the gateway's own hash of
+it: the column then shows "learned at login", with the shadow (or Samba)
+date.
 
 **Locking POSIX passwords.** To stop Linux and NIS password logins while
 file shares keep working, lock the POSIX password:

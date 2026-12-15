@@ -72,7 +72,9 @@ CREATE TABLE IF NOT EXISTS passwords (
     nt_hash_enc   TEXT NOT NULL,      -- Fernet-encrypted sambaNTPassword
     pw_hash       TEXT NOT NULL,      -- pbkdf2 for LDAP simple bind
     pwd_last_set  INTEGER NOT NULL,
-    changed_via   TEXT NOT NULL       -- portal, admin, pdbedit-import, shadow-import
+    changed_via   TEXT NOT NULL,      -- portal, admin, pdbedit-import, shadow-import
+    posix_set     INTEGER,            -- when pw_hash was set (NULL while it is ''), and how:
+    posix_via     TEXT                -- portal, admin, shadow-import, pdbedit-import (learned at login)
 );
 -- Attributes Samba itself maintains (bad-password counters, lockout, logon times).
 CREATE TABLE IF NOT EXISTS samba_attrs (
@@ -117,6 +119,8 @@ MIGRATIONS = [
     ("unix_hashes", "aging", "TEXT NOT NULL DEFAULT ''"),   # shadow fields 4-9, as imported
     ("unix_hashes", "lastchg_raw", "TEXT"),                 # shadow field 3 as imported; NULL once replaced
     ("accounts", "posix_pw_locked", "INTEGER NOT NULL DEFAULT 0"),  # no Linux/NIS password logins
+    ("passwords", "posix_set", "INTEGER"),                  # when pw_hash (the POSIX password) was set
+    ("passwords", "posix_via", "TEXT"),                     # ... and how
 ]
 
 # Passwords that belong to the account itself, not to whoever it is linked to:
@@ -442,7 +446,7 @@ class Store:
                        coalesce(e.given_name, a.last_given_name) AS given_name,
                        coalesce(e.surname, a.last_surname) AS surname,
                        coalesce(e.mail, a.last_mail) AS mail,
-                       p.nt_hash_enc, p.pw_hash, p.pwd_last_set, p.changed_via,
+                       p.nt_hash_enc, p.pw_hash, p.pwd_last_set, p.changed_via, p.posix_set, p.posix_via,
                        u.hash_enc AS unix_hash_enc, u.last_change AS unix_last_change, u.source AS unix_source,
                        u.aging AS unix_aging, u.lastchg_raw AS unix_lastchg_raw,
                        (SELECT json_group_object(attr, value) FROM samba_attrs s
@@ -599,7 +603,8 @@ class Store:
                     rep["skipped"].append((name, f"already has a password set via {cur['changed_via']}"))
                     continue
                 if not dry_run:
-                    c.execute("INSERT OR REPLACE INTO passwords VALUES (?,?,?,?,?)",
+                    c.execute("""INSERT OR REPLACE INTO passwords (uid, nt_hash_enc, pw_hash, pwd_last_set,
+                                   changed_via) VALUES (?,?,?,?,?)""",
                               (name, seal(e["nt_hash"]), "", e["pwd_last_set"] or int(now), "pdbedit-import"))
                     self._audit(c, acct["tid"], acct["oid"], name, "password_imported", source, None)
                 held = acct["tid"] is None and not acct["local"]
@@ -671,10 +676,13 @@ class Store:
         """After a login checked against an imported hash: keep the password as the
         gateway's own. Adds the PBKDF2 hash, and the NT hash if there is none yet."""
         with self._conn() as c:
-            n = c.execute("""INSERT INTO passwords VALUES (?,?,?,?,?)
-                             ON CONFLICT(uid) DO UPDATE SET pw_hash=excluded.pw_hash
+            when = int(pwd_last_set or time.time())
+            n = c.execute("""INSERT INTO passwords (uid, nt_hash_enc, pw_hash, pwd_last_set, changed_via,
+                               posix_set, posix_via) VALUES (?,?,?,?,?,?,?)
+                             ON CONFLICT(uid) DO UPDATE SET pw_hash=excluded.pw_hash,
+                               posix_set=excluded.posix_set, posix_via=excluded.posix_via
                              WHERE passwords.pw_hash=''""",
-                          (uid, nt_hash_enc, pw_hash, int(pwd_last_set or time.time()), via)).rowcount
+                          (uid, nt_hash_enc, pw_hash, when, via, when, via)).rowcount
             if n:
                 a = self._account(c, uid)
                 self._audit(c, a["tid"], a["oid"], uid, "password_learned", "ldap-bind", via)
@@ -683,8 +691,8 @@ class Store:
     def set_bind_hash_if_empty(self, uid, pw_hash):
         """After an NT-hash-verified bind, add a PBKDF2 hash (transparent upgrade)."""
         with self._conn() as c:
-            n = c.execute("UPDATE passwords SET pw_hash=? WHERE uid=? AND pw_hash=''",
-                          (pw_hash, uid)).rowcount
+            n = c.execute("""UPDATE passwords SET pw_hash=?, posix_set=pwd_last_set, posix_via=changed_via
+                             WHERE uid=? AND pw_hash=''""", (pw_hash, uid)).rowcount
             if n:
                 self._bump(c)
 
@@ -970,8 +978,10 @@ class Store:
                           (uid, unix_hash_enc, int(time.time()), via))
             else:
                 c.execute("DELETE FROM unix_hashes WHERE uid=?", (uid,))
-            c.execute("INSERT OR REPLACE INTO passwords VALUES (?,?,?,?,?)",
-                      (uid, nt_hash_enc, pw_hash, int(time.time()), via))
+            now = int(time.time())
+            c.execute("""INSERT OR REPLACE INTO passwords (uid, nt_hash_enc, pw_hash, pwd_last_set, changed_via,
+                           posix_set, posix_via) VALUES (?,?,?,?,?,?,?)""",
+                      (uid, nt_hash_enc, pw_hash, now, via, now if pw_hash else None, via if pw_hash else None))
             # A fresh password clears Samba lockout state.
             c.execute("DELETE FROM samba_attrs WHERE uid=? AND attr IN "
                       "('sambaBadPasswordCount','sambaBadPasswordTime','locked')", (uid,))

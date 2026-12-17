@@ -503,7 +503,7 @@ def test_end_to_end():
 
         a = wait_for(lambda: entry("alice"))
         assert int(a.uidNumber.value) == 1001 and int(a.gidNumber.value) == 1001
-        assert a.gecos.value == f"Alice Angstrom PhD,,,,tid={TID} oid={ALICE}"
+        assert a.gecos.value == f"Alice Angstrom PhD,,,,tid={TID} oid={ALICE} upn=alice@contoso.com"
         assert a.loginShell.value == "/bin/bash" and a.sambaAcctFlags.value.startswith("[DUX")  # no password yet
         c = reader()
         c.search(f"ou=groups,{base}", "(cn=alice)", attributes=["gidNumber", "sambaSID"])
@@ -516,14 +516,15 @@ def test_end_to_end():
         assert "not in Entra" in cr.description.value
         c.search(f"ou=groups,{base}", "(cn=carol)")
         assert not c.entries, "adopted user joining an existing group gets no private group"
-        c.search(base, f"(gecos=*tid={TID} oid={ALICE})", attributes=["uid"])
+        c.search(base, f"(gecos=*tid={TID} oid={ALICE} *)", attributes=["uid"])
         assert [e.uid.value for e in c.entries] == ["alice"]
 
         # --- Linked imported users keep numbers/home/shell, become active ---
         j = entry("jsmith")
         assert (int(j.uidNumber.value), int(j.gidNumber.value)) == (1000, 1000)
         assert j.homeDirectory.value == "/home/jsmith" and j.loginShell.value == "/bin/zsh"
-        assert j.gecos.value == f"John Smith,,,,tid={TID} oid={JOHN}" and "description" not in j
+        assert j.gecos.value == f"John Smith,,,,tid={TID} oid={JOHN} upn=john.smith@contoso.com" \
+            and "description" not in j
         # The Entra sign-in name (UPN), for Samba's username map: its own attribute, not mail.
         assert j.userPrincipalName.value == "john.smith@contoso.com"
         c = reader()
@@ -531,7 +532,8 @@ def test_end_to_end():
         assert [e.uid.value for e in c.entries] == ["jsmith"], "found whatever the case"
         m_ = entry("mlee")
         assert int(m_.gidNumber.value) == 100 and m_.loginShell.value == "/bin/bash"
-        assert m_.gecos.value == f"Mary Lee,Room 4,,,tid={TID} oid={MARY}", "imported room kept, Entra IDs in other"
+        assert m_.gecos.value == f"Mary Lee,Room 4,,,tid={TID} oid={MARY} upn=mary.lee@contoso.com", \
+            "imported room kept, Entra IDs in other"
         c.search(f"ou=groups,{base}", "(objectClass=posixGroup)", attributes=["cn", "gidNumber", "memberUid"])
         grp = {e.cn.value: e for e in c.entries}
         assert int(grp["jsmith"].gidNumber.value) == 1000 and int(grp["olduser"].gidNumber.value) == 1010

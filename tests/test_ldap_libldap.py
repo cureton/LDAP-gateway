@@ -389,7 +389,7 @@ def check(uri, port):
     a = r[f"uid=alice,{PEOPLE}"]
     assert rc == 0 and a["uidNumber"] == ["1001"] and a["gidNumber"] == ["1001"], r
     assert a["homeDirectory"] == ["/home/alice"] and a["loginShell"] == ["/bin/bash"]
-    assert a["gecos"] == [f"Alice Angstrom,,,,tid={TID} oid={ALICE}"], a["gecos"]
+    assert a["gecos"] == [f"Alice Angstrom,,,,tid={TID} oid={ALICE} upn=alice@contoso.com"], a["gecos"]
     assert "sambaNTPassword" not in a, "the reader must never see NT hashes"
     rc, r = c.search(BASE, 2, "(&(memberUid=alice)(objectClass=posixGroup)(cn=*)(&(gidNumber=*)(!(gidNumber=0))))",
                      ["cn", "gidNumber"])

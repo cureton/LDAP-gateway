@@ -18,7 +18,7 @@ DEFAULTS = {
               "user_private_groups": True,
               "home_template": "/home/{uid}", "default_shell": "/bin/bash",
               # GECOS is comma-separated; tid and oid become sub-fields 2 and 3.
-              "gecos_template": "{displayName},{room},{work_phone},{home_phone},tid={tid} oid={oid}"},
+              "gecos_template": "{displayName},{room},{work_phone},{home_phone},tid={tid} oid={oid} upn={upn}"},
     "samba": {"enabled": True, "domain": "WORKGROUP", "domain_sid": None,
               "algorithmic_rid_base": 1000,
               # Domain policy published on the sambaDomain entry.

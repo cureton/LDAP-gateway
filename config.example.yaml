@@ -23,7 +23,7 @@ posix:
   # GECOS subfields: full name, room, work phone, home phone, other. Room and
   # phones come from the original /etc/passwd GECOS of an imported account.
   # Fields available: {displayName} {room} {work_phone} {home_phone} {tid} {oid} {upn} {uid}
-  gecos_template: "{displayName},{room},{work_phone},{home_phone},tid={tid} oid={oid}"
+  gecos_template: "{displayName},{room},{work_phone},{home_phone},tid={tid} oid={oid} upn={upn}"
 
 samba:
   enabled: true

@@ -9,7 +9,7 @@ It is made of three parts:
 
 - **LDAP server.** Publishes `posixAccount` and `sambaSamAccount` entries.
   Each entry's Entra identity is written into the "other" subfield of
-  `gecos`, as `tid=… oid=…`.
+  `gecos`, as `tid=… oid=… upn=…`.
 - **Password store.** Holds the NT hash Samba needs, encrypted at rest, plus a
   salted PBKDF2 hash for LDAP simple binds.
 - **Self-service portal.** Users sign in with their Entra account, through
@@ -81,7 +81,8 @@ a second, new UID by mistake.
 **What linking does**
 
 - The account keeps its uid, gid, home and shell.
-- Its GECOS switches to `Name,tid,oid`.
+- Its GECOS switches to `Name,room,work phone,home phone,tid=… oid=… upn=…`,
+  keeping the imported room and phone numbers.
 - It becomes active.
 - It does not get a second private group: the imported group stays.
 
@@ -338,7 +339,7 @@ enforces the password policy.
 dn: uid=alice,ou=people,dc=contoso,dc=com
 objectClass: inetOrgPerson, posixAccount, sambaSamAccount
 uid: alice                       uidNumber: 1001           gidNumber: 1001
-gecos: Alice Angstrom,,,,tid=11111111-2222-3333-4444-555555555555 oid=aaaaaaaa-0000-0000-0000-000000000001
+gecos: Alice Angstrom,,,,tid=11111111-2222-3333-4444-555555555555 oid=aaaaaaaa-0000-0000-0000-000000000001 upn=alice@contoso.com
 mail: alice@contoso.com          userPrincipalName: alice@contoso.com   (linked accounts)
 sambaSID: S-1-5-21-…-3002        sambaPrimaryGroupSID: S-1-5-21-…-3003
 sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
@@ -417,7 +418,7 @@ entra-ldap export-nis --passwd ... --group ... --shadow /var/lib/entra-ldap/nis/
 ```
 
 ```
-jsmith:*:1000:1000:John Smith,<tid>,<oid>:/home/jsmith:/bin/zsh
+jsmith:*:1000:1000:John Smith,,,,tid=<tid> oid=<oid> upn=john.smith@contoso.com:/home/jsmith:/bin/zsh
 olduser:*:1010:1010:Old Contractor,,,:/home/olduser:/usr/sbin/nologin
 devs:*:1500:jsmith,mlee
 ```

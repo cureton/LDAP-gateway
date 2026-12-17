@@ -11,6 +11,7 @@ and search semantics are in directory.py.
 """
 import asyncio
 import logging
+import re
 import ssl
 import unicodedata
 
@@ -43,6 +44,10 @@ MESSAGE_TIMEOUT = 60     # seconds to receive the rest of a message once begun
 # --------------------------------------------------------------------------- #
 # Entry construction
 # --------------------------------------------------------------------------- #
+# A key=value token of the GECOS template whose value came out empty.
+EMPTY_KEY = re.compile(r" ?\b[a-z_]+=(?=\s|$)")
+
+
 def gecos_safe(text):
     """GECOS is IA5String and comma/colon delimited: fold to ASCII, drop delimiters."""
     text = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode()
@@ -87,6 +92,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
                 displayName=gecos_safe(display), tid=r["tid"], oid=r["oid"],
                 upn=gecos_safe(r["upn"]), uid=uid,
                 room=gecos_safe(old[0]), work_phone=gecos_safe(old[1]), home_phone=gecos_safe(old[2]))
+            gecos = EMPTY_KEY.sub("", gecos)  # e.g. no " upn=" when Entra has no UPN for it
         else:  # no Entra identity (imported): keep the original /etc/passwd GECOS
             gecos = (r.get("legacy_gecos") or uid).replace(":", "")
         attrs = {

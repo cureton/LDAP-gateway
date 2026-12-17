@@ -17,7 +17,11 @@ DEFAULTS = {
               "inactive_shell": "/usr/sbin/nologin",
               "user_private_groups": True,
               "home_template": "/home/{uid}", "default_shell": "/bin/bash",
-              # GECOS is comma-separated; tid and oid become sub-fields 2 and 3.
+              # GECOS sub-fields: full name, room, work phone, home phone, other. The
+              # Entra identity goes in other (the fifth) as tid=... oid=... upn=...; room
+              # and phones come from an imported account's original GECOS. A key whose
+              # value is empty is left out. Fields: {displayName} {room} {work_phone}
+              # {home_phone} {tid} {oid} {upn} {uid}
               "gecos_template": "{displayName},{room},{work_phone},{home_phone},tid={tid} oid={oid} upn={upn}"},
     "samba": {"enabled": True, "domain": "WORKGROUP", "domain_sid": None,
               "algorithmic_rid_base": 1000,
@@ -32,8 +36,9 @@ DEFAULTS = {
     "secrets": {"key_env": "ENTRALDAP_KEY"},
     # crypt(3) hashes imported from /etc/shadow, for the move from NIS. While
     # enabled they are exported to NIS (export-nis --shadow), LDAP logins
-    # accept them (and keep the password as the gateway's own), and a password
-    # set in the portal or by an admin gets a fresh one. false ends all of it.
+    # check them (an imported hash is the account's POSIX password until one is
+    # set), and a password set in the portal or by an admin gets a fresh one.
+    # false ends all of it.
     "shadow": {"enabled": True,
                "hash_method": "sha512",   # for new hashes: sha512 ($6$) or yescrypt ($y$)
                "all_users": False},       # true: also for accounts that never had one

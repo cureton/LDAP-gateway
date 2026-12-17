@@ -43,8 +43,7 @@ DEFAULTS = {
                "hash_method": "sha512",   # for new hashes: sha512 ($6$) or yescrypt ($y$)
                "all_users": False},       # true: also for accounts that never had one
     "access": {"allow_anonymous": False, "bind_accounts": [], "allow_user_binds": True},
-    "portal": {"listen_host": "127.0.0.1", "listen_port": 8080,
-               "public_url": "http://localhost:8080",
+    "portal": {"public_url": "https://localhost",
                # Apache's mod_auth_openidc signs users in. It sends this secret with
                # every request, so only Apache can say who is signed in.
                "proxy_secret_env": "ENTRALDAP_PORTAL_PROXY_SECRET",

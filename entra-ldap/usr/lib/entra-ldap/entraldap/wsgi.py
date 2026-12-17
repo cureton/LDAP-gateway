@@ -1,10 +1,9 @@
 """The password portal as a WSGI application, for Apache's mod_wsgi.
 
 entra-ldap-web runs the portal inside Apache, in a mod_wsgi daemon process
-that runs as the entra-ldap user, so it needs no port of its own. The
-standalone service (`entraldap portal`, which uses waitress) got its secrets
-from systemd's EnvironmentFile=. Here nothing loads them, so make_application()
-reads the same files itself before it builds the app.
+that runs as the entra-ldap user, so it needs no port of its own. Nothing
+loads the secrets into its environment, so make_application() reads the
+files itself before it builds the app.
 """
 import logging
 import os

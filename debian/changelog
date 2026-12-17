@@ -1,3 +1,11 @@
+entra-ldap (1.8.0) unstable; urgency=medium
+
+  * The standalone portal command (entra-ldap portal) is gone, and with it
+    waitress, the portal.listen_host and listen_port settings and the
+    example reverse-proxy Apache site: Apache runs the portal through mod_wsgi.
+
+ -- David Cureton <david.cureton@dcureton.com>  Thu, 17 Dec 2026 16:25:53 +1100
+
 entra-ldap (1.7.0) unstable; urgency=medium
 
   * entra-ldap-nis is now called entra-ldap-nis-sync; its settings move from

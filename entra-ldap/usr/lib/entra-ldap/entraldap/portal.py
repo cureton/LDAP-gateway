@@ -1,8 +1,8 @@
 """Self-service password portal.
 
 Apache's mod_auth_openidc signs users in with Entra and passes the ID token's
-claims on (see proxyauth.py and apache-entra-ldap-portal.conf).
-The tid/oid claims identify the mapping. A password can be set only if that mapping is
+claims on (see proxyauth.py); Apache runs the portal through mod_wsgi
+(wsgi.py). The tid/oid claims identify the mapping. A password can be set only if that mapping is
 currently publishable (exists in Entra, enabled, fresh sync).
 """
 import ipaddress
@@ -787,14 +787,3 @@ def create_app(cfg, store=None, vlt=None):
 
     return app
 
-
-def serve_portal(cfg):
-    app = create_app(cfg)
-    host, port = cfg["portal"]["listen_host"], cfg["portal"]["listen_port"]
-    try:
-        from waitress import serve
-        log.info("portal listening on http://%s:%s (put a TLS reverse proxy in front)", host, port)
-        serve(app, host=host, port=port, trusted_proxy="127.0.0.1", trusted_proxy_headers="x-forwarded-for")
-    except ImportError:
-        log.warning("waitress not installed; using Flask's development server")
-        app.run(host=host, port=port)

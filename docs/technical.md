@@ -354,7 +354,7 @@ of the same name, laid out as they are installed:
 
 | Folder                  | What it holds                                                          |
 |-------------------------|------------------------------------------------------------------------|
-| `entra-ldap/`           | `etc/entra-ldap/config.yaml`, `usr/sbin/entra-ldap`, the Python code in `usr/lib/entra-ldap/entraldap/`, and `usr/share/doc/entra-ldap/` (`config.example.yaml`, `app-registration.json`, an example Apache site for running the portal without `entra-ldap-web`) |
+| `entra-ldap/`           | `etc/entra-ldap/config.yaml`, `usr/sbin/entra-ldap`, the Python code in `usr/lib/entra-ldap/entraldap/`, and `usr/share/doc/entra-ldap/` (`config.example.yaml`, `app-registration.json`) |
 | `entra-ldap-web/`       | `usr/share/entra-ldap-web/portal.wsgi`                                 |
 | `entra-ldap-nis-sync/`  | `usr/sbin/entra-ldap-nis-sync`                                         |
 | `debian/`               | `control`, `rules`, `changelog`, the `*.install` lists, the systemd units (`entra-ldap.service`, `entra-ldap-nis-sync.service` and `.timer`), `entra-ldap-nis-sync.default`, the maintainer scripts and the debconf questions |
@@ -577,14 +577,16 @@ install, either reuse it or make two:
    openssl rand -hex 32                     # → ENTRALDAP_PORTAL_PROXY_SECRET
    cp entra-ldap/usr/share/doc/entra-ldap/config.example.yaml config.yaml   # edit
    ```
-4. **Apache with mod_auth_openidc** in front of the portal. See
+4. **Apache with mod_auth_openidc and mod_wsgi**, running the portal from
+   `entraldap/wsgi.py`, which reads `/etc/entra-ldap/config.yaml`,
+   `secrets.env` and `web.env`. The site `debian/entra-ldap-web.postinst`
+   writes is the template. See
    [Signing in to the portal](#signing-in-to-the-portal).
 5. Give admins the `LDAPgateway.admin` app role on the portal app registration,
    or list them under `portal.admins`.
-6. Start both services, then allocate users:
+6. Start the LDAP service, then allocate users:
    ```
    python -m entraldap serve                # LDAP + sync
-   python -m entraldap portal               # self-service + /admin, behind Apache
    python -m entraldap unallocated
    python -m entraldap allocate --oid <oid> [--uid alice]
    python -m entraldap map ls               # UID / GID / STATUS / PASSWORD
@@ -635,22 +637,14 @@ says when Linux password logins are off. Every change is in the audit log.
 
 The portal doesn't talk to Entra itself. Apache's
 [mod_auth_openidc](https://github.com/OpenIDC/mod_auth_openidc) signs people in
-with Entra, checks the ID token, and hands the request to the portal in one
-of two ways:
-
-- **mod_wsgi**, as the `entra-ldap-web` Debian package sets it up. Apache runs
-  the portal in a daemon process as the `entra-ldap` user, through
-  `entraldap/wsgi.py`, which reads `secrets.env` and `web.env` itself. The
-  portal has no port of its own.
-- **A reverse proxy** to the standalone portal (`python -m entraldap portal`,
-  which uses waitress) on `127.0.0.1:8080`, set by `portal.listen_port`.
-  [`apache-entra-ldap-portal.conf`](../entra-ldap/usr/share/doc/entra-ldap/apache-entra-ldap-portal.conf) is a
-  complete example.
-
-The headers below are the same either way.
+with Entra, checks the ID token, and hands the request to the portal, which
+Apache runs through mod_wsgi, as the `entra-ldap-web` Debian package sets it
+up: in a daemon process as the `entra-ldap` user, through
+`entraldap/wsgi.py`, which reads `secrets.env` and `web.env` itself. The
+portal has no port of its own.
 
 ```
- browser ──HTTPS──► Apache + mod_auth_openidc ──mod_wsgi (or HTTP, 127.0.0.1)──► portal
+ browser ──HTTPS──► Apache + mod_auth_openidc ──mod_wsgi──► portal
                     │ signs in with Entra        X-EntraLDAP-Claims: {"tid":…,"oid":…,"iat":…,"roles":[…]}
                     │ checks the ID token        X-EntraLDAP-Proxy-Secret: <shared secret>
 ```
@@ -662,10 +656,7 @@ The headers below are the same either way.
   `tenants` is refused.
 - **Proxy secret.** Apache also sends `X-EntraLDAP-Proxy-Secret`, which the
   portal compares with `ENTRALDAP_PORTAL_PROXY_SECRET`. A request without it
-  gets 403. Under mod_wsgi the portal has no port, so this is a second
-  check; behind a reverse proxy, keep the portal on `127.0.0.1`, where it
-  stops a local user from connecting to port 8080 directly and sending
-  made-up claims. Apache first removes both headers from what the browser
+  gets 403. The portal has no port, so this is a second check. Apache first removes both headers from what the browser
   sent. The secret, like the OIDC client secret, is in files only root and
   `entra-ldap` can read: `/etc/apache2/entra-ldap-web-secrets.conf` (root
   only), and `/etc/entra-ldap/web.env` and `secrets.env` (root and the

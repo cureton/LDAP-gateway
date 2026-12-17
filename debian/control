@@ -12,7 +12,7 @@ Rules-Requires-Root: no
 Package: entra-ldap
 Architecture: all
 Depends: ${misc:Depends}, ${python3:Depends}, python3 (>= 3.11), python3-pyasn1,
- python3-yaml, python3-cryptography, python3-flask, python3-waitress,
+ python3-yaml, python3-cryptography, python3-flask,
  libcrypt1, adduser, ssl-cert
 Suggests: entra-ldap-web, entra-ldap-nis-sync
 Description: LDAP directory of Microsoft Entra ID users for SSSD and Samba

@@ -210,7 +210,6 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("serve", help="run the LDAP server and sync loop")
-    sub.add_parser("portal", help="run the self-service + admin web portal")
     sub.add_parser("sync", help="sync from Entra once and show the directory")
     sub.add_parser("status", help="show per-tenant sync state")
     ex = sub.add_parser("export-ldif", help="write the published directory as LDIF")
@@ -345,9 +344,6 @@ def main(argv=None):
         from .server import serve
         serve(cfg)
 
-    elif args.cmd == "portal":
-        from .portal import serve_portal
-        serve_portal(cfg)
 
     elif args.cmd == "unallocated":
         rows = store.unallocated(tenants, guests=True if args.guests else False if args.members else None)

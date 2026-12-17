@@ -348,7 +348,19 @@ sambaNTPassword: 8846F7EA…       (role: samba only)
 
 ## Debian packages
 
-`packaging/debian/build.sh` builds three packages into `dist/`:
+The repository is a Debian source package. `debian/` holds the packaging
+(debhelper 13), and each binary package's files are in a top-level folder
+of the same name:
+
+| Folder            | What it holds                                                                 |
+|-------------------|-------------------------------------------------------------------------------|
+| `entra-ldap/`     | the Python code (`entraldap/`), the `entra-ldap` command, the systemd units, the default `config.yaml`, `config.example.yaml`, `app-registration.json` |
+| `entra-ldap-web/` | `portal.wsgi`, and an example Apache site for running the portal without the package |
+| `entra-ldap-nis/` | `entra-ldap-nis-sync`, its systemd service and timer, and `/etc/default/entra-ldap-nis` |
+| `debian/`         | `control`, `rules`, `changelog`, the `*.install` lists, the maintainer scripts and the debconf questions |
+| `tests/`, `docs/` | the tests and this document                                                   |
+
+`dpkg-buildpackage` builds three packages:
 
 - **`entra-ldap`**: the LDAP service (LDAPS on port 636), the portal's code
   and the admin command `entra-ldap`. It creates the `entra-ldap` user and
@@ -362,9 +374,15 @@ sambaNTPassword: 8846F7EA…       (role: samba only)
   ([details](#exporting-passwd-and-group-files-for-nis)).
 
 ```
-packaging/debian/build.sh
-apt install ./dist/entra-ldap_*_all.deb ./dist/entra-ldap-web_*_all.deb
+apt build-dep ./                    # debhelper, dh-python
+dpkg-buildpackage -us -uc -b        # the .deb files are written to ../
+apt install ../entra-ldap_*_all.deb ../entra-ldap-web_*_all.deb
 ```
+
+The version is the top entry of `debian/changelog`. To release, add an entry
+for the new version (`dch -v 1.6.1`), commit it, and push the tag `v1.6.1`:
+CI refuses a tag that doesn't match the changelog. Builds of other commits
+get a snapshot version such as `1.6.1~git20261217.94a250f`.
 
 After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
 
@@ -498,7 +516,7 @@ as in LDAP, so the NIS server's own `group` must define it.
 
 ## Entra app registration
 
-`packaging/entra/app-registration.json` defines the one app registration the
+`entra-ldap/app-registration.json` defines the one app registration the
 Debian packages use (installed as
 `/usr/share/doc/entra-ldap/app-registration.json`):
 
@@ -513,7 +531,7 @@ Create it with the Azure CLI, signed in (`az login`) as an admin who can
 grant consent:
 
 ```
-sed 's/ldap\.contoso\.com/ldap.example.org/' packaging/entra/app-registration.json > app.json
+sed 's/ldap\.contoso\.com/ldap.example.org/' entra-ldap/app-registration.json > app.json
 app=$(az rest --method POST --uri https://graph.microsoft.com/v1.0/applications \
       --headers Content-Type=application/json --body @app.json --query appId -o tsv)
 az ad sp create --id "$app"                   # the enterprise application
@@ -550,8 +568,9 @@ install, either reuse it or make two:
 2. **Portal app.** A Web platform app with redirect URI
    `https://<portal>/oidc/redirect`, and a client secret. It needs no API
    permissions beyond `openid profile`. Apache uses it, not the portal.
-3. Install and create the keys:
+3. Install and create the keys, in the `entra-ldap/` folder:
    ```
+   cd entra-ldap
    pip install -r requirements.txt
    python -m entraldap gen-key              # → ENTRALDAP_KEY (back this up!)
    python -m entraldap hash-password        # for each bind account
@@ -625,7 +644,7 @@ of two ways:
   portal has no port of its own.
 - **A reverse proxy** to the standalone portal (`python -m entraldap portal`,
   which uses waitress) on `127.0.0.1:8080`, set by `portal.listen_port`.
-  [`apache-entra-ldap-portal.conf`](../apache-entra-ldap-portal.conf) is a
+  [`entra-ldap-web/apache-entra-ldap-portal.conf`](../entra-ldap-web/apache-entra-ldap-portal.conf) is a
   complete example.
 
 The headers below are the same either way.

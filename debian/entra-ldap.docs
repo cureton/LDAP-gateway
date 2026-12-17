@@ -1,0 +1,5 @@
+README.md
+docs/technical.md
+entra-ldap/config.example.yaml
+entra-ldap/app-registration.json
+entra-ldap-web/apache-entra-ldap-portal.conf

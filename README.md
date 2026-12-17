@@ -68,6 +68,10 @@ On Debian (trixie or later), download both packages from the
 apt install ./entra-ldap_*_all.deb ./entra-ldap-web_*_all.deb
 ```
 
+To build them yourself from this repository, which is a Debian source
+package: `apt build-dep ./ && dpkg-buildpackage -us -uc -b`
+([details](docs/technical.md#debian-packages)).
+
 `entra-ldap-web` asks for the Entra tenant, the app registration's client
 ID and secret, and the portal's host name, then sets up Apache. One app
 registration does both jobs: it signs people in, and it reads users from

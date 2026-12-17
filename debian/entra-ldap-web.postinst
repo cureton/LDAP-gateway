@@ -225,5 +225,7 @@ abort-upgrade|abort-remove|abort-deconfigure)
 	;;
 esac
 
+#DEBHELPER#
+
 db_stop
 exit 0

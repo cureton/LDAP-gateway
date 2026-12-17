@@ -21,4 +21,15 @@ venv/
 # Built packages and downloads
 dist/
 # The Debian package's default configuration (no secrets)
-!packaging/debian/gateway/config.yaml
+!entra-ldap/config.yaml
+
+# dpkg-buildpackage's working files
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.debhelper
+debian/*.debhelper.log
+debian/entra-ldap/
+debian/entra-ldap-web/
+debian/entra-ldap-nis/

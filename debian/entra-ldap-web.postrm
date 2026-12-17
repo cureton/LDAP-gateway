@@ -10,10 +10,9 @@ if [ "$1" = purge ]; then
 		/etc/apache2/entra-ldap-web-secrets.conf \
 		/etc/entra-ldap/config.d/50-web.yaml \
 		/etc/entra-ldap/web.env
-	if [ -e /usr/share/debconf/confmodule ]; then
-		. /usr/share/debconf/confmodule
-		db_purge
-	fi
 fi
+
+# Forgets the debconf answers on purge.
+#DEBHELPER#
 
 exit 0

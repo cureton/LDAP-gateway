@@ -1,0 +1,55 @@
+Source: entra-ldap
+Section: net
+Priority: optional
+Maintainer: David Cureton <david.cureton@dcureton.com>
+Build-Depends: debhelper-compat (= 13), dh-python, python3:any
+Standards-Version: 4.7.2
+Homepage: https://github.com/cureton/LDAP-gateway
+Vcs-Git: https://github.com/cureton/LDAP-gateway.git
+Vcs-Browser: https://github.com/cureton/LDAP-gateway
+Rules-Requires-Root: no
+
+Package: entra-ldap
+Architecture: all
+Depends: ${misc:Depends}, ${python3:Depends}, python3 (>= 3.11), python3-pyasn1,
+ python3-yaml, python3-cryptography, python3-flask, python3-waitress,
+ libcrypt1, adduser, ssl-cert
+Suggests: entra-ldap-web, entra-ldap-nis
+Description: LDAP directory of Microsoft Entra ID users for SSSD and Samba
+ entra-ldap publishes users from a Microsoft Entra ID tenant as POSIX and
+ Samba accounts over LDAPS, so Linux hosts (through SSSD) and Samba file
+ servers can use them. Each person gets a fixed uid and gid, and sets a
+ file-share and Linux password in a self-service web portal after signing
+ in with Entra. Accounts disabled or removed in Entra stop working.
+ .
+ This package contains the LDAP service, the portal's code and the admin
+ command entra-ldap. Install entra-ldap-web to set up the Entra tenant and
+ the portal behind Apache.
+
+Package: entra-ldap-web
+Architecture: all
+Depends: ${misc:Depends}, entra-ldap (= ${binary:Version}), apache2,
+ libapache2-mod-auth-openidc, libapache2-mod-wsgi-py3, ssl-cert
+Description: Apache sign-in with Microsoft Entra ID for the entra-ldap portal
+ Sets up Apache with mod_auth_openidc in front of entra-ldap's password
+ portal, which Apache runs through mod_wsgi. It asks for the Entra tenant
+ ID, the app registration's client ID and secret, the domain name (which
+ gives the LDAP base DN) and the portal's host name. It writes the Apache
+ site, enables it over HTTPS, and configures the gateway's tenant, which it
+ reads users from with the same app registration.
+
+Package: entra-ldap-nis
+Architecture: all
+Depends: ${misc:Depends}, entra-ldap (= ${binary:Version}), util-linux,
+ coreutils, diffutils, mawk | awk
+Recommends: rsync, openssh-client
+Suggests: ypserv
+Description: keep an NIS master's files up to date from entra-ldap
+ entra-ldap-nis-sync exports the entra-ldap directory as passwd, group and
+ shadow files and, when they differ from the ones in use, installs them and
+ rebuilds the NIS maps, here or on an NIS master reached over SSH. A
+ systemd timer runs it every 5 minutes once turned on.
+ .
+ The shadow file's password hashes are staged where only entra-ldap can
+ read them, installed readable by root only and never shown in messages.
+ A run that would drop many accounts at once is refused until confirmed.

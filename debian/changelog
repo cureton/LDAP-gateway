@@ -1,0 +1,9 @@
+entra-ldap (1.6.0) unstable; urgency=medium
+
+  * Built as a standard Debian source package (debian/, debhelper 13):
+    dpkg-buildpackage builds entra-ldap, entra-ldap-web and entra-ldap-nis.
+  * Each package's files are in a top-level folder of the same name.
+  * debhelper now writes the systemd and Python byte-compiling steps of the
+    maintainer scripts.
+
+ -- David Cureton <david.cureton@dcureton.com>  Thu, 17 Dec 2026 15:12:27 +1100

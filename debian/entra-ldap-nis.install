@@ -1,0 +1,4 @@
+entra-ldap-nis/entra-ldap-nis-sync            usr/sbin
+entra-ldap-nis/entra-ldap-nis-sync.service    usr/lib/systemd/system
+entra-ldap-nis/entra-ldap-nis-sync.timer      usr/lib/systemd/system
+entra-ldap-nis/default/entra-ldap-nis           etc/default

@@ -1,10 +1,7 @@
 #!/bin/sh
 set -e
-if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
-	systemctl --system daemon-reload >/dev/null || true
-fi
+#DEBHELPER#
 if [ "$1" = purge ]; then
-	deb-systemd-helper purge entra-ldap-nis-sync.timer >/dev/null || true
 	rm -f /run/entra-ldap-nis-sync.lock
 	# The NIS files in use (NIS_DIR, by default /var/yp/entra) are kept: the NIS
 	# master still serves them.

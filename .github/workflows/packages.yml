@@ -1,8 +1,12 @@
-# Build the Debian packages (entra-ldap, entra-ldap-web) on Debian trixie,
-# install the gateway package with apt (so its Depends must resolve), and run
-# the tests against Debian's own Python packages.
-#   push or pull request: the packages are kept as a workflow artifact
-#   tag v*:               they are also attached to a GitHub release
+# Build the Debian packages (entra-ldap, entra-ldap-web, entra-ldap-nis) from
+# debian/ with dpkg-buildpackage on Debian trixie, install them with apt (so
+# their Depends must resolve), and run the tests against Debian's own Python
+# packages.
+#   push or pull request: the packages are kept as a workflow artifact, with a
+#                         snapshot version: debian/changelog's ~git<date>.<commit>
+#                         (+git... once that version has been tagged)
+#   tag v*:               the tag must be v<debian/changelog's version>; the
+#                         packages are also attached to a GitHub release
 name: Debian packages
 
 on:
@@ -20,19 +24,44 @@ jobs:
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
-      - name: Install build tools
+      - name: Install git
         run: |
           apt-get update
           apt-get install -y --no-install-recommends git ca-certificates
 
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0   # the version comes from tags and commit history
+          fetch-depth: 0   # a snapshot's version comes from tags and commit history
+
+      - name: Install the build dependencies
+        run: apt-get build-dep -y --no-install-recommends ./
+
+      - name: Set the version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          v=$(dpkg-parsechangelog -SVersion)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$v" ]; then
+              echo "::error::The tag $GITHUB_REF_NAME doesn't match debian/changelog's version $v"
+              exit 1
+            fi
+          else
+            if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then sep=+; else sep="~"; fi
+            snap="$v${sep}git$(git log -1 --format=%cd --date=format:%Y%m%d).$(git rev-parse --short=7 HEAD)"
+            {
+              printf 'entra-ldap (%s) UNRELEASED; urgency=medium\n\n  * Snapshot of %s.\n\n -- %s  %s\n\n' \
+                "$snap" "$(git rev-parse --short=12 HEAD)" "$(dpkg-parsechangelog -SMaintainer)" "$(date -R)"
+              cat debian/changelog
+            } > changelog.new
+            mv changelog.new debian/changelog
+            echo "Snapshot version $snap"
+          fi
 
       - name: Build
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          packaging/debian/build.sh
+          dpkg-buildpackage -us -uc -b
+          mkdir dist
+          mv ../entra-ldap*_all.deb dist/
           for p in dist/*.deb; do echo "== $p"; dpkg-deb --info "$p"; dpkg-deb --contents "$p"; done
 
       - name: Install the gateway package

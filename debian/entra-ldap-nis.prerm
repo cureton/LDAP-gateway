@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+# A sync that is running when the package is removed is stopped too.
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+	deb-systemd-invoke stop entra-ldap-nis-sync.service >/dev/null || true
+fi
+#DEBHELPER#
+exit 0

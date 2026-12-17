@@ -1,0 +1,27 @@
+#!/usr/bin/make -f
+# The packages' files come from the top-level folders named after them:
+# entra-ldap/, entra-ldap-web/ and entra-ldap-nis/ (see debian/*.install).
+
+%:
+	dh $@ --with python3
+
+# There is nothing to build: the code is plain Python. The tests start LDAP
+# servers, so CI runs them against the installed packages instead.
+
+# The code is a private module in /usr/lib/entra-ldap, not on python3's path.
+override_dh_python3:
+	dh_python3 -pentra-ldap /usr/lib/entra-ldap
+
+# entra-ldap.service is enabled and started, and restarted on upgrade.
+# entra-ldap-portal.service stays off (entra-ldap-web runs the portal in
+# Apache), as does the NIS timer until the NIS master is set up; either is
+# restarted on upgrade only if it was turned on. The NIS sync service itself
+# is only ever run by its timer.
+override_dh_installsystemd:
+	dh_installsystemd -pentra-ldap entra-ldap.service
+	dh_installsystemd -pentra-ldap --no-enable entra-ldap-portal.service
+	dh_installsystemd -pentra-ldap-nis --no-enable entra-ldap-nis-sync.timer
+
+# Documents point to config.example.yaml by name: keep it uncompressed.
+override_dh_compress:
+	dh_compress -Xconfig.example.yaml

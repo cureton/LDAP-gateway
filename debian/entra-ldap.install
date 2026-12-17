@@ -1,0 +1,5 @@
+entra-ldap/entraldap/*.py               usr/lib/entra-ldap/entraldap
+entra-ldap/entra-ldap                   usr/sbin
+entra-ldap/entra-ldap.service           usr/lib/systemd/system
+entra-ldap/entra-ldap-portal.service    usr/lib/systemd/system
+entra-ldap/config.yaml                  etc/entra-ldap

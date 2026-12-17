@@ -51,7 +51,7 @@ Entra account.
   files for an NIS server during the move away from NIS.
 - **Debian packages.** `entra-ldap` (the LDAP server, LDAPS on port 636, and
   the admin command), `entra-ldap-web` (the portal under Apache) and,
-  optionally, `entra-ldap-nis` (keeps an NIS master's files up to date).
+  optionally, `entra-ldap-nis-sync` (keeps an NIS master's files up to date).
   They depend only on Debian packages.
 
 It is meant for a small or medium organisation running its own Linux

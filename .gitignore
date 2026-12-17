@@ -21,7 +21,7 @@ venv/
 # Built packages and downloads
 dist/
 # The Debian package's default configuration (no secrets)
-!entra-ldap/config.yaml
+!entra-ldap/etc/entra-ldap/config.yaml
 
 # dpkg-buildpackage's working files
 debian/.debhelper/
@@ -32,4 +32,4 @@ debian/*.debhelper
 debian/*.debhelper.log
 debian/entra-ldap/
 debian/entra-ldap-web/
-debian/entra-ldap-nis/
+debian/entra-ldap-nis-sync/

@@ -189,11 +189,8 @@ EOF
 		return 0
 	fi
 
-	# The portal used to run as its own service on 127.0.0.1:8080. Apache runs
-	# it now, so stop that service, which would hold the port for nothing.
-	deb-systemd-helper disable entra-ldap-portal.service >/dev/null || true
+	# The LDAP service reads the new tenant.
 	if [ -d /run/systemd/system ]; then
-		deb-systemd-invoke stop entra-ldap-portal.service >/dev/null || true
 		deb-systemd-invoke restart entra-ldap.service ||
 			echo "entra-ldap-web: the LDAP service didn't start; see: journalctl -u entra-ldap" >&2
 	fi

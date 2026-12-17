@@ -69,7 +69,7 @@ access:
 
 portal:
   # Apache with mod_auth_openidc signs users in with Entra and proxies to the
-  # portal; see entra-ldap-web/apache-entra-ldap-portal.conf. The Entra app
+  # portal; see apache-entra-ldap-portal.conf. The Entra app
   # registration's client ID and secret live in Apache's config, not here.
   listen_host: 127.0.0.1         # only Apache should reach the portal
   listen_port: 8080

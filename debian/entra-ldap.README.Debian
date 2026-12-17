@@ -74,10 +74,6 @@ After installing
 The portal's errors are in Apache's error log (/var/log/apache2/error.log).
 A reload of Apache restarts it.
 
-The entra-ldap package still ships the service entra-ldap-portal, which runs
-the portal on 127.0.0.1:8080 for use behind another web server. entra-ldap-web
-doesn't use it and turns it off.
-
 The admin command runs "python3 -m entraldap" with this host's config and
 secrets, as the entra-ldap user; see /usr/share/doc/entra-ldap/technical.md.gz
 for every subcommand.

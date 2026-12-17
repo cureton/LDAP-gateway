@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import yaml
 
-ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "entra-ldap")
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "entra-ldap", "usr", "lib", "entra-ldap")
 sys.path.insert(0, ROOT)
 from entraldap.passwords import Vault, hash_password, nt_hash  # noqa: E402
 from entraldap.store import Store  # noqa: E402

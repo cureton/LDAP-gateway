@@ -1,3 +1,13 @@
+entra-ldap (1.7.0) unstable; urgency=medium
+
+  * entra-ldap-nis is now called entra-ldap-nis-sync; its settings move from
+    /etc/default/entra-ldap-nis to /etc/default/entra-ldap-nis-sync.
+  * entra-ldap-portal.service is gone: Apache runs the portal (entra-ldap-web).
+  * Each package's folder is laid out as its files are installed; the systemd
+    units and the /etc/default file are in debian/.
+
+ -- David Cureton <david.cureton@dcureton.com>  Thu, 17 Dec 2026 15:29:54 +1100
+
 entra-ldap (1.6.0) unstable; urgency=medium
 
   * Built as a standard Debian source package (debian/, debhelper 13):

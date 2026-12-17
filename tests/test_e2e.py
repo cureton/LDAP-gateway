@@ -25,7 +25,7 @@ import yaml
 from ldap3 import ALL_ATTRIBUTES, Connection, Server
 from ldap3.core.exceptions import LDAPException
 
-ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "entra-ldap")
+ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "entra-ldap", "usr", "lib", "entra-ldap")
 sys.path.insert(0, ROOT)
 from entraldap import config as config_mod  # noqa: E402
 from entraldap.passwords import Vault, hash_password, nt_hash  # noqa: E402

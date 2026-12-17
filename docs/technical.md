@@ -350,15 +350,15 @@ sambaNTPassword: 8846F7EA…       (role: samba only)
 
 The repository is a Debian source package. `debian/` holds the packaging
 (debhelper 13), and each binary package's files are in a top-level folder
-of the same name:
+of the same name, laid out as they are installed:
 
-| Folder            | What it holds                                                                 |
-|-------------------|-------------------------------------------------------------------------------|
-| `entra-ldap/`     | the Python code (`entraldap/`), the `entra-ldap` command, the systemd units, the default `config.yaml`, `config.example.yaml`, `app-registration.json` |
-| `entra-ldap-web/` | `portal.wsgi`, and an example Apache site for running the portal without the package |
-| `entra-ldap-nis/` | `entra-ldap-nis-sync`, its systemd service and timer, and `/etc/default/entra-ldap-nis` |
-| `debian/`         | `control`, `rules`, `changelog`, the `*.install` lists, the maintainer scripts and the debconf questions |
-| `tests/`, `docs/` | the tests and this document                                                   |
+| Folder                  | What it holds                                                          |
+|-------------------------|------------------------------------------------------------------------|
+| `entra-ldap/`           | `etc/entra-ldap/config.yaml`, `usr/sbin/entra-ldap`, the Python code in `usr/lib/entra-ldap/entraldap/`, and `usr/share/doc/entra-ldap/` (`config.example.yaml`, `app-registration.json`, an example Apache site for running the portal without `entra-ldap-web`) |
+| `entra-ldap-web/`       | `usr/share/entra-ldap-web/portal.wsgi`                                 |
+| `entra-ldap-nis-sync/`  | `usr/sbin/entra-ldap-nis-sync`                                         |
+| `debian/`               | `control`, `rules`, `changelog`, the `*.install` lists, the systemd units (`entra-ldap.service`, `entra-ldap-nis-sync.service` and `.timer`), `entra-ldap-nis-sync.default`, the maintainer scripts and the debconf questions |
+| `tests/`, `docs/`       | the tests and this document                                            |
 
 `dpkg-buildpackage` builds three packages:
 
@@ -369,7 +369,7 @@ of the same name:
   name and the portal's host name, then sets up Apache with
   mod_auth_openidc and the gateway's tenant. One app registration both
   signs people in and reads users from Graph.
-- **`entra-ldap-nis`** (optional): `entra-ldap-nis-sync` and its timer, which
+- **`entra-ldap-nis-sync`** (optional): `entra-ldap-nis-sync` and its timer, which
   keep an NIS master's files up to date
   ([details](#exporting-passwd-and-group-files-for-nis)).
 
@@ -480,7 +480,7 @@ comments off these lines: make keeps the spaces before a trailing comment in
 the value. The Makefile leaves out uids and gids below `MINUID` and `MINGID`
 (1000), as the import does by default.
 
-**Keeping NIS up to date.** The `entra-ldap-nis` package's
+**Keeping NIS up to date.** The `entra-ldap-nis-sync` package's
 `entra-ldap-nis-sync` does the whole round as root: it exports the three files, compares them with the ones in use, and
 only when one differs installs it and rebuilds the maps. Its timer runs it
 every 5 minutes; turn it on with
@@ -489,7 +489,7 @@ every 5 minutes; turn it on with
 systemctl enable --now entra-ldap-nis-sync.timer
 ```
 
-Settings are in `/etc/default/entra-ldap-nis`:
+Settings are in `/etc/default/entra-ldap-nis-sync`:
 
 | Setting | Default | |
 |---|---|---|
@@ -516,7 +516,7 @@ as in LDAP, so the NIS server's own `group` must define it.
 
 ## Entra app registration
 
-`entra-ldap/app-registration.json` defines the one app registration the
+`entra-ldap/usr/share/doc/entra-ldap/app-registration.json` defines the one app registration the
 Debian packages use (installed as
 `/usr/share/doc/entra-ldap/app-registration.json`):
 
@@ -531,7 +531,7 @@ Create it with the Azure CLI, signed in (`az login`) as an admin who can
 grant consent:
 
 ```
-sed 's/ldap\.contoso\.com/ldap.example.org/' entra-ldap/app-registration.json > app.json
+sed 's/ldap\.contoso\.com/ldap.example.org/' entra-ldap/usr/share/doc/entra-ldap/app-registration.json > app.json
 app=$(az rest --method POST --uri https://graph.microsoft.com/v1.0/applications \
       --headers Content-Type=application/json --body @app.json --query appId -o tsv)
 az ad sp create --id "$app"                   # the enterprise application
@@ -568,14 +568,14 @@ install, either reuse it or make two:
 2. **Portal app.** A Web platform app with redirect URI
    `https://<portal>/oidc/redirect`, and a client secret. It needs no API
    permissions beyond `openid profile`. Apache uses it, not the portal.
-3. Install and create the keys, in the `entra-ldap/` folder:
+3. Install and create the keys:
    ```
-   cd entra-ldap
    pip install -r requirements.txt
+   export PYTHONPATH=$PWD/entra-ldap/usr/lib/entra-ldap
    python -m entraldap gen-key              # → ENTRALDAP_KEY (back this up!)
    python -m entraldap hash-password        # for each bind account
    openssl rand -hex 32                     # → ENTRALDAP_PORTAL_PROXY_SECRET
-   cp config.example.yaml config.yaml       # edit
+   cp entra-ldap/usr/share/doc/entra-ldap/config.example.yaml config.yaml   # edit
    ```
 4. **Apache with mod_auth_openidc** in front of the portal. See
    [Signing in to the portal](#signing-in-to-the-portal).
@@ -644,7 +644,7 @@ of two ways:
   portal has no port of its own.
 - **A reverse proxy** to the standalone portal (`python -m entraldap portal`,
   which uses waitress) on `127.0.0.1:8080`, set by `portal.listen_port`.
-  [`entra-ldap-web/apache-entra-ldap-portal.conf`](../entra-ldap-web/apache-entra-ldap-portal.conf) is a
+  [`apache-entra-ldap-portal.conf`](../entra-ldap/usr/share/doc/entra-ldap/apache-entra-ldap-portal.conf) is a
   complete example.
 
 The headers below are the same either way.

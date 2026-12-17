@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+# This package was called entra-ldap-nis, whose settings were in
+# /etc/default/entra-ldap-nis: keep using them.
+OLD=/etc/default/entra-ldap-nis
+NEW=/etc/default/entra-ldap-nis-sync
+if [ "$1" = configure ] && [ -z "$2" ] && [ -f "$OLD" ]; then
+	cp -p "$OLD" "$NEW"
+	mv "$OLD" "$OLD.dpkg-old"
+	echo "entra-ldap-nis-sync: moved the settings in $OLD to $NEW." >&2
+fi
+
+# The timer is left off: turn it on once /etc/default/entra-ldap-nis-sync and
+# the NIS master are set up (systemctl enable --now entra-ldap-nis-sync.timer).
+# On upgrade, a timer that was on is restarted.
+#DEBHELPER#
+exit 0

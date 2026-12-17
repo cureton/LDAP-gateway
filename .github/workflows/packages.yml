@@ -1,4 +1,4 @@
-# Build the Debian packages (entra-ldap, entra-ldap-web, entra-ldap-nis) from
+# Build the Debian packages (entra-ldap, entra-ldap-web, entra-ldap-nis-sync) from
 # debian/ with dpkg-buildpackage on Debian trixie, install them with apt (so
 # their Depends must resolve), and run the tests against Debian's own Python
 # packages.
@@ -71,6 +71,9 @@ jobs:
           apt-get install -y --no-install-recommends ./dist/entra-ldap_*_all.deb
           test -s /etc/entra-ldap/secrets.env
           entra-ldap --help >/dev/null
+          # Apache runs the portal: there is no service of its own.
+          test ! -e /usr/lib/systemd/system/entra-ldap-portal.service
+          if dpkg -L entra-ldap | grep -q __pycache__; then exit 1; fi
 
       - name: The admin command reads root-only files, then runs as entra-ldap
         run: |
@@ -96,17 +99,19 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          apt-get install -y --no-install-recommends ./dist/entra-ldap-nis_*_all.deb
+          # The settings of entra-ldap-nis, as this package was called, carry over.
+          printf 'NIS_DIR=/srv/nis\nREBUILD="touch /srv/rebuilt"\n' > /etc/default/entra-ldap-nis
+          apt-get install -y --no-install-recommends ./dist/entra-ldap-nis-sync_*_all.deb
+          grep -q '^NIS_DIR=/srv/nis$' /etc/default/entra-ldap-nis-sync && test ! -e /etc/default/entra-ldap-nis
           test -x /usr/sbin/entra-ldap-nis-sync && test -e /usr/lib/systemd/system/entra-ldap-nis-sync.timer
           cd /root/import
           for i in 0 1 2 3 4 5 6 7 8 9; do echo "nis$i:x:180$i:180$i:NIS $i,,,:/home/nis$i:/bin/sh"; done > p2
           for i in 0 1 2 3 4 5 6 7 8 9; do echo "nis$i:x:180$i:"; done > g2
           entra-ldap import-passwd --passwd p2 --group g2
-          printf 'NIS_DIR=/srv/nis\nREBUILD="touch /srv/rebuilt"\n' > /etc/default/entra-ldap-nis
           # No Entra sync has ever run here: by default nothing is installed.
           rc=0; entra-ldap-nis-sync 2>err || rc=$?; cat err
           test "$rc" = 2 && grep -q 'kept the files in use' err && test ! -e /srv/nis/passwd
-          echo 'ON_STALE=apply' >> /etc/default/entra-ldap-nis
+          echo 'ON_STALE=apply' >> /etc/default/entra-ldap-nis-sync
           entra-ldap-nis-sync --check | tee out
           grep -q 'would install: passwd group shadow' out && test ! -e /srv/nis/passwd
           entra-ldap-nis-sync | tee out

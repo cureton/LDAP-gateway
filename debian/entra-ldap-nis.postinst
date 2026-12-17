@@ -1,7 +1,0 @@
-#!/bin/sh
-set -e
-# The timer is left off: turn it on once /etc/default/entra-ldap-nis and the
-# NIS master are set up (systemctl enable --now entra-ldap-nis-sync.timer).
-# On upgrade, a timer that was on is restarted.
-#DEBHELPER#
-exit 0

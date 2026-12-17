@@ -2,9 +2,6 @@
 set -e
 
 if [ "$1" = remove ]; then
-	if [ -d /run/systemd/system ]; then
-		deb-systemd-invoke stop entra-ldap-portal.service >/dev/null || true
-	fi
 	if [ -e /etc/apache2/sites-enabled/entra-ldap-web.conf ]; then
 		a2dissite -q entra-ldap-web >/dev/null || true
 		if [ -d /run/systemd/system ]; then

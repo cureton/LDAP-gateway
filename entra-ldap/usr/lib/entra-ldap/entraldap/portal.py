@@ -1,7 +1,7 @@
 """Self-service password portal.
 
 Apache's mod_auth_openidc signs users in with Entra and passes the ID token's
-claims on (see proxyauth.py and entra-ldap-web/apache-entra-ldap-portal.conf).
+claims on (see proxyauth.py and apache-entra-ldap-portal.conf).
 The tid/oid claims identify the mapping. A password can be set only if that mapping is
 currently publishable (exists in Entra, enabled, fresh sync).
 """

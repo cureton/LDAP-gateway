@@ -14,7 +14,7 @@ Architecture: all
 Depends: ${misc:Depends}, ${python3:Depends}, python3 (>= 3.11), python3-pyasn1,
  python3-yaml, python3-cryptography, python3-flask, python3-waitress,
  libcrypt1, adduser, ssl-cert
-Suggests: entra-ldap-web, entra-ldap-nis
+Suggests: entra-ldap-web, entra-ldap-nis-sync
 Description: LDAP directory of Microsoft Entra ID users for SSSD and Samba
  entra-ldap publishes users from a Microsoft Entra ID tenant as POSIX and
  Samba accounts over LDAPS, so Linux hosts (through SSSD) and Samba file
@@ -38,10 +38,12 @@ Description: Apache sign-in with Microsoft Entra ID for the entra-ldap portal
  site, enables it over HTTPS, and configures the gateway's tenant, which it
  reads users from with the same app registration.
 
-Package: entra-ldap-nis
+Package: entra-ldap-nis-sync
 Architecture: all
 Depends: ${misc:Depends}, entra-ldap (= ${binary:Version}), util-linux,
  coreutils, diffutils, mawk | awk
+Conflicts: entra-ldap-nis
+Replaces: entra-ldap-nis
 Recommends: rsync, openssh-client
 Suggests: ypserv
 Description: keep an NIS master's files up to date from entra-ldap

@@ -7,7 +7,7 @@
 #   entra-ldap-nis-sync --check    say what would change; install nothing
 #   entra-ldap-nis-sync --force    apply even if the export is much smaller
 #
-# Settings: /etc/default/entra-ldap-nis (see below for each and its default).
+# Settings: /etc/default/entra-ldap-nis-sync (see below for each and its default).
 #
 # The shadow file holds password hashes. It is exported into a folder only
 # entra-ldap can open, compared without being shown, installed readable by
@@ -32,7 +32,7 @@ ON_STALE=skip
 # Refuse (exit 3) an export whose passwd has fewer accounts than this
 # percentage of the one in use; --force overrides.
 MIN_KEEP_PERCENT=90
-[ -r /etc/default/entra-ldap-nis ] && . /etc/default/entra-ldap-nis
+[ -r /etc/default/entra-ldap-nis-sync ] && . /etc/default/entra-ldap-nis-sync
 
 mode=apply
 case "${1:-}" in

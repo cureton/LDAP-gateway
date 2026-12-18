@@ -1,3 +1,25 @@
+entra-ldap (1.9.0) unstable; urgency=medium
+
+  * The admin command runs as whoever runs it, reading and writing files as
+    that user: root no longer becomes entra-ldap. The database's permissions
+    decide who can use it: /var/lib/entra-ldap is entra-ldap:entra-ldap 2770
+    and the database 660, so root and members of the group entra-ldap can.
+    Anyone else gets a clear error.
+  * A database made by root belongs to the service's user; SQLite does the
+    same for its -wal and -shm files.
+  * entra-ldap.service runs with UMask=0007.
+  * entra-ldap-nis-sync stages the export in a folder only root can open.
+  * Stored NT and crypt hashes are sealed with a key pair (X25519, HKDF,
+    ChaCha20-Poly1305) in place of one Fernet key. The public key seals new
+    hashes; only the private key, root's and the LDAP service's, opens them.
+    On upgrade the postinst makes the key pair, seals the stored hashes with
+    it (entra-ldap rekey) and drops ENTRALDAP_KEY.
+  * The portal runs as its own user, entra-ldap-web (group entra-ldap). It
+    reads the public key and its own secrets (portal.env), and can't read
+    the private key or the Graph client secret, now in root-only files.
+
+ -- David Cureton <david.cureton@dcureton.com>  Fri, 18 Dec 2026 10:52:12 +1100
+
 entra-ldap (1.8.0) unstable; urgency=medium
 
   * The standalone portal command (entra-ldap portal) is gone, and with it

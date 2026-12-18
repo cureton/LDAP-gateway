@@ -5,6 +5,7 @@ set -e
 
 DROPIN=/etc/entra-ldap/config.d/50-web.yaml
 WEBENV=/etc/entra-ldap/web.env
+PORTALENV=/etc/entra-ldap/portal.env
 APACHE_SECRETS=/etc/apache2/entra-ldap-web-secrets.conf
 SITE=/etc/apache2/sites-available/entra-ldap-web.conf
 # Your own certificate: SSLCertificateFile and SSLCertificateKeyFile lines.
@@ -68,9 +69,12 @@ configure() {
 		return 0
 	fi
 
-	# Made once, then kept.
-	PROXY_SECRET=$(secret "$WEBENV" "s/^ENTRALDAP_PORTAL_PROXY_SECRET='\([0-9a-f]*\)'\$/\1/p")
+	# Made once, then kept. Before 1.9.0 the proxy secret was in web.env.
+	PROXY_SECRET=$(secret "$PORTALENV" "s/^ENTRALDAP_PORTAL_PROXY_SECRET='\([0-9a-f]*\)'\$/\1/p")
+	[ -n "$PROXY_SECRET" ] || PROXY_SECRET=$(secret "$WEBENV" "s/^ENTRALDAP_PORTAL_PROXY_SECRET='\([0-9a-f]*\)'\$/\1/p")
 	[ -n "$PROXY_SECRET" ] || PROXY_SECRET=$(random_hex)
+	SESSION_KEY=$(secret "$PORTALENV" "s/^ENTRALDAP_PORTAL_SESSION_KEY='\([0-9a-f]*\)'\$/\1/p")
+	[ -n "$SESSION_KEY" ] || SESSION_KEY=$(random_hex)
 	CRYPTO_PASS=$(secret "$APACHE_SECRETS" 's/^Define ENTRALDAP_OIDC_CRYPTO_PASS "\([0-9a-f]*\)"$/\1/p')
 	[ -n "$CRYPTO_PASS" ] || CRYPTO_PASS=$(random_hex)
 
@@ -88,13 +92,30 @@ configure() {
 
 	install -d -m 755 /etc/entra-ldap/config.d
 
-	# The gateway and the portal read these.
-	# The portal runs as entra-ldap under mod_wsgi and reads this file itself.
-	write "$WEBENV" 640 entra-ldap <<EOF
+	# The portal runs as its own user, entra-ldap-web, whose group entra-ldap
+	# lets it use the database. It reads the public key (public.env), which
+	# seals new password hashes, and its own secrets (portal.env). It can't
+	# read the private key that opens stored hashes (secrets.env) or the Graph
+	# client secret (web.env): both are root's, and systemd hands them to the
+	# LDAP service.
+	if ! getent passwd entra-ldap-web >/dev/null; then
+		adduser --system --ingroup entra-ldap --home /nonexistent --no-create-home \
+			--gecos "entra-ldap password portal" --quiet entra-ldap-web
+	fi
+
+	write "$WEBENV" 600 <<EOF
 # Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
+# The LDAP service reads users from Microsoft Graph with this.
 ENTRALDAP_WEB_CLIENT_SECRET='$CLIENT_SECRET'
-ENTRALDAP_PORTAL_PROXY_SECRET='$PROXY_SECRET'
 EOF
+
+	write "$PORTALENV" 400 <<EOF
+# Managed by entra-ldap-web: the portal's secrets. Apache sends the proxy
+# secret with each request; the session key signs the portal's cookies.
+ENTRALDAP_PORTAL_PROXY_SECRET='$PROXY_SECRET'
+ENTRALDAP_PORTAL_SESSION_KEY='$SESSION_KEY'
+EOF
+	chown entra-ldap-web "$PORTALENV"
 
 	write "$DROPIN" 644 <<EOF
 # Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
@@ -121,7 +142,7 @@ EOF
 # Managed by entra-ldap-web: change with "dpkg-reconfigure entra-ldap-web".
 # The entra-ldap password portal. mod_auth_openidc signs people in with
 # Microsoft Entra ID and passes the ID token's claims to the portal, which
-# mod_wsgi runs in a daemon process as the entra-ldap user.
+# mod_wsgi runs in a daemon process as the entra-ldap-web user.
 
 Include $APACHE_SECRETS
 
@@ -164,7 +185,7 @@ $TLS_LINES
     RequestHeader set   X-EntraLDAP-Proxy-Secret "\${ENTRALDAP_PROXY_SECRET}"
 
     # mod_auth_openidc answers /oidc/redirect itself; everything else is the portal.
-    WSGIDaemonProcess entra-ldap-portal user=entra-ldap group=entra-ldap \\
+    WSGIDaemonProcess entra-ldap-portal user=entra-ldap-web group=entra-ldap \\
         processes=1 threads=8 home=/var/lib/entra-ldap \\
         python-path=/usr/lib/entra-ldap display-name=%{GROUP}
     WSGIProcessGroup     entra-ldap-portal
@@ -176,7 +197,7 @@ $TLS_LINES
 </VirtualHost>
 EOF
 
-	# The secret is now in files only root and entra-ldap can read; don't keep
+	# The secret is now in a file only root can read; don't keep
 	# it in debconf too.
 	db_set entra-ldap-web/client-secret ""
 

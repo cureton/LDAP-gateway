@@ -2,35 +2,67 @@
 set -e
 
 SECRETS=/etc/entra-ldap/secrets.env
+PUBLIC=/etc/entra-ldap/public.env
 
 if [ "$1" = configure ]; then
 	if ! getent passwd entra-ldap >/dev/null; then
 		adduser --system --group --home /var/lib/entra-ldap --no-create-home \
 			--gecos "entra-ldap gateway" --quiet entra-ldap
 	fi
-	install -d -o entra-ldap -g entra-ldap -m 750 /var/lib/entra-ldap
+	# The database: the service, and root or members of the entra-ldap group
+	# running the admin command, which runs as whoever runs it. The
+	# set-group-ID bit gives SQLite's journal files the group too.
+	install -d -o entra-ldap -g entra-ldap -m 2770 /var/lib/entra-ldap
+	for f in /var/lib/entra-ldap/*.db /var/lib/entra-ldap/*.db-wal /var/lib/entra-ldap/*.db-shm /var/lib/entra-ldap/*.db-journal; do
+		if [ -f "$f" ]; then
+			chgrp entra-ldap "$f"
+			chmod 660 "$f"
+		fi
+	done
 
-	# The key that encrypts stored Samba passwords, and the portal's session
-	# key. Made once and never replaced: without this key the stored
-	# passwords can't be decrypted.
-	if [ ! -e "$SECRETS" ]; then
-		key=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_')
-		session=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+	# The key pair that seals stored password hashes. Made once and never
+	# replaced: without the private key the stored hashes can't be opened.
+	# secrets.env (the private key) is root's alone: systemd hands it to the
+	# LDAP service. public.env is for anyone who sets passwords: the portal,
+	# and members of the group entra-ldap.
+	if ! grep -q "^ENTRALDAP_PRIVATE_KEY='..*'" "$SECRETS" 2>/dev/null; then
+		private=$(entra-ldap gen-key | sed -n "s/^ENTRALDAP_PRIVATE_KEY='\(.*\)'\$/\1/p")
+		[ -n "$private" ]
+		# Before 1.9.0 one key (ENTRALDAP_KEY) sealed and opened everything:
+		# keep it until rekey has moved what it sealed to the key pair.
+		legacy=$(sed -n "s/^ENTRALDAP_KEY='\(.*\)'\$/\1/p" "$SECRETS" 2>/dev/null || true)
 		(
 			umask 077
-			cat > "$SECRETS.new" <<EOF
-# Made by the entra-ldap package. Back up ENTRALDAP_KEY: without it the
-# Samba passwords stored in /var/lib/entra-ldap can't be decrypted.
-ENTRALDAP_KEY='$key'
-ENTRALDAP_PORTAL_SESSION_KEY='$session'
-EOF
+			{
+				echo "# Made by the entra-ldap package. Back up ENTRALDAP_PRIVATE_KEY: without"
+				echo "# it the password hashes stored in /var/lib/entra-ldap can't be opened."
+				echo "ENTRALDAP_PRIVATE_KEY='$private'"
+				if [ -n "$legacy" ]; then
+					echo "# The key before 1.9.0, until 'entra-ldap rekey' has run."
+					echo "ENTRALDAP_KEY='$legacy'"
+				fi
+			} > "$SECRETS.new"
 		)
 		mv "$SECRETS.new" "$SECRETS"
 	fi
-	# Readable by the entra-ldap group: under entra-ldap-web, Apache's mod_wsgi
-	# runs the portal as entra-ldap and the portal reads this file itself.
-	chown root:entra-ldap "$SECRETS"
-	chmod 640 "$SECRETS"
+	chown root:root "$SECRETS"
+	chmod 600 "$SECRETS"
+	public=$(ENTRALDAP_PRIVATE_KEY=$(sed -n "s/^ENTRALDAP_PRIVATE_KEY='\(.*\)'\$/\1/p" "$SECRETS") \
+		PYTHONPATH=/usr/lib/entra-ldap python3 -P -m entraldap public-key)
+	printf "# Made by the entra-ldap package: the key that seals new password hashes.\nENTRALDAP_PUBLIC_KEY='%s'\n" \
+		"$public" > "$PUBLIC.new"
+	chmod 644 "$PUBLIC.new"
+	mv "$PUBLIC.new" "$PUBLIC"
+
+	# Hashes still sealed with the old key: seal them with the key pair, then
+	# forget the old key.
+	if grep -q "^ENTRALDAP_KEY=" "$SECRETS"; then
+		if (cd / && entra-ldap rekey); then
+			sed -i "/^# The key before 1.9.0/d; /^ENTRALDAP_KEY=/d" "$SECRETS"
+		else
+			echo "entra-ldap: couldn't seal the stored hashes with the new key pair; the old key stays in $SECRETS. Run 'entra-ldap rekey' again." >&2
+		fi
+	fi
 
 	# The self-signed certificate the default config uses for LDAPS.
 	if [ ! -e /etc/ssl/private/ssl-cert-snakeoil.key ] && command -v make-ssl-cert >/dev/null; then

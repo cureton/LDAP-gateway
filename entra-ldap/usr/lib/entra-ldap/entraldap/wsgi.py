@@ -1,17 +1,19 @@
 """The password portal as a WSGI application, for Apache's mod_wsgi.
 
 entra-ldap-web runs the portal inside Apache, in a mod_wsgi daemon process
-that runs as the entra-ldap user, so it needs no port of its own. Nothing
-loads the secrets into its environment, so make_application() reads the
-files itself before it builds the app.
+that runs as the entra-ldap-web user (group entra-ldap, for the database), so
+it needs no port of its own. Nothing loads its secrets into its environment,
+so make_application() reads the files itself before it builds the app. It
+gets the public key, which seals new password hashes, and never the private
+key, which opens stored ones; nor the Graph client secret.
 """
 import logging
 import os
 import shlex
 
 CONFIG = "/etc/entra-ldap/config.yaml"
-# ENTRALDAP_KEY and the session key; the client and proxy secrets.
-ENV_FILES = ("/etc/entra-ldap/secrets.env", "/etc/entra-ldap/web.env")
+# The public key; the session key and the secret Apache sends.
+ENV_FILES = ("/etc/entra-ldap/public.env", "/etc/entra-ldap/portal.env")
 
 
 def read_env_file(path):

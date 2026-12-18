@@ -62,12 +62,13 @@ tenants:
     client_id: "22222222-0000-0000-0000-000000000000"
     client_secret_env: ENTRALDAP_WEB_CLIENT_SECRET
 """)
-    secrets = write(os.path.join(d, "secrets.env"),
-                    f"ENTRALDAP_KEY='{Vault.generate_key()}'\nENTRALDAP_PORTAL_SESSION_KEY='s3ss10n'\n")
-    web = write(os.path.join(d, "web.env"),
-                "ENTRALDAP_WEB_CLIENT_SECRET='client'\nENTRALDAP_PORTAL_PROXY_SECRET='from-apache'\n")
+    public = write(os.path.join(d, "public.env"),
+                   f"ENTRALDAP_PUBLIC_KEY='{Vault.public_key_of(Vault.generate_key())}'\n")
+    portal = write(os.path.join(d, "portal.env"),
+                   "ENTRALDAP_PORTAL_SESSION_KEY='s3ss10n'\nENTRALDAP_PORTAL_PROXY_SECRET='from-apache'\n")
     os.environ["ENTRALDAP_PORTAL_PROXY_SECRET"] = "stale"  # the file wins
-    app = make_application(cfg, (secrets, web))
+    os.environ.pop("ENTRALDAP_PRIVATE_KEY", None)
+    app = make_application(cfg, (public, portal))
     assert os.environ["ENTRALDAP_PORTAL_PROXY_SECRET"] == "from-apache"
     assert app.secret_key == "s3ss10n"
 

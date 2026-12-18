@@ -18,12 +18,15 @@ Directory semantics (Store.directory_rows):
   admin lock overrides both.
 """
 import json
+import logging
 import os
 import re
 import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+
+log = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -69,7 +72,7 @@ CREATE TABLE IF NOT EXISTS entra_users (
 -- with it adds the PBKDF2 hash).
 CREATE TABLE IF NOT EXISTS passwords (
     uid           TEXT PRIMARY KEY,
-    nt_hash_enc   TEXT NOT NULL,      -- Fernet-encrypted sambaNTPassword
+    nt_hash_enc   TEXT NOT NULL,      -- sambaNTPassword, sealed (passwords.Vault)
     pw_hash       TEXT NOT NULL,      -- pbkdf2 for LDAP simple bind
     pwd_last_set  INTEGER NOT NULL,
     changed_via   TEXT NOT NULL,      -- portal, admin, pdbedit-import, shadow-import
@@ -153,6 +156,7 @@ def suggest_username(upn, display_name=None):
 class Store:
     def __init__(self, path):
         self.path = path
+        new = not os.path.exists(path)
         # Several processes (LDAP server, portal, CLI) may open the DB at once:
         # schema creation is idempotent, migrations run under a write lock.
         c = sqlite3.connect(path, timeout=30, isolation_level=None)
@@ -171,6 +175,24 @@ class Store:
             c.executescript(SCHEMA)
         finally:
             c.close()
+        if new:
+            self._share_new_db()
+
+    def _share_new_db(self):
+        """Give a database just made the folder's group, read-write.
+
+        Whoever made it (the service, root or a member of the group running the
+        admin command), the others can use it. Made by root, it belongs to the
+        folder's owner (the service's user), as SQLite does for its journal
+        files; the folder's set-group-ID bit gives those the group.
+        """
+        try:
+            folder = os.stat(os.path.dirname(os.path.abspath(self.path)))
+            if os.geteuid() == 0:
+                os.chown(self.path, folder.st_uid, folder.st_gid)
+            os.chmod(self.path, 0o660)
+        except OSError as e:
+            log.warning("couldn't set the owner and mode of %s: %s", self.path, e)
 
     @contextmanager
     def _conn(self):
@@ -924,6 +946,21 @@ class Store:
         return sid
 
     # ---- password store -----------------------------------------------------
+    def rekey(self, vlt):
+        """Seal again with vlt's key pair each stored hash still sealed with the
+        old (pre-1.9.0) key, in one transaction. Returns how many Samba and
+        crypt hashes changed."""
+        done = []
+        with self._conn() as c:
+            for table, col in (("passwords", "nt_hash_enc"), ("unix_hashes", "hash_enc")):
+                n = 0
+                for uid, value in c.execute(f"SELECT uid, {col} FROM {table}").fetchall():
+                    if value and not vlt.is_current(value):
+                        c.execute(f"UPDATE {table} SET {col}=? WHERE uid=?", (vlt.seal(vlt.open(value)), uid))
+                        n += 1
+                done.append(n)
+        return tuple(done)
+
     def set_password(self, uid, nt_hash_enc, pw_hash, via, source=None, unix_hash_enc=None):
         """Set a new password. unix_hash_enc is its crypt hash for NIS, or None:
         then any older crypt hash is removed, so the old password stops working there."""

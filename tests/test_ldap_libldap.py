@@ -472,14 +472,14 @@ def main():
     threading.Thread(target=graph.serve_forever, daemon=True).start()
     graph_url = f"http://127.0.0.1:{graph.server_port}"
     key = Vault.generate_key()
-    env = dict(os.environ, ENTRALDAP_KEY=key)
+    env = dict(os.environ, ENTRALDAP_PRIVATE_KEY=key)
     for tls in (False, True):
         tmp = tempfile.mkdtemp()
         store = Store(os.path.join(tmp, "db.sqlite"))
         store.replace_entra_snapshot(TID, USERS)
         for oid, uid in ((ALICE, "alice"), (BOB, "bob"), (CAROL, "carol")):
             store.allocate(TID, oid, uid, (1001, 59999), [], source="test")
-        store.set_password("alice", Vault(key).seal(nt_hash(ALICE_PW)), hash_password(ALICE_PW), via="test")
+        store.set_password("alice", Vault(private_key=key).seal(nt_hash(ALICE_PW)), hash_password(ALICE_PW), via="test")
         proc, uri, port = start(tmp, env, graph_url, tls)
         try:
             check(uri, port)

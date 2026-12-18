@@ -7,8 +7,8 @@ Two packages:
                   the password portal's code, and the admin command
                   /usr/sbin/entra-ldap.
   entra-ldap-web  Apache with mod_auth_openidc, which signs people in and
-                  runs the portal through mod_wsgi (as the entra-ldap user,
-                  with no port of its own). It asks for the Entra tenant ID,
+                  runs the portal through mod_wsgi (as the entra-ldap-web
+                  user, with no port of its own). It asks for the Entra tenant ID,
                   the app's client ID and secret, the domain name and the
                   portal's host name.
 
@@ -20,16 +20,23 @@ Files
                                        (written by entra-ldap-web)
   /etc/entra-ldap/config.d/*.yaml      read after config.yaml, in name
                                        order; later files win
-  /etc/entra-ldap/secrets.env          ENTRALDAP_KEY and the portal session
-                                       key. BACK UP ENTRALDAP_KEY: without
+  /etc/entra-ldap/secrets.env          the private key, which opens the
+                                       stored password hashes (root only,
+                                       mode 600; systemd hands it to the
+                                       LDAP service). BACK IT UP: without
                                        it the stored Samba passwords can't
-                                       be decrypted.
-  /etc/entra-ldap/web.env              the client secret and the secret
-                                       Apache sends to the portal
-                                       (both .env files: root, group
-                                       entra-ldap, mode 640)
+                                       be opened.
+  /etc/entra-ldap/public.env           the public key, which seals new
+                                       password hashes (mode 644)
+  /etc/entra-ldap/web.env              the Graph client secret (root only,
+                                       mode 600; for the LDAP service)
+  /etc/entra-ldap/portal.env           the portal's session key and the
+                                       secret Apache sends it (user
+                                       entra-ldap-web, mode 400)
   /var/lib/entra-ldap/entraldap.db     the directory: uid/gid numbers,
-                                       passwords (kept on purge)
+                                       passwords (kept on purge); user
+                                       entra-ldap, group entra-ldap, mode
+                                       660, in a folder of mode 2770
 
 One app registration does both jobs: Apache signs people in with it, and
 the gateway reads users from Microsoft Graph with it. It needs the Web
@@ -75,5 +82,9 @@ The portal's errors are in Apache's error log (/var/log/apache2/error.log).
 A reload of Apache restarts it.
 
 The admin command runs "python3 -m entraldap" with this host's config and
-secrets, as the entra-ldap user; see /usr/share/doc/entra-ldap/technical.md.gz
-for every subcommand.
+secrets, as whoever runs it, so it reads and writes your files as you. Root
+can use it, and so can members of the group entra-ldap, which can read and
+change the database and seal new passwords with the public key (adduser
+alice entra-ldap). Opening stored hashes (export-nis --shadow, export-ldif
+--with-secrets) and reading users from Entra (sync) need root. See
+/usr/share/doc/entra-ldap/technical.md.gz for every subcommand.

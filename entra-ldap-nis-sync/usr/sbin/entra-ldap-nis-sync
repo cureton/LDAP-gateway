@@ -53,8 +53,9 @@ if ! flock -n 9; then
 	exit 0
 fi
 
-# Staging: the export runs as entra-ldap, into a folder only it (and root) can open.
-stage=$(runuser -u entra-ldap -- mktemp -d /var/lib/entra-ldap/nis-sync.XXXXXX)
+# Staging: a folder only root can open.
+umask 077
+stage=$(mktemp -d)
 cleanup() {
 	if [ -f "$stage/shadow" ]; then shred -u "$stage/shadow" || true; fi
 	rm -rf "$stage"

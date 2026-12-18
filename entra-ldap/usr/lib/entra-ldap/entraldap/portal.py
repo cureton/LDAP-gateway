@@ -15,7 +15,7 @@ import urllib.parse
 from flask import Flask, abort, g, redirect, render_template_string, request, session, url_for
 
 from . import unixcrypt
-from .config import vault
+from .config import sealer
 from .passwords import hash_password, nt_hash, policy_errors
 from .legacy import match
 from .proxyauth import CLAIMS_HEADER, SECRET_HEADER, parse_claims, proxy_trusted
@@ -408,7 +408,7 @@ def create_app(cfg, store=None, vlt=None):
     if not proxy_secret:
         raise SystemExit(f"set {pc['proxy_secret_env']}: the secret Apache sends in {SECRET_HEADER}")
     store = store or Store(cfg["db_path"])
-    vlt = vlt or vault(cfg)
+    vlt = vlt or sealer(cfg)  # it stores new passwords; it never opens stored ones
     tenants = {t["tenant_id"] for t in cfg["tenants"]}
     public_url = pc["public_url"].rstrip("/")
     https = public_url.startswith("https://")

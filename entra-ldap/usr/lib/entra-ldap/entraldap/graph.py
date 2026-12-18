@@ -53,6 +53,9 @@ class GraphClient:
     def token(self):
         if self._token and time.time() < self._token_exp - 60:
             return self._token
+        if not self.client_secret:
+            raise GraphError(f"no client secret for tenant {self.tenant_id}: its client_secret_env isn't set "
+                             "(on Debian it's in /etc/entra-ldap/web.env, which only root can read)")
         r = self._request(
             f"{self.authority}/{self.tenant_id}/oauth2/v2.0/token",
             data={"grant_type": "client_credentials",

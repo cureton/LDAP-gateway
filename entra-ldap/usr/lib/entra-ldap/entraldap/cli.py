@@ -13,50 +13,9 @@ def _fmt_ts(ts):
     return datetime.datetime.fromtimestamp(ts).isoformat(timespec="seconds") if ts else "never"
 
 
-# Options that name files. The entra-ldap wrapper runs the command as the
-# entra-ldap user from /var/lib/entra-ldap, and passes the folder it was run
-# from as ENTRALDAP_CWD: a relative path means that folder, as typed.
+# Options that name files: messages give their full path.
 FILE_OPTIONS = {"export-nis": ("passwd", "group", "shadow"), "export-ldif": ("output",),
                 "import-passwd": ("passwd", "group"), "import-smbpasswd": ("file",), "import-shadow": ("file",)}
-WRITABLE_HINT = "use a folder the entra-ldap user can write, such as /var/lib/entra-ldap/nis"
-
-
-def _abs(path):
-    if not path or path == "-":
-        return path
-    return os.path.normpath(os.path.join(os.environ.get("ENTRALDAP_CWD") or os.getcwd(), path))
-
-
-# Files the import commands read. Run by root through the Debian wrapper, the
-# CLI only opens them as root, then becomes the entra-ldap user and reads them
-# through the open handles: so a file only root can read, in a folder only root
-# can open, works as typed, and nothing is read as root.
-READ_OPTIONS = {"import-passwd": ("passwd", "group"), "import-smbpasswd": ("file",), "import-shadow": ("file",)}
-_OPENED = {}  # path -> open file, or the OSError opening it raised
-
-
-def _open_inputs(args):
-    for opt in READ_OPTIONS.get(args.cmd, ()):
-        path = getattr(args, opt, None)
-        if not path or path == "-" or path in _OPENED:
-            continue
-        try:
-            _OPENED[path] = open(path, "r", encoding="utf-8")  # read-only: O_RDONLY
-        except OSError as e:
-            _OPENED[path] = e
-
-
-def _drop_privileges():
-    """Become the user ENTRALDAP_RUN_AS names (the wrapper sets entra-ldap), if root."""
-    user = os.environ.pop("ENTRALDAP_RUN_AS", None)
-    if not user or os.geteuid() != 0:
-        return
-    import pwd
-    pw = pwd.getpwnam(user)
-    os.initgroups(user, pw.pw_gid)
-    os.setgid(pw.pw_gid)
-    os.setuid(pw.pw_uid)
-    os.environ.update(HOME=pw.pw_dir, USER=user, LOGNAME=user)
 
 
 def _who():
@@ -67,10 +26,7 @@ def _who():
 def _read(path):
     """A file's text, or exit with one line saying why it can't be read."""
     try:
-        got = _OPENED.get(path)
-        if isinstance(got, OSError):
-            raise got
-        with got or open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return f.read()
     except FileNotFoundError:
         sys.exit(f"no such file: {path}")
@@ -84,24 +40,42 @@ def _read(path):
 def _warn_if_shared(path):
     """Warn if a file of password hashes is readable by group or others."""
     import stat
-    got = _OPENED.get(path)
-    if got is not None and not isinstance(got, OSError):
-        mode = os.fstat(got.fileno()).st_mode
-    else:
-        try:
-            mode = os.stat(path).st_mode
-        except OSError:
-            return  # _read reports it
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return  # _read reports it
     if stat.S_ISREG(mode) and mode & (stat.S_IRGRP | stat.S_IROTH):
         print(f"warning: {path} is readable by other users; it contains password hashes", file=sys.stderr)
 
 
 def _write_error(path, e):
     if isinstance(e, PermissionError):
-        return f"can't write {path}: permission denied for user {_who()}: {WRITABLE_HINT}"
+        return f"can't write {path}: permission denied for user {_who()}"
     if isinstance(e, FileNotFoundError):
         return f"can't write {path}: its folder doesn't exist"
     return f"can't write {path}: {e.strerror or e}"
+
+
+def _check_db_access(path):
+    """Exit with one line if this user can't use the database.
+
+    The command runs as whoever runs it: the database's permissions decide.
+    SQLite needs to write the file and, for its journal, the folder.
+    """
+    folder = os.path.dirname(os.path.abspath(path))
+    if os.path.exists(path):
+        ok = os.access(path, os.R_OK | os.W_OK) and os.access(folder, os.W_OK | os.X_OK)
+    else:
+        ok = os.access(folder, os.W_OK | os.X_OK)
+    if ok:
+        return
+    import grp
+    try:
+        group = grp.getgrgid(os.stat(folder).st_gid).gr_name
+    except (OSError, KeyError):
+        group = None
+    sys.exit(f"can't open the database {path}: permission denied for user {_who()}"
+             + (f": run entra-ldap as root or as a member of the group {group}" if group else ""))
 
 
 def _tenant_for(cfg, tid):
@@ -224,7 +198,9 @@ def main(argv=None):
                     help="shadow file to write, with the crypt hashes (created readable by its owner only)")
     nx.add_argument("--password-field",
                     help="the passwd password field of every line (default 'x' with --shadow, else '*')")
-    sub.add_parser("gen-key", help="generate an encryption key for the password store")
+    sub.add_parser("gen-key", help="generate the key pair that seals stored password hashes")
+    sub.add_parser("public-key", help="print the public key of ENTRALDAP_PRIVATE_KEY")
+    sub.add_parser("rekey", help="seal stored hashes sealed with the old key (ENTRALDAP_KEY) with the key pair")
     hp = sub.add_parser("hash-password", help="hash a bind password for config.yaml")
     hp.add_argument("--password", help="(default: prompt)")
 
@@ -320,21 +296,30 @@ def main(argv=None):
 
     args = p.parse_args(argv)
     for opt in FILE_OPTIONS.get(args.cmd, ()):
-        if getattr(args, opt, None):
-            setattr(args, opt, _abs(getattr(args, opt)))
-    _open_inputs(args)
-    _drop_privileges()
+        path = getattr(args, opt, None)
+        if path and path != "-":
+            setattr(args, opt, os.path.abspath(path))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     if args.cmd == "gen-key":
         from .passwords import Vault
-        print(Vault.generate_key())
+        key = Vault.generate_key()
+        print(f"ENTRALDAP_PRIVATE_KEY='{key}'")
+        print(f"ENTRALDAP_PUBLIC_KEY='{Vault.public_key_of(key)}'")
+        return 0
+    if args.cmd == "public-key":
+        from .passwords import Vault
+        key = os.environ.get("ENTRALDAP_PRIVATE_KEY")
+        if not key:
+            sys.exit("set ENTRALDAP_PRIVATE_KEY")
+        print(Vault.public_key_of(key))
         return 0
     if args.cmd == "hash-password":
         print(config_mod.hash_password(args.password or getpass.getpass("Password: ")))
         return 0
 
     cfg = config_mod.load(args.config)
+    _check_db_access(cfg["db_path"])
     store = Store(cfg["db_path"])
     tenants = [t["tenant_id"] for t in cfg["tenants"]]
     px = cfg["posix"]
@@ -408,7 +393,7 @@ def main(argv=None):
         from .legacy import parse_smbpasswd
         _warn_if_shared(args.file)
         entries = parse_smbpasswd(_read(args.file))
-        vlt = config_mod.vault(cfg)
+        vlt = config_mod.sealer(cfg)
         rep = store.import_smbpasswd(entries, vlt.seal, args.overwrite, args.include_disabled,
                                      args.ignore_uid_mismatch, source=f"smbpasswd:{args.file}",
                                      dry_run=args.dry_run)
@@ -429,7 +414,7 @@ def main(argv=None):
         from .legacy import parse_shadow
         _warn_if_shared(args.file)
         entries = parse_shadow(_read(args.file))
-        vlt = config_mod.vault(cfg)
+        vlt = config_mod.sealer(cfg)
         rep = store.import_shadow(entries, vlt.seal, unixcrypt.usable, args.overwrite,
                                   source=f"shadow:{args.file}", dry_run=args.dry_run)
         tag = "would import" if args.dry_run else "imported"
@@ -606,13 +591,20 @@ def main(argv=None):
             if errs:
                 sys.exit("password " + "; ".join(errs))
             from . import unixcrypt
-            vlt = config_mod.vault(cfg)
+            vlt = config_mod.sealer(cfg)
             unix = unixcrypt.for_new_password(cfg["shadow"], store.has_unix_hash(args.uid), pw)
             store.set_password(args.uid, vlt.seal(nt_hash(pw)),
                                hash_password(pw), via="admin", source="cli",
                                unix_hash_enc=vlt.seal(unix) if unix else None)
             print("password set" + ("" if mp["tid"] or mp["local"] else
                                     "; it works once the account is linked to Entra or made local"))
+
+    elif args.cmd == "rekey":
+        try:
+            nt, unix = store.rekey(config_mod.vault(cfg))
+        except RuntimeError as e:
+            sys.exit(f"nothing changed: {e}")
+        print(f"sealed with the key pair: {nt} Samba hash(es), {unix} crypt hash(es)")
 
     elif args.cmd == "sync":
         from .server import Gateway

@@ -9,6 +9,7 @@ Run:  python tests/test_e2e.py      (Samba part is skipped if smbd is absent;
                                       it needs root to create a local Unix user)
 """
 import json
+import getpass
 import os
 import re
 import shutil
@@ -145,8 +146,14 @@ def apache_headers(claims, secret=PROXY_SECRET):
 
 
 def portal_client(cfg_path, claims, secret=PROXY_SECRET):
+    """The portal as Apache runs it: with the public key, never the private one."""
     from entraldap.portal import create_app
-    app = create_app(config_mod.load(cfg_path))
+    private = os.environ.pop("ENTRALDAP_PRIVATE_KEY", None)
+    try:
+        app = create_app(config_mod.load(cfg_path))
+    finally:
+        if private:
+            os.environ["ENTRALDAP_PRIVATE_KEY"] = private
     app.testing = True
     c = app.test_client()
     c.environ_base.update(apache_headers(claims, secret))
@@ -321,7 +328,9 @@ def test_end_to_end():
 
     tmp = tempfile.mkdtemp()
     os.chmod(tmp, 0o755)  # smbd serves a share from here as the mapped user
-    env = dict(os.environ, ENTRALDAP_KEY=Vault.generate_key(), ENTRALDAP_PORTAL_SESSION_KEY="x" * 32,
+    private_key = Vault.generate_key()
+    env = dict(os.environ, ENTRALDAP_PRIVATE_KEY=private_key, ENTRALDAP_PUBLIC_KEY=Vault.public_key_of(private_key),
+               ENTRALDAP_PORTAL_SESSION_KEY="x" * 32,
                ENTRALDAP_PORTAL_PROXY_SECRET=PROXY_SECRET)
     os.environ.update(env)
     ldap_port = free_port()
@@ -911,37 +920,76 @@ carol:garbage$$:19000::::::
         assert "can't be empty" in run_cli_err(cfg_path, env, "export-nis", "--passwd", "-", "--password-field", "a:b")
         print(cli("map", "ls"))
 
-        # --- File names are relative to the folder the command was run from ---
-        # The Debian wrapper runs the CLI from /var/lib/entra-ldap and passes the
-        # caller's folder as ENTRALDAP_CWD; here the CLI runs from the repository.
+        # --- File names are relative to the folder the command is run from ---
+        # The command runs as whoever runs it, from where they run it.
         caller = os.path.join(tmp, "caller")
         os.mkdir(caller)
-        env_c = dict(env, ENTRALDAP_CWD=caller)
-        err = run_cli_err(cfg_path, env_c, "export-nis", "--passwd", "mypasswd", "--group", "sub/../mygroup",
-                          "--shadow", "myshadow")
+        env_c = dict(env, PYTHONPATH=os.pathsep.join(filter(None, [ROOT, env.get("PYTHONPATH")])))
+
+        def cli_in(folder, *a, config=cfg_path):
+            return subprocess.run([sys.executable, "-m", "entraldap", "-c", config, *a], env=env_c,
+                                  cwd=folder, capture_output=True, text=True).stderr
+
+        err = cli_in(caller, "export-nis", "--passwd", "mypasswd", "--group", "sub/../mygroup", "--shadow", "myshadow")
         for name in ("passwd", "group", "shadow"):
             assert f"written to {caller}/my{name}" in err, err
             assert os.path.exists(os.path.join(caller, f"my{name}"))
-            assert not os.path.exists(os.path.join(ROOT, f"my{name}")), "not where the CLI runs"
-        err = run_cli_err(cfg_path, env_c, "import-smbpasswd", "--file", "nope.txt")
+            assert not os.path.exists(os.path.join(ROOT, f"my{name}")), "not where the code is"
+        err = cli_in(caller, "import-smbpasswd", "--file", "nope.txt")
         assert err.strip() == f"no such file: {caller}/nope.txt", err
-        err = run_cli_err(cfg_path, env_c, "import-passwd", "--passwd", "nope", "--group", "")
+        err = cli_in(caller, "import-passwd", "--passwd", "nope", "--group", "")
         assert err.strip() == f"no such file: {caller}/nope", err
         if os.geteuid() != 0:  # root reads and writes anything
             secret = os.path.join(caller, "locked.txt")
             open(secret, "w").close()
             os.chmod(secret, 0)
-            err = run_cli_err(cfg_path, env_c, "import-shadow", "--file", "locked.txt")
+            err = cli_in(caller, "import-shadow", "--file", "locked.txt")
             assert f"can't read {secret}: permission denied" in err and "run entra-ldap as root" in err, err
             assert "Traceback" not in err
             ro = os.path.join(caller, "ro")
             os.mkdir(ro, 0o555)
-            err = run_cli_err(cfg_path, env_c, "export-nis", "--passwd", "ro/passwd")
-            assert f"can't write {ro}/passwd: permission denied" in err and "/var/lib/entra-ldap/nis" in err, err
-            err = run_cli_err(cfg_path, env_c, "export-ldif", "-o", "ro/dir.ldif")
+            err = cli_in(caller, "export-nis", "--passwd", "ro/passwd")
+            assert err.splitlines()[-1] == f"can't write {ro}/passwd: permission denied for user {getpass.getuser()}", err
+            err = cli_in(caller, "export-ldif", "-o", "ro/dir.ldif")
             assert f"can't write {ro}/dir.ldif: permission denied" in err and "Traceback" not in err, err
-        err = run_cli_err(cfg_path, env_c, "export-nis", "--passwd", "nodir/passwd")
+            # The database's permissions decide who can use it.
+            ro_cfg = os.path.join(caller, "ro-db.yaml")
+            with open(ro_cfg, "w") as f:
+                f.write(f"db_path: {ro}/entraldap.db\n")
+            err = cli_in(caller, "map", "ls", config=ro_cfg)
+            assert err.startswith(f"can't open the database {ro}/entraldap.db: permission denied for user "), err
+            assert "member of the group" in err and "Traceback" not in err, err
+        # A new database is shared with its folder's group, read-write.
+        assert os.stat(cfg["db_path"]).st_mode & 0o777 == 0o660, oct(os.stat(cfg["db_path"]).st_mode)
+        err = cli_in(caller, "export-nis", "--passwd", "nodir/passwd")
         assert f"can't write {caller}/nodir/passwd: its folder doesn't exist" in err and "Traceback" not in err, err
+
+        # --- Stored hashes are sealed with the key pair; rekey moves old ones to it ---
+        from cryptography.fernet import Fernet
+        vlt = Vault(private_key=private_key)
+        db = sqlite3.connect(cfg["db_path"])
+        (sealed,) = db.execute("SELECT nt_hash_enc FROM passwords WHERE uid='alice'").fetchone()
+        assert Vault.is_current(sealed), sealed[:20]
+        try:
+            Vault(public_key=Vault.public_key_of(private_key)).open(sealed)
+        except RuntimeError as e:
+            assert "without the private key" in str(e)
+        else:
+            raise AssertionError("the public key opened a stored hash")
+        nt = vlt.open(sealed)
+        old_key = Fernet.generate_key().decode()
+        with db:
+            db.execute("UPDATE passwords SET nt_hash_enc=? WHERE uid='alice'",
+                       (Fernet(old_key.encode()).encrypt(nt.encode()).decode(),))
+        err = run_cli_err(cfg_path, env, "rekey")
+        assert "nothing changed" in err and "ENTRALDAP_KEY" in err, err
+        assert "sealed with the key pair: 1 Samba hash(es)" in run_cli(cfg_path, "rekey", env=dict(env, ENTRALDAP_KEY=old_key))
+        (resealed,) = db.execute("SELECT nt_hash_enc FROM passwords WHERE uid='alice'").fetchone()
+        assert Vault.is_current(resealed) and vlt.open(resealed) == nt
+        assert "sealed with the key pair: 0 Samba hash(es), 0 crypt hash(es)" in cli("rekey")
+        db.close()
+        err = run_cli_err(cfg_path, dict(env, ENTRALDAP_PRIVATE_KEY=""), "export-nis", "--shadow", "s", "--passwd", "p")
+        assert "set ENTRALDAP_PRIVATE_KEY" in err, err
 
         # --- Group members are listed alphabetically, ignoring case ---
         with open(os.path.join(caller, "empty"), "w"):

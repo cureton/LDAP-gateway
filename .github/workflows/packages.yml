@@ -69,13 +69,18 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get install -y --no-install-recommends ./dist/entra-ldap_*_all.deb
-          test -s /etc/entra-ldap/secrets.env
           entra-ldap --help >/dev/null
+          # The private key is root's; the public key is for anyone.
+          stat -c '%U:%G %a %n' /etc/entra-ldap/secrets.env /etc/entra-ldap/public.env
+          test "$(stat -c '%U:%G %a' /etc/entra-ldap/secrets.env)" = "root:root 600"
+          test "$(stat -c '%U:%G %a' /etc/entra-ldap/public.env)" = "root:root 644"
+          grep -q "^ENTRALDAP_PRIVATE_KEY='..*'$" /etc/entra-ldap/secrets.env
+          grep -q "^ENTRALDAP_PUBLIC_KEY='..*'$" /etc/entra-ldap/public.env
           # Apache runs the portal: there is no service of its own.
           test ! -e /usr/lib/systemd/system/entra-ldap-portal.service
           if dpkg -L entra-ldap | grep -q __pycache__; then exit 1; fi
 
-      - name: The admin command reads root-only files, then runs as entra-ldap
+      - name: The admin command runs as whoever runs it; the database's permissions decide
         run: |
           mkdir -m 700 /root/import && cd /root/import
           printf 'svcx:x:1777:1777:Service X,,,:/srv/svcx:/bin/sh\n' > passwd
@@ -85,15 +90,72 @@ jobs:
           echo "$out"
           echo "$out" | grep -q 'imported user  svcx'
           echo "$out" | grep -q 'imported group teamx'
-          test "$(stat -c %U /var/lib/entra-ldap/entraldap.db)" = entra-ldap
-          # Writes happen as entra-ldap: a folder only root can write is refused, clearly.
-          if entra-ldap export-nis --passwd out-passwd 2>err; then exit 1; fi
-          grep -q "can't write /root/import/out-passwd: permission denied for user entra-ldap" err
-          install -d -o entra-ldap -m 700 /var/lib/entra-ldap/nis
-          entra-ldap export-nis --passwd /var/lib/entra-ldap/nis/passwd
-          test "$(stat -c %U /var/lib/entra-ldap/nis/passwd)" = entra-ldap
-          grep -q '^svcx:\*:1777:1777:Service X,,,:/srv/svcx:' /var/lib/entra-ldap/nis/passwd
-          entra-ldap delete --uid svcx
+          # Made by root (no service runs here), the database is still the
+          # service's, shared with its group.
+          stat -c '%U:%G %a %n' /var/lib/entra-ldap /var/lib/entra-ldap/entraldap.db
+          test "$(stat -c '%U:%G %a' /var/lib/entra-ldap)" = "entra-ldap:entra-ldap 2770"
+          test "$(stat -c '%U:%G %a' /var/lib/entra-ldap/entraldap.db)" = "entra-ldap:entra-ldap 660"
+          # Root writes its files where it runs, as root.
+          entra-ldap export-nis --passwd out-passwd
+          test "$(stat -c %U out-passwd)" = root
+          grep -q '^svcx:\*:1777:1777:Service X,,,:/srv/svcx:' out-passwd
+          # While root has the database open, SQLite's -wal and -shm files
+          # belong to the database's owner, and the service's user can write.
+          python3 - <<'EOF' &
+          import sqlite3, time
+          c = sqlite3.connect("/var/lib/entra-ldap/entraldap.db")
+          c.execute("SELECT count(*) FROM accounts").fetchone()
+          open("/run/held", "w").close()
+          time.sleep(30)
+          EOF
+          held=$!
+          while [ ! -e /run/held ]; do sleep 0.2; done
+          stat -c '%U:%G %a %n' /var/lib/entra-ldap/entraldap.db-*
+          test "$(stat -c %U:%G /var/lib/entra-ldap/entraldap.db-wal)" = entra-ldap:entra-ldap
+          test "$(stat -c %U:%G /var/lib/entra-ldap/entraldap.db-shm)" = entra-ldap:entra-ldap
+          (cd / && runuser -u entra-ldap -- entra-ldap lock --uid svcx --reason "CI")
+          kill "$held"; wait "$held" || true
+          # Members of the group entra-ldap can use it, writing their own files
+          # as themselves; anyone else is refused, clearly.
+          useradd -m -G entra-ldap member
+          useradd -m outsider
+          runuser -u member -- sh -c 'cd && entra-ldap export-nis --group mygroup && entra-ldap unlock --uid svcx'
+          test "$(stat -c %U /home/member/mygroup)" = member
+          grep -q '^teamx:\*:1778:svcx$' /home/member/mygroup
+          if runuser -u outsider -- sh -c 'cd && entra-ldap map ls' 2>err; then exit 1; fi
+          cat err
+          grep -qx "can't open the database /var/lib/entra-ldap/entraldap.db: permission denied for user outsider: run entra-ldap as root or as a member of the group entra-ldap" err
+          (cd / && runuser -u entra-ldap -- entra-ldap delete --uid svcx)
+
+      - name: An upgrade from one key seals the stored hashes with the key pair
+        run: |
+          # A store from before 1.9.0: ENTRALDAP_KEY, and a hash it sealed.
+          old=$(python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')
+          python3 - "$old" <<'EOF'
+          import sqlite3, sys
+          from cryptography.fernet import Fernet
+          db = sqlite3.connect("/var/lib/entra-ldap/entraldap.db")
+          with db:
+              db.execute("INSERT INTO passwords (uid, nt_hash_enc, pw_hash, pwd_last_set, changed_via) VALUES (?,?,?,?,?)",
+                         ("legacy1", Fernet(sys.argv[1].encode()).encrypt(b"8846F7EAEE8FB117AD06BDD830B7586C").decode(), "", 0, "admin"))
+          EOF
+          printf "ENTRALDAP_KEY='%s'\nENTRALDAP_PORTAL_SESSION_KEY='x'\n" "$old" > /etc/entra-ldap/secrets.env
+          chmod 640 /etc/entra-ldap/secrets.env
+          /var/lib/dpkg/info/entra-ldap.postinst configure 1.8.0
+          cat /etc/entra-ldap/secrets.env | sed 's/=.*/=.../'
+          test "$(stat -c '%U:%G %a' /etc/entra-ldap/secrets.env)" = "root:root 600"
+          if grep -q '^ENTRALDAP_KEY=' /etc/entra-ldap/secrets.env; then exit 1; fi
+          set -a; . /etc/entra-ldap/secrets.env; set +a
+          PYTHONPATH=/usr/lib/entra-ldap python3 -P - <<'EOF'
+          import os, sqlite3
+          from entraldap.passwords import Vault
+          (v,) = sqlite3.connect("/var/lib/entra-ldap/entraldap.db").execute(
+              "SELECT nt_hash_enc FROM passwords WHERE uid='legacy1'").fetchone()
+          assert Vault.is_current(v), v[:10]
+          assert Vault(private_key=os.environ["ENTRALDAP_PRIVATE_KEY"]).open(v) == "8846F7EAEE8FB117AD06BDD830B7586C"
+          print("sealed with the key pair: OK")
+          EOF
+          python3 -c 'import sqlite3; db = sqlite3.connect("/var/lib/entra-ldap/entraldap.db"); db.execute("DELETE FROM passwords WHERE uid=?", ("legacy1",)); db.commit()'
 
       - name: entra-ldap-nis-sync installs the NIS files when they change
         env:
@@ -162,15 +224,38 @@ jobs:
           apache2ctl configtest
           grep -Eq '^ *WSGIScriptAlias +/ +/usr/share/entra-ldap-web/portal\.wsgi$' /etc/apache2/sites-available/entra-ldap-web.conf
           if grep -q ProxyPass /etc/apache2/sites-available/entra-ldap-web.conf; then exit 1; fi
-          stat -c '%U:%G %a %n' /etc/entra-ldap/secrets.env /etc/entra-ldap/web.env
-          # The portal as mod_wsgi loads it: as entra-ldap, reading the secrets itself.
+          grep -Eq 'WSGIDaemonProcess entra-ldap-portal user=entra-ldap-web group=entra-ldap ' /etc/apache2/sites-available/entra-ldap-web.conf
+          f=/etc/entra-ldap
+          stat -c '%U:%G %a %n' $f/secrets.env $f/web.env $f/portal.env $f/public.env
+          test "$(stat -c '%U:%G %a' $f/web.env)" = "root:root 600"
+          test "$(stat -c '%U:%G %a' $f/portal.env)" = "entra-ldap-web:root 400"
+          id entra-ldap-web
+          test "$(id -gn entra-ldap-web)" = entra-ldap
+          # The portal's user can't read the private key or the Graph client secret.
+          for s in secrets.env web.env; do
+            if runuser -u entra-ldap-web -- cat $f/$s >/dev/null 2>&1; then echo "the portal can read $s"; exit 1; fi
+          done
+          # The portal as mod_wsgi loads it: as entra-ldap-web, reading its own
+          # secrets and the public key, which seals a new hash but opens none.
           cd /var/lib/entra-ldap
-          runuser -u entra-ldap -- python3 -P -c '
-          import sys; sys.path.insert(0, "/usr/lib/entra-ldap")
+          runuser -u entra-ldap-web -- python3 -P -c '
+          import os, sqlite3, sys; sys.path.insert(0, "/usr/lib/entra-ldap")
           ns = {}; exec(open("/usr/share/entra-ldap-web/portal.wsgi").read(), ns)
           r = ns["application"].test_client().get("/")
           assert r.status_code == 403, r.status_code   # no proxy secret
-          print("portal.wsgi loads as entra-ldap: OK")'
+          assert "ENTRALDAP_PRIVATE_KEY" not in os.environ and "ENTRALDAP_WEB_CLIENT_SECRET" not in os.environ
+          from entraldap.config import load, sealer
+          v = sealer(load("/etc/entra-ldap/config.yaml"))
+          sealed = v.seal("x")
+          try:
+              v.open(sealed)
+          except RuntimeError:
+              pass
+          else:
+              raise AssertionError("the portal opened a sealed hash")
+          db = sqlite3.connect("/var/lib/entra-ldap/entraldap.db")
+          db.execute("BEGIN IMMEDIATE"); db.execute("COMMIT")   # it can write the database
+          print("portal.wsgi loads as entra-ldap-web: OK")'
 
       - uses: actions/upload-artifact@v7
         with:

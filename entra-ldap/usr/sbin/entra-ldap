@@ -1,28 +1,18 @@
 #!/bin/sh
 # entra-ldap: the gateway's admin command, with this host's configuration.
 #   entra-ldap unallocated | allocate --oid <oid> | map ls | passwd --uid <u> | ...
-# Run it as root. It loads the secrets; the command opens the files you give
-# it to import read-only as root, then runs as the entra-ldap user, reading
-# them through those handles. The database keeps its owner, and any file it
-# writes belongs to entra-ldap.
+# It runs as whoever runs it, and loads the secrets that user can read:
+#   root                      everything
+#   members of entra-ldap     the database and the public key: they can set
+#                             passwords, but not open stored hashes or sync
 set -e
 
-CONF=/etc/entra-ldap/config.yaml
 export PYTHONPATH=/usr/lib/entra-ldap
-
-if [ "$(id -u)" -eq 0 ]; then
-	set -a
-	for f in /etc/entra-ldap/secrets.env /etc/entra-ldap/web.env; do
-		if [ -r "$f" ]; then
-			. "$f"
-		fi
-	done
-	set +a
-	# It runs from a folder entra-ldap can open; file names given relative to
-	# the folder this was run from still mean that folder (ENTRALDAP_CWD).
-	export ENTRALDAP_CWD="$PWD"
-	cd /var/lib/entra-ldap
-	export ENTRALDAP_RUN_AS=entra-ldap     # the CLI switches to it after reading its input
-	exec python3 -P -m entraldap -c "$CONF" "$@"
-fi
-exec python3 -P -m entraldap -c "$CONF" "$@"
+set -a
+for f in /etc/entra-ldap/public.env /etc/entra-ldap/secrets.env /etc/entra-ldap/web.env; do
+	if [ -r "$f" ]; then
+		. "$f"
+	fi
+done
+set +a
+exec python3 -P -m entraldap -c /etc/entra-ldap/config.yaml "$@"

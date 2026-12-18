@@ -52,6 +52,6 @@ Description: keep an NIS master's files up to date from entra-ldap
  rebuilds the NIS maps, here or on an NIS master reached over SSH. A
  systemd timer runs it every 5 minutes once turned on.
  .
- The shadow file's password hashes are staged where only entra-ldap can
- read them, installed readable by root only and never shown in messages.
+ The shadow file's password hashes are staged where only root can read
+ them, installed readable by root only and never shown in messages.
  A run that would drop many accounts at once is refused until confirmed.

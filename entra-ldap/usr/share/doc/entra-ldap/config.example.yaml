@@ -45,8 +45,12 @@ password_policy:                 # enforced by the portal and `passwd` CLI
   min_character_classes: 3
   max_changes_per_hour: 5
 
+# The key pair (gen-key) sealing stored NT and crypt hashes. The public key
+# only seals new ones: it's all the portal gets. The private key opens them:
+# the LDAP service and root have it. Back it up.
 secrets:
-  key_env: ENTRALDAP_KEY         # Fernet key encrypting NT hashes at rest (gen-key)
+  private_key_env: ENTRALDAP_PRIVATE_KEY
+  public_key_env: ENTRALDAP_PUBLIC_KEY
 
 # crypt(3) hashes from /etc/shadow (import-shadow), for the move from NIS.
 # While enabled: export-nis --shadow writes them, LDAP logins accept them and

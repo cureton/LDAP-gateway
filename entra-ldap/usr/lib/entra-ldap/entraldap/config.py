@@ -33,7 +33,12 @@ DEFAULTS = {
                          "sambaForceLogoff": -1, "sambaRefuseMachinePwdChange": 0}},
     "password_policy": {"min_length": 12, "max_length": 128, "min_character_classes": 3,
                         "max_changes_per_hour": 5},
-    "secrets": {"key_env": "ENTRALDAP_KEY"},
+    # The key pair sealing stored hashes (gen-key). The private key opens them:
+    # the LDAP service and root have it. The public key only seals new ones:
+    # that's all the portal has. legacy_key_env: the key before 1.9.0, read
+    # only by rekey.
+    "secrets": {"private_key_env": "ENTRALDAP_PRIVATE_KEY", "public_key_env": "ENTRALDAP_PUBLIC_KEY",
+                "legacy_key_env": "ENTRALDAP_KEY"},
     # crypt(3) hashes imported from /etc/shadow, for the move from NIS. While
     # enabled they are exported to NIS (export-nis --shadow), LDAP logins
     # check them (an imported hash is the account's POSIX password until one is
@@ -73,17 +78,32 @@ def load(path):
             cfg = _merge(cfg, yaml.safe_load(f) or {})
     for t in cfg["tenants"]:
         t["tenant_id"] = norm_guid(t["tenant_id"])
+        # Only a sync needs it, and the portal can't read it.
         if "client_secret_env" in t:
-            t["client_secret"] = os.environ[t["client_secret_env"]]
+            t["client_secret"] = os.environ.get(t["client_secret_env"])
     if "uid_range" in cfg["posix"]:  # v1 name
         cfg["posix"]["id_range"] = cfg["posix"].pop("uid_range")
     return cfg
 
 
 def vault(cfg, required=True):
-    key = os.environ.get(cfg["secrets"]["key_env"])
+    """A Vault that can open stored hashes (and seal new ones): the private key."""
+    sc = cfg["secrets"]
+    key = os.environ.get(sc["private_key_env"])
     if not key:
         if required:
-            raise SystemExit(f"set {cfg['secrets']['key_env']} (generate with: python -m entraldap gen-key)")
+            raise SystemExit(f"set {sc['private_key_env']}: it opens the stored password hashes "
+                             "(on Debian it's in /etc/entra-ldap/secrets.env, which only root can read)")
         return None
-    return Vault(key)
+    return Vault(public_key=os.environ.get(sc["public_key_env"]) or None, private_key=key,
+                 legacy_key=os.environ.get(sc["legacy_key_env"]) or None)
+
+
+def sealer(cfg):
+    """A Vault that seals new hashes: the public key is enough."""
+    sc = cfg["secrets"]
+    public, private = os.environ.get(sc["public_key_env"]), os.environ.get(sc["private_key_env"])
+    if not (public or private):
+        raise SystemExit(f"set {sc['public_key_env']}: it seals new password hashes "
+                         "(on Debian it's in /etc/entra-ldap/public.env)")
+    return Vault(public_key=public or None, private_key=private or None)

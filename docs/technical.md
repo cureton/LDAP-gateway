@@ -163,6 +163,32 @@ imported with `import-smbpasswd` or `import-shadow`, or one an admin sets with
 Entra sign-in. Lock and unlock work as for any account. Linking it to an Entra
 user later clears the flag: from then on Entra decides.
 
+**Adding a local account**
+
+To add a new account that has no Entra identity, without importing it, use
+`add-local`. The account is local and active straight away:
+
+```
+entra-ldap add-local --uid backup --name "Backup Service"
+entra-ldap add-local --uid builder --name "Build Robot" --gid-number 100 --posix-only
+```
+
+- **Numbers.** It takes the next free number in `posix.id_range` as both
+  uid and gid, and a private group with that number, unless you give
+  `--uid-number` or `--gid-number`. `--gid-number` must be an existing
+  group, and the account joins it instead of getting its own.
+- **Home and shell** come from `posix.home_template` and
+  `posix.default_shell` unless you give `--home` or `--shell`.
+- **Password.** It asks for one, checked against `password_policy`.
+  `--password-stdin` reads it from standard input instead, and
+  `--no-password` leaves it to `passwd` later.
+- **`--posix-only`** stores no NT hash, so the account can't log in to Samba.
+  It can still log in to Linux over LDAP, and to NIS when a crypt hash is
+  kept: that needs `shadow.enabled` and `shadow.all_users`.
+  `passwd --uid NAME --posix-only` does the same for an existing account, and
+  removes any Samba password it had.
+- **Removing it:** `entra-ldap delete --uid NAME`. Its numbers are retired.
+
 **Deleting imported accounts you don't want**
 
 An import can bring in accounts you don't need. Delete them, as long as they
@@ -618,7 +644,8 @@ install, either reuse it or make two:
    python -m entraldap map ls               # UID / GID / STATUS / PASSWORD
    ```
    Admin commands: `passwd --uid alice` (reset), `passwd --uid alice --unlock`,
-   `passwd --uid alice --clear`.
+   `passwd --uid alice --clear`, `passwd --uid alice --posix-only` (no Samba
+   password), `add-local --uid backup` (an account with no Entra identity).
 
    Without the Debian package there is no `entra-ldap` command: where this
    document says `entra-ldap …`, run `python -m entraldap -c config.yaml …`.

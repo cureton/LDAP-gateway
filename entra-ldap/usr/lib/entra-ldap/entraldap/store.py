@@ -296,6 +296,43 @@ class Store:
             self._bump(c)
         return uid_number
 
+    def add_local(self, uid, name=None, uid_number=None, gid_number=None, home=None, shell=None,
+                  id_range=(1001, 59999), reserved=(), source="cli"):
+        """A new account with no Entra identity, active (local). Without
+        uid_number it gets the next free number in id_range; without
+        gid_number a user-private group of the same number, else it joins that
+        existing group. name is the GECOS full name."""
+        if not UID_RE.match(uid):
+            raise ValueError(f"invalid POSIX username: {uid!r}")
+        gecos = " ".join((name or "").replace(":", " ").replace(",", " ").split()) or None
+        with self._conn() as c:
+            self._check_name_free(c, uid)
+            upg = gid_number is None
+            if uid_number is None:
+                uid_number = self._next_free_id(c, *id_range, reserved=reserved)
+            else:
+                used = c.execute("SELECT uid FROM accounts WHERE uid_number=? OR (upg=1 AND gid_number=?)",
+                                 (uid_number, uid_number if upg else -1)).fetchone() \
+                    or (upg and c.execute("SELECT name AS uid FROM posix_groups WHERE gid_number=?",
+                                          (uid_number,)).fetchone())
+                if used:
+                    raise ValueError(f"number {uid_number} is already {used['uid']}'s")
+                if c.execute("SELECT 1 FROM retired_ids WHERE number=?", (uid_number,)).fetchone():
+                    raise ValueError(f"number {uid_number} is retired")
+            if upg:
+                gid_number = uid_number
+            elif not (c.execute("SELECT 1 FROM posix_groups WHERE gid_number=?", (gid_number,)).fetchone()
+                      or c.execute("SELECT 1 FROM accounts WHERE upg=1 AND gid_number=?",
+                                   (gid_number,)).fetchone()):
+                raise ValueError(f"no group with gid {gid_number} (create it with: group create)")
+            c.execute("""INSERT INTO accounts (uid, uid_number, gid_number, home, shell, upg,
+                           legacy_gecos, local, source, created_at) VALUES (?,?,?,?,?,?,?,1,?,?)""",
+                      (uid, uid_number, gid_number, home, shell, 1 if upg else 0, gecos, source, time.time()))
+            self._audit(c, None, None, uid, "added_local", source,
+                        f"uidNumber={uid_number} gidNumber={gid_number}")
+            self._bump(c)
+        return {"uid": uid, "uid_number": uid_number, "gid_number": gid_number, "upg": upg}
+
     def remove_mapping(self, tid=None, oid=None, uid=None, source="cli"):
         """Delete an account. Its numbers are retired, never re-issued."""
         with self._conn() as c:

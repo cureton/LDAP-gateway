@@ -751,6 +751,56 @@ def test_end_to_end():
         assert "imported user  svc1" in out and "SKIP  svc2: CONFLICT: uid 1031 was retired" in out, out
         assert wait_for(lambda: entry("svc1"))
         cli("delete", "--uid", "svc1")
+
+        # --- add-local: a new account with no Entra identity, active at once ---
+        def cli_pw(pw, *a):
+            return subprocess.run([sys.executable, "-m", "entraldap", "-c", cfg_path, *a, "--password-stdin"],
+                                  env=env, cwd=ROOT, input=pw + "\n", capture_output=True, text=True)
+        # (Explicit numbers: deleting them below retires them, and 1004 is dave's later.)
+        r = cli_pw("Svc-Local-Pass-9", "add-local", "--uid", "svclocal", "--name", "Local, Service:x",
+                   "--uid-number", "1050")
+        assert r.returncode == 0 and "added svclocal" in r.stdout and "(its own group)" in r.stdout, r
+        assert "password set" in r.stdout and "no Samba" not in r.stdout, r.stdout
+        e = wait_for(lambda: entry("svclocal"))
+        assert str(e.uidNumber.value) == str(e.gidNumber.value) == "1050" and e.gecos.value == "Local Service x", e
+        assert e.homeDirectory.value == "/home/svclocal" and e.loginShell.value == "/bin/bash", e
+        g = reader()
+        g.search(base, f"(&(objectClass=posixGroup)(gidNumber={e.uidNumber.value}))", attributes=["cn"])
+        assert [x.cn.value for x in g.entries] == ["svclocal"], "a private group of its own"
+        assert Connection(srv, f"uid=svclocal,ou=people,{base}", "Svc-Local-Pass-9").bind()
+        assert samba_view("svclocal").sambaNTPassword.value == nt_hash("Svc-Local-Pass-9")
+        assert "local Local Service x" in cli("imported")
+        # POSIX only: no Samba password; numbers and group given.
+        cli("group", "create", "--name", "builders", "--gid", "1040")
+        r = cli_pw("Posix-Only-Pass-9", "add-local", "--uid", "builder", "--uid-number", "1041",
+                   "--gid-number", "1040", "--shell", "/bin/sh", "--posix-only")
+        assert r.returncode == 0 and "uid 1041, gid 1040 (an existing group)" in r.stdout, r
+        assert "(no Samba password)" in r.stdout, r.stdout
+        e = wait_for(lambda: entry("builder"))
+        assert str(e.gidNumber.value) == "1040" and e.loginShell.value == "/bin/sh", e
+        assert Connection(srv, f"uid=builder,ou=people,{base}", "Posix-Only-Pass-9").bind()
+        b = samba_view("builder")
+        assert "sambaNTPassword" not in b and b.sambaAcctFlags.value.startswith("[DUX"), b
+        # passwd --posix-only drops an existing Samba password.
+        r = cli_pw("Svc-Local-Pass-8", "passwd", "--uid", "svclocal", "--posix-only")
+        assert r.returncode == 0 and "(no Samba password)" in r.stdout, r
+        assert wait_for(lambda: "sambaNTPassword" not in samba_view("svclocal"))
+        assert Connection(srv, f"uid=svclocal,ou=people,{base}", "Svc-Local-Pass-8").bind()
+        # Refusals: nothing is added.
+        for args, msg in ((["--uid", "svclocal"], "already used"),
+                          (["--uid", "nogroup1", "--gid-number", "1999"], "no group with gid 1999"),
+                          (["--uid", "dupnum", "--uid-number", "1041"], "already builder's"),
+                          (["--uid", "Bad Name"], "invalid POSIX username")):
+            r = cli_pw("Another-Pass-9", "add-local", *args)
+            assert r.returncode != 0 and msg in r.stderr, (args, r.stderr)
+        r = cli_pw("short", "add-local", "--uid", "weakpw")
+        assert r.returncode != 0 and "password" in r.stderr, r.stderr
+        assert "added nopw" in cli("add-local", "--uid", "nopw", "--uid-number", "1051", "--no-password")
+        assert wait_for(lambda: entry("nopw")) and not entry("weakpw") and not entry("nogroup1")
+        assert not Connection(srv, f"uid=nopw,ou=people,{base}", "anything").bind()
+        assert "deleted" in cli("delete", "--uid", "svclocal", "--uid", "builder", "--uid", "nopw")
+        assert wait_for(lambda: not entry("svclocal"))
+
         with open(os.path.join(tmp, "alice.txt"), "w") as f:
             f.write(f"alice:1001:{'X' * 32}:{nt_hash('Alice-Old-1')}:[U          ]:LCT-675C9A2B:\n")
         assert "already has a password set via portal" in cli("import-smbpasswd", "--file", os.path.join(tmp, "alice.txt"))

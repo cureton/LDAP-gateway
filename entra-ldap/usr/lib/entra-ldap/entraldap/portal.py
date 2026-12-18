@@ -364,7 +364,8 @@ AUDIT_PAGE = ADMIN_PAGE[:ADMIN_PAGE.index("<body>")].replace("<title>Directory a
 AUDIT_EVENTS = {
     "allocated": "account set up for an Entra user", "mapped": "account mapped", "unmapped": "account removed",
     "imported": "account imported", "linked": "linked to Entra", "unlinked": "unlinked from Entra",
-    "made_local": "made active without Entra", "local_ended": "no longer active without Entra",
+    "added_local": "account added without Entra", "made_local": "made active without Entra",
+    "local_ended": "no longer active without Entra",
     "deleted": "imported account deleted", "unretired": "number freed for reuse",
     "admin_locked": "locked by an admin", "admin_unlocked": "unlocked by an admin",
     "account_locked": "locked out (failed logins)", "account_unlocked": "lockout cleared", "locked": "locked out",

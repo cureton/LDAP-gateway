@@ -184,6 +184,34 @@ def _export_ldif(cfg, store, args):
     return 0
 
 
+def _new_password(cfg, uid, from_stdin=False):
+    """A new password, asked for twice (or one line of standard input), that
+    meets password_policy."""
+    from .passwords import policy_errors
+    if from_stdin:
+        pw = sys.stdin.readline().rstrip("\n")
+    else:
+        pw = getpass.getpass("New password: ")
+        if pw != getpass.getpass("Again: "):
+            sys.exit("passwords differ")
+    errs = policy_errors(pw, cfg["password_policy"], uid)
+    if errs:
+        sys.exit("password " + "; ".join(errs))
+    return pw
+
+
+def _set_password(cfg, store, uid, pw, posix_only=False):
+    """Store a password set by an admin: the NT hash for Samba (none with
+    posix_only), the PBKDF2 hash for LDAP binds and, per shadow, a crypt hash."""
+    from . import unixcrypt
+    from .passwords import hash_password, nt_hash
+    vlt = config_mod.sealer(cfg)
+    unix = unixcrypt.for_new_password(cfg["shadow"], store.has_unix_hash(uid), pw)
+    store.set_password(uid, "" if posix_only else vlt.seal(nt_hash(pw)), hash_password(pw),
+                       via="admin", source="cli", unix_hash_enc=vlt.seal(unix) if unix else None)
+    return "password set" + (" (no Samba password)" if posix_only else "")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="entra-ldap", description="LDAP server publishing Entra-backed POSIX/Samba accounts")
     p.add_argument("-c", "--config", default="config.yaml")
@@ -265,6 +293,20 @@ def main(argv=None):
         who = pl.add_mutually_exclusive_group(required=True)
         who.add_argument("--uid", help="username")
         who.add_argument("--all", action="store_true", help="every account, new ones included")
+    ad = sub.add_parser("add-local", help="add an account with no Entra identity, active at once "
+                        "(e.g. a service or POSIX-only user)")
+    ad.add_argument("--uid", required=True, help="username")
+    ad.add_argument("--name", help="full name (GECOS)")
+    ad.add_argument("--uid-number", type=int, help="default: the next free number in posix.id_range")
+    ad.add_argument("--gid-number", type=int,
+                    help="join this existing group (default: a private group with the uid's number)")
+    ad.add_argument("--home", help="default: posix.home_template")
+    ad.add_argument("--shell", help="default: posix.default_shell")
+    pwo = ad.add_mutually_exclusive_group()
+    pwo.add_argument("--posix-only", action="store_true",
+                     help="no Samba password: Linux, LDAP and NIS logins only")
+    pwo.add_argument("--no-password", action="store_true", help="set one later with: passwd --uid NAME")
+    ad.add_argument("--password-stdin", action="store_true", help="read the password from standard input")
     lc = sub.add_parser("local", help="keep an account with no Entra identity active anyway (or stop)")
     lc.add_argument("--uid", required=True, help="imported username")
     lc.add_argument("--off", action="store_true", help="inactive again, until linked")
@@ -285,6 +327,9 @@ def main(argv=None):
     pw.add_argument("--uid", required=True)
     pw.add_argument("--clear", action="store_true", help="remove the password (disables Samba login)")
     pw.add_argument("--unlock", action="store_true", help="clear Samba lockout only")
+    pw.add_argument("--posix-only", action="store_true",
+                    help="no Samba password (any old one goes): Linux, LDAP and NIS logins only")
+    pw.add_argument("--password-stdin", action="store_true", help="read the password from standard input")
 
     m = sub.add_parser("map", help="low-level mapping management").add_subparsers(dest="mcmd", required=True)
     a = m.add_parser("add", help="map with explicit numbers, e.g. to adopt existing file owners")
@@ -515,6 +560,22 @@ def main(argv=None):
                     tenants, s["max_staleness_seconds"], s["require_account_enabled"])):
                 print("accounts locked one by one stay locked: see `posix-password status`")
 
+    elif args.cmd == "add-local":
+        pw = None if args.no_password else _new_password(cfg, args.uid, args.password_stdin)
+        try:
+            res = store.add_local(args.uid, args.name, args.uid_number, args.gid_number,
+                                  args.home, args.shell, tuple(px["id_range"]), px["reserved_ids"],
+                                  source="cli")
+        except (ValueError, RuntimeError) as err:
+            sys.exit(str(err))
+        group = "its own group" if res["upg"] else "an existing group"
+        print(f"added {res['uid']}: uid {res['uid_number']}, gid {res['gid_number']} ({group}), "
+              "active without Entra")
+        if pw is not None:
+            print(_set_password(cfg, store, args.uid, pw, args.posix_only))
+        else:
+            print(f"no password yet: set one with: entra-ldap passwd --uid {args.uid}")
+
     elif args.cmd == "local":
         try:
             changed = store.set_local(args.uid, not args.off, source="cli")
@@ -580,7 +641,6 @@ def main(argv=None):
         print(f"unlocked {args.uid} (cleared: {', '.join(cleared)})")
 
     elif args.cmd == "passwd":
-        from .passwords import hash_password, nt_hash, policy_errors
         mp = store.get_mapping(args.uid)
         if not mp:
             sys.exit(f"no account {args.uid}")
@@ -592,20 +652,10 @@ def main(argv=None):
             store.clear_password(args.uid, "cli")
             print("password cleared")
         else:
-            pw = getpass.getpass("New password: ")
-            if pw != getpass.getpass("Again: "):
-                sys.exit("passwords differ")
-            errs = policy_errors(pw, cfg["password_policy"], args.uid)
-            if errs:
-                sys.exit("password " + "; ".join(errs))
-            from . import unixcrypt
-            vlt = config_mod.sealer(cfg)
-            unix = unixcrypt.for_new_password(cfg["shadow"], store.has_unix_hash(args.uid), pw)
-            store.set_password(args.uid, vlt.seal(nt_hash(pw)),
-                               hash_password(pw), via="admin", source="cli",
-                               unix_hash_enc=vlt.seal(unix) if unix else None)
-            print("password set" + ("" if mp["tid"] or mp["local"] else
-                                    "; it works once the account is linked to Entra or made local"))
+            print(_set_password(cfg, store, args.uid, _new_password(cfg, args.uid, args.password_stdin),
+                                args.posix_only)
+                  + ("" if mp["tid"] or mp["local"] else
+                     "; it works once the account is linked to Entra or made local"))
 
     elif args.cmd == "sync":
         from .server import Gateway

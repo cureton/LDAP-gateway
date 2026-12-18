@@ -148,7 +148,7 @@ def _export_ldif(cfg, store, args):
     """The directory as the server publishes it now: the reader's view, or
     with --with-secrets the samba account's (NT hashes included)."""
     from . import ldif
-    from .server import Gateway
+    from .server import DOMAIN_NAME, Gateway
     if args.with_secrets and not args.output:
         sys.exit("--with-secrets needs --output: the NT hashes are password-equivalent")
     gw = Gateway(cfg, store, config_mod.vault(cfg, required=args.with_secrets))
@@ -163,6 +163,12 @@ def _export_ldif(cfg, store, args):
     comments += [f"stale tenant {t}: no recent good sync" for t in stale]
 
     entries = tree.entries()
+    for name in {n.casefold(): n for n in args.samba_domain}.values():
+        if gw.domain_template is None:
+            sys.exit("--samba-domain: Samba is disabled (samba.enabled: false)")
+        if not DOMAIN_NAME.fullmatch(name):
+            sys.exit(f"--samba-domain {name}: not a NetBIOS name (letters, digits, . _ -; at most 15)")
+        entries.append(gw.domain_entry(name))
     if args.output:
         try:
             fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -191,6 +197,9 @@ def main(argv=None):
     ex.add_argument("--with-secrets", action="store_true",
                     help="include sambaNTPassword, as the samba bind account sees it; needs --output, "
                          "which is created readable by its owner only")
+    ex.add_argument("--samba-domain", metavar="NAME", action="append", default=[],
+                    help="add the sambaDomain entry under this name (repeatable): the server makes "
+                         "one for whatever name Samba asks for, so a plain export has none")
     nx = sub.add_parser("export-nis", help="write passwd and group files of the directory, for NIS")
     nx.add_argument("--passwd", metavar="FILE", help="passwd file to write ('-': standard output)")
     nx.add_argument("--group", metavar="FILE", help="group file to write ('-': standard output)")
@@ -200,7 +209,6 @@ def main(argv=None):
                     help="the passwd password field of every line (default 'x' with --shadow, else '*')")
     sub.add_parser("gen-key", help="generate the key pair that seals stored password hashes")
     sub.add_parser("public-key", help="print the public key of ENTRALDAP_PRIVATE_KEY")
-    sub.add_parser("rekey", help="seal stored hashes sealed with the old key (ENTRALDAP_KEY) with the key pair")
     hp = sub.add_parser("hash-password", help="hash a bind password for config.yaml")
     hp.add_argument("--password", help="(default: prompt)")
 
@@ -598,13 +606,6 @@ def main(argv=None):
                                unix_hash_enc=vlt.seal(unix) if unix else None)
             print("password set" + ("" if mp["tid"] or mp["local"] else
                                     "; it works once the account is linked to Entra or made local"))
-
-    elif args.cmd == "rekey":
-        try:
-            nt, unix = store.rekey(config_mod.vault(cfg))
-        except RuntimeError as e:
-            sys.exit(f"nothing changed: {e}")
-        print(f"sealed with the key pair: {nt} Samba hash(es), {unix} crypt hash(es)")
 
     elif args.cmd == "sync":
         from .server import Gateway

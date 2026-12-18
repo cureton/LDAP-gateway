@@ -346,6 +346,33 @@ sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
 sambaNTPassword: 8846F7EA…       (role: samba only)
 ```
 
+### One SAM domain under any name
+
+There is one SAM database, with one domain SID (`samba.domain_sid`, or one
+generated once and kept in the database). Every Samba server reads the same
+users and groups. The domain name is the only thing that differs between
+servers, and it's only used when Samba looks up its domain entry:
+
+```
+(&(objectClass=sambaDomain)(sambaDomainName=FILESRV))
+```
+
+entra-ldap answers with `sambaDomainName=FILESRV,<base>`, giving the name
+from the filter and the shared SID. A server named CURETONTRIXIE gets
+`sambaDomainName=CURETONTRIXIE,<base>`, with the same SID. A search must name
+the domain: `(objectClass=sambaDomain)` on its own finds none. A search or
+compare on that DN works too. The name must be a NetBIOS name: letters,
+digits, `.`, `_` and `-`, at most 15 characters.
+
+- **Nothing to configure.** There's no `samba.domain` setting. The server
+  logs a warning if the config still has one, and ignores it.
+- **The `sambaNext*Rid` counters** that Samba writes to its domain entry are
+  shared by every name.
+- **Users carry no `sambaDomainName`.** Samba takes each one as an account
+  of its own domain.
+- **Each name is logged** the first time it's asked for, with the client's
+  address.
+
 ## Debian packages
 
 The repository is a Debian source package. `debian/` holds the packaging
@@ -405,6 +432,10 @@ write. Delete a file `--with-secrets` wrote when you're done with it.
 - Linked accounts carry `userPrincipalName`, which OpenLDAP's standard
   schemas don't define: load a schema with it first, or leave it out
   (`grep -v '^userPrincipalName:'`).
+- There's no `sambaDomain` entry, because the server makes one for each name
+  Samba asks for. Add one with `--samba-domain NAME` (you can repeat it).
+  Samba makes its own entry when it finds none, with a new SID that doesn't
+  match the users'.
 - `--with-secrets` adds `sambaNTPassword`, which is as good as the password
   for Samba logins. It needs `-o`, and creates that file (it won't overwrite
   one) readable by its owner only.
@@ -671,7 +702,7 @@ portal has no port of its own.
 
 ```ini
 [global]
-  netbios name = FILESRV          # must equal samba.domain in config.yaml
+  netbios name = FILESRV          # any name: entra-ldap answers to it
   workgroup = CONTOSO
   server role = standalone server
   passdb backend = ldapsam:ldaps://ldap.contoso.com

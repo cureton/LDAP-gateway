@@ -310,6 +310,9 @@ def check_export(uri, tmp, env):
     assert r.stdout.startswith("# entra-ldap directory") and "sambaNTPassword" not in r.stdout
     assert "--output" in cli("export-ldif", "--with-secrets", ok=False).stderr
     assert "exists" in cli("export-ldif", "-o", os.path.join(tmp, "export-sssd.ldif"), ok=False).stderr
+    r = cli("export-ldif", "--samba-domain", "FILESRV", "--samba-domain", "filesrv", "--samba-domain", "OTHER")
+    assert r.stdout.count("dn: sambaDomainName=") == 2 and f"dn: sambaDomainName=OTHER,{BASE}" in r.stdout
+    assert "NetBIOS" in cli("export-ldif", "--samba-domain", "NAME-LONGER-THAN-15", ok=False).stderr
 
 
 # ---- setup --------------------------------------------------------------------------
@@ -348,7 +351,6 @@ def start(tmp, env, graph_url, tls):
         listen["tls_cert"], listen["tls_key"] = make_cert(tmp)
     cfg = {"listen": listen, "base_dn": BASE, "db_path": os.path.join(tmp, "db.sqlite"),
            "sync": {"interval_seconds": 600, "max_staleness_seconds": 600},
-           "samba": {"domain": "FILESRV"},
            "access": {"allow_anonymous": False, "bind_accounts": [
                {"dn": f"cn=sssd,{BASE}", "password_hash": hash_password(READER_PW), "role": "reader"},
                {"dn": f"cn=samba,{BASE}", "password_hash": hash_password(SAMBA_PW), "role": "samba"}]},
@@ -446,7 +448,42 @@ def check(uri, port):
         {"sambaBadPasswordCount": ["2"]}
     assert s.modify(f"uid=alice,{PEOPLE}", [("uidNumber", ["0"])]) == 53, "only lockout data is writable"
     assert s.modify(f"uid=alice,{PEOPLE}", [("sambaBadPasswordCount", ["0"])]) == 0
+    assert "sambaDomainName" not in s.search(BASE, 2, "(uid=alice)")[1][f"uid=alice,{PEOPLE}"]
+
+    # One SAM domain, answering to whatever name Samba asks for.
+    dom = lambda name: f"(&(objectClass=sambaDomain)(sambaDomainName={name}))"  # noqa: E731
+    rc, r = s.search(BASE, 2, dom("FILESRV"), ["sambaDomainName", "sambaSID", "sambaLockoutThreshold"])
+    assert rc == 0 and list(r) == [f"sambaDomainName=FILESRV,{BASE}"], r
+    sid = r[f"sambaDomainName=FILESRV,{BASE}"]["sambaSID"][0]
+    assert sid.startswith("S-1-5-21-") and r[f"sambaDomainName=FILESRV,{BASE}"]["sambaLockoutThreshold"] == ["5"]
+    rc, r = s.search(BASE, 2, dom("CuretonTrixie"), ["sambaDomainName", "sambaSID"])
+    assert r == {f"sambaDomainName=CuretonTrixie,{BASE}":
+                 {"sambaDomainName": ["CuretonTrixie"], "sambaSID": [sid]}}, r
+    a = s.search(BASE, 2, "(uid=alice)", ["sambaSID"])[1][f"uid=alice,{PEOPLE}"]["sambaSID"][0]
+    assert a == f"{sid}-3002", "users are in the one domain"
+    assert s.search(BASE, 2, "(objectClass=sambaDomain)")[1] == {}, "a search must name the domain"
+    assert s.search(BASE, 2, "(|(sambaDomainName=A)(sambaDomainName=B))", ["1.1"])[1] == \
+        {f"sambaDomainName=A,{BASE}": {}, f"sambaDomainName=B,{BASE}": {}}
+    assert s.search(BASE, 2, "(&(sambaDomainName=A)(!(sambaDomainName=A)))")[1] == {}
+    assert s.search(BASE, 1, dom("A"), ["1.1"])[1] == {f"sambaDomainName=A,{BASE}": {}}
+    assert s.search(PEOPLE, 2, dom("A"))[1] == {}, "out of scope"
+    assert s.search(BASE, 2, dom("NAME-LONGER-THAN-15"))[1] == {}
+    assert s.search(BASE, 2, dom("BAD*NAME"))[1] == {}
+    rc, r = s.search(f"sambaDomainName=Other,{BASE}", 0, "(objectClass=*)", ["sambaDomainName", "sambaSID"])
+    assert rc == 0 and r[f"sambaDomainName=OTHER,{BASE}"] == {"sambaDomainName": ["OTHER"], "sambaSID": [sid]}, r
+    assert s.search(f"sambaDomainName=NAME-LONGER-THAN-15,{BASE}", 0, "(objectClass=*)")[0] == 32
+    assert s.compare(f"sambaDomainName=XYZ,{BASE}", "sambaSID", sid) == 6
+    # Samba's RID counters are shared by every name.
+    assert s.modify(f"sambaDomainName=FILESRV,{BASE}", [("sambaNextRid", ["4242"])]) == 0
+    assert s.search(BASE, 2, dom("CURETONTRIXIE"), ["sambaNextRid"])[1] == \
+        {f"sambaDomainName=CURETONTRIXIE,{BASE}": {"sambaNextRid": ["4242"]}}
+    assert s.modify(f"sambaDomainName=X,{BASE}", [("sambaSID", ["S-1-5-21-1-2-3"])]) == 53
     s.close()
+    r = Client(uri)
+    assert r.bind(f"cn=sssd,{BASE}", READER_PW) == 0
+    assert list(r.search(BASE, 2, dom("FILESRV"), ["1.1"])[1]) == [f"sambaDomainName=FILESRV,{BASE}"]
+    assert r.modify(f"sambaDomainName=FILESRV,{BASE}", [("sambaNextRid", ["1"])]) == 53
+    r.close()
 
 
 def garbage(port, tls):

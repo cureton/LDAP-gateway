@@ -13,12 +13,6 @@ if [ "$1" = configure ]; then
 	# running the admin command, which runs as whoever runs it. The
 	# set-group-ID bit gives SQLite's journal files the group too.
 	install -d -o entra-ldap -g entra-ldap -m 2770 /var/lib/entra-ldap
-	for f in /var/lib/entra-ldap/*.db /var/lib/entra-ldap/*.db-wal /var/lib/entra-ldap/*.db-shm /var/lib/entra-ldap/*.db-journal; do
-		if [ -f "$f" ]; then
-			chgrp entra-ldap "$f"
-			chmod 660 "$f"
-		fi
-	done
 
 	# The key pair that seals stored password hashes. Made once and never
 	# replaced: without the private key the stored hashes can't be opened.
@@ -28,19 +22,12 @@ if [ "$1" = configure ]; then
 	if ! grep -q "^ENTRALDAP_PRIVATE_KEY='..*'" "$SECRETS" 2>/dev/null; then
 		private=$(entra-ldap gen-key | sed -n "s/^ENTRALDAP_PRIVATE_KEY='\(.*\)'\$/\1/p")
 		[ -n "$private" ]
-		# Before 1.9.0 one key (ENTRALDAP_KEY) sealed and opened everything:
-		# keep it until rekey has moved what it sealed to the key pair.
-		legacy=$(sed -n "s/^ENTRALDAP_KEY='\(.*\)'\$/\1/p" "$SECRETS" 2>/dev/null || true)
 		(
 			umask 077
 			{
 				echo "# Made by the entra-ldap package. Back up ENTRALDAP_PRIVATE_KEY: without"
 				echo "# it the password hashes stored in /var/lib/entra-ldap can't be opened."
 				echo "ENTRALDAP_PRIVATE_KEY='$private'"
-				if [ -n "$legacy" ]; then
-					echo "# The key before 1.9.0, until 'entra-ldap rekey' has run."
-					echo "ENTRALDAP_KEY='$legacy'"
-				fi
 			} > "$SECRETS.new"
 		)
 		mv "$SECRETS.new" "$SECRETS"
@@ -53,16 +40,6 @@ if [ "$1" = configure ]; then
 		"$public" > "$PUBLIC.new"
 	chmod 644 "$PUBLIC.new"
 	mv "$PUBLIC.new" "$PUBLIC"
-
-	# Hashes still sealed with the old key: seal them with the key pair, then
-	# forget the old key.
-	if grep -q "^ENTRALDAP_KEY=" "$SECRETS"; then
-		if (cd / && entra-ldap rekey); then
-			sed -i "/^# The key before 1.9.0/d; /^ENTRALDAP_KEY=/d" "$SECRETS"
-		else
-			echo "entra-ldap: couldn't seal the stored hashes with the new key pair; the old key stays in $SECRETS. Run 'entra-ldap rekey' again." >&2
-		fi
-	fi
 
 	# The self-signed certificate the default config uses for LDAPS.
 	if [ ! -e /etc/ssl/private/ssl-cert-snakeoil.key ] && command -v make-ssl-cert >/dev/null; then

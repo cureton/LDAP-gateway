@@ -1,5 +1,9 @@
 """LDAP front end and the periodic Entra sync, on asyncio.
 
+Samba's domain entry (sambaDomainName=<name>,<base>) is made per request: it
+answers to whatever name Samba asks for, with the one persistent domain SID.
+Users and groups are the same whichever Samba server reads them.
+
 Views (chosen per connection after bind):
   role "samba"  - full tree incl. sambaNTPassword; may write Samba runtime attrs
   role "reader" - posix + samba attrs, no password hashes
@@ -35,6 +39,8 @@ SAMBA_USER_WRITABLE = {"sambabadpasswordcount": "sambaBadPasswordCount",
                        "sambalogofftime": "sambaLogoffTime",
                        "sambaacctflags": "sambaAcctFlags"}
 SAMBA_DOMAIN_WRITABLE = {"sambanextrid", "sambanextuserrid", "sambanextgrouprid"}
+# A name the domain entry answers to: a NetBIOS name (at most 15 characters).
+DOMAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,14}")
 
 MAX_CONNECTIONS = 512
 IDLE_TIMEOUT = 3600      # seconds a connection may wait between messages
@@ -59,7 +65,17 @@ def acct_flags(has_password, locked):
     return "[" + flags.ljust(11) + "]"
 
 
-def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_secrets=False, groups=()):
+def domain_attrs(cfg, domain_sid, domain_extra=None):
+    """The sambaDomain entry's attributes, all but its name (Gateway.domain_entry)."""
+    smb = cfg["samba"]
+    dom = {"objectClass": ["top", "sambaDomain"], "sambaSID": [domain_sid],
+           "sambaAlgorithmicRidBase": [str(smb["algorithmic_rid_base"])]}
+    dom.update({k: [str(v)] for k, v in smb["policy"].items()})
+    dom.update({k: [v] for k, v in (domain_extra or {}).items()})
+    return dom
+
+
+def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, groups=()):
     base_dn, posix, smb = cfg["base_dn"], cfg["posix"], cfg["samba"]
     esc = dnlib.escape_value
     tree = Directory()
@@ -68,13 +84,6 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
     tree.add(f"ou=groups,{base_dn}", {"objectClass": ["top", "organizationalUnit"], "ou": ["groups"]})
     samba = smb["enabled"] and domain_sid
     rid_base = smb["algorithmic_rid_base"]
-
-    if samba:
-        dom = {"objectClass": ["top", "sambaDomain"], "sambaDomainName": [smb["domain"]],
-               "sambaSID": [domain_sid], "sambaAlgorithmicRidBase": [str(rid_base)]}
-        dom.update({k: [str(v)] for k, v in smb["policy"].items()})
-        dom.update({k: [v] for k, v in (domain_extra or {}).items()})
-        tree.add(f"sambaDomainName={esc(smb['domain'])},{base_dn}", dom)
 
     for r in rows:
         uid = r["uid"]
@@ -121,7 +130,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, domain_extra=None, include_
             attrs["sambaPrimaryGroupSID"] = [f"{domain_sid}-{gid * 2 + rid_base + 1}"]
             attrs["sambaAcctFlags"] = [acct_flags(has_pw, s.get("locked") == "1")]
             attrs["sambaPwdLastSet"] = [str(r["pwd_last_set"] or 0)]
-            attrs["sambaDomainName"] = [smb["domain"]]
+            # No sambaDomainName: Samba takes each account as its own domain's.
             for k in ("sambaBadPasswordCount", "sambaBadPasswordTime", "sambaLogonTime", "sambaLogoffTime"):
                 if k in s:
                     attrs[k] = [s[k]]
@@ -171,8 +180,10 @@ class Gateway:
         self.generation = -1
         self.tree = self.secret_tree = build_tree(cfg, [])
         base = cfg["base_dn"]
+        self.base_dn = dnlib.parse(base)
         self.people_dn = dnlib.parse(f"ou=people,{base}")
-        self.domain_dn = dnlib.parse(f"sambaDomainName={dnlib.escape_value(cfg['samba']['domain'])},{base}")
+        self.domain_template = None  # domain_attrs(), once republish has the SID
+        self.domain_names = set()    # names answered to so far (logged once each)
         self.bind_accounts = [(dnlib.parse(a["dn"]), a) for a in cfg["access"]["bind_accounts"]]
         self.clients = {t["tenant_id"]: GraphClient(
             t["tenant_id"], t["client_id"], t["client_secret"],
@@ -183,6 +194,42 @@ class Gateway:
 
     def domain_sid(self):
         return self.cfg["samba"]["domain_sid"] or self.store.domain_sid()
+
+    # ---- Samba's domain entry, made for the name asked for ---------------
+    def domain_name_of(self, dn):
+        """The name in sambaDomainName=<name>,<base>, or None. DNs are case-folded,
+        so the name comes back in upper case, as Samba writes NetBIOS names."""
+        if self.domain_template is None or dn[1:] != self.base_dn or len(dn[0]) != 1:
+            return None
+        attr, value = dn[0][0]
+        return value.upper() if attr == "sambadomainname" and DOMAIN_NAME.fullmatch(value) else None
+
+    def domain_entry(self, name, peer=None):
+        if name.casefold() not in self.domain_names:
+            self.domain_names.add(name.casefold())
+            log.info("Samba domain %s (asked for by %s): answered with SID %s",
+                     name, peer, self.domain_template["sambaSID"][0])
+        base = self.cfg["base_dn"]
+        return Entry(f"sambaDomainName={dnlib.escape_value(name)},{base}",
+                     {**self.domain_template, "sambaDomainName": [name]})
+
+    def domain_entries(self, base, scope, flt, peer=None):
+        """Domain entries in scope of a search: one for each name its filter
+        asks for by equality, and for its base DN if that names one."""
+        if self.domain_template is None:
+            return []
+        names = {}
+        for n in _equality_values(flt, "sambadomainname"):
+            if DOMAIN_NAME.fullmatch(n):
+                names.setdefault(n.casefold(), n)
+        if (n := self.domain_name_of(base)) is not None:
+            names.setdefault(n.casefold(), n)
+        out = []
+        for n in names.values():
+            dn = dnlib.parse(f"sambaDomainName={dnlib.escape_value(n)},{self.cfg['base_dn']}")
+            if (dn == base if scope == 0 else dn[1:] == base if scope == 1 else dnlib.is_under(dn, base)):
+                out.append(self.domain_entry(n, peer))
+        return out
 
     def user_for_dn(self, dn, active_only=True):
         """The account row for uid=<u>,ou=people,<base>, or None."""
@@ -211,8 +258,9 @@ class Gateway:
                  for v in [self.store.meta_get(f"samba_domain:{a}")] if v is not None}
         extra = {self._canon_domain_attr(k): v for k, v in extra.items()}
         groups = self.store.posix_groups()
-        tree = build_tree(self.cfg, rows, sid, self.vault, extra, include_secrets=False, groups=groups)
-        secret_tree = build_tree(self.cfg, rows, sid, self.vault, extra, include_secrets=True, groups=groups)
+        tree = build_tree(self.cfg, rows, sid, self.vault, include_secrets=False, groups=groups)
+        secret_tree = build_tree(self.cfg, rows, sid, self.vault, include_secrets=True, groups=groups)
+        self.domain_template = domain_attrs(self.cfg, sid, extra) if sid else None
         self.rows_by_uid = {r["uid"].casefold(): r for r in rows}
         self.active_by_uid = {r["uid"].casefold(): r for r in rows if r["active"]}
         self.tree, self.secret_tree = tree, secret_tree
@@ -234,7 +282,7 @@ class Gateway:
     def apply_samba_modify(self, dn, changes):
         """Store Samba's writes. `changes` maps lower-case attribute to
         (operation, name, values). Raises LDAPError if any isn't allowed."""
-        if dn == self.domain_dn:
+        if self.domain_name_of(dn) is not None:  # every name shares the one domain
             bad = set(changes) - SAMBA_DOMAIN_WRITABLE
             if bad:
                 raise LDAPError(A.UNWILLING_TO_PERFORM, f"not writable: {sorted(bad)}")
@@ -466,9 +514,9 @@ class Connection:
             self._require_bind()
             base = self._dn(req["baseObject"])
             tree = self._tree()
-            if tree.get(base) is None:
+            if tree.get(base) is None and self.gw.domain_name_of(base) is None:
                 raise LDAPError(A.NO_SUCH_OBJECT, "no such entry")
-            entries = tree.scope(base, scope)
+            entries = tree.scope(base, scope) + self.gw.domain_entries(base, scope, flt, self.peer)
 
         sent = 0
         for e in entries:
@@ -489,7 +537,10 @@ class Connection:
         attr = A.text(req["ava"]["attributeDesc"])
         if attr.split(";", 1)[0].lower() in SECRET_ATTRS:  # no hash oracle via compare
             raise LDAPError(A.INSUFFICIENT_ACCESS_RIGHTS)
-        e = self._tree().get(self._dn(req["entry"]))
+        dn = self._dn(req["entry"])
+        e = self._tree().get(dn)
+        if e is None and (name := self.gw.domain_name_of(dn)) is not None:
+            e = self.gw.domain_entry(name, self.peer)
         if e is None:
             raise LDAPError(A.NO_SUCH_OBJECT, "no such entry")
         found = equals(e, attr, A.text(req["ava"]["assertionValue"]))
@@ -516,6 +567,18 @@ class Connection:
 # --------------------------------------------------------------------------- #
 # Service
 # --------------------------------------------------------------------------- #
+def _equality_values(f, attr):
+    """Values a decoded Filter asks attribute `attr` (lower case) to equal."""
+    kind, v = f.getName(), f.getComponent()
+    if kind in ("and", "or"):
+        return [x for c in v for x in _equality_values(c, attr)]
+    if kind == "not":
+        return _equality_values(v, attr)
+    if kind == "equalityMatch" and A.text(v["attributeDesc"]).split(";", 1)[0].lower() == attr:
+        return [A.text(v["assertionValue"])]
+    return []
+
+
 async def _every(seconds, fn, now):
     while True:
         if not now:
@@ -561,4 +624,7 @@ async def _main(cfg):
 
 
 def serve(cfg):
+    if "domain" in cfg["samba"]:
+        log.warning("samba.domain is ignored: the domain entry answers to the name each "
+                    "Samba server asks for; remove it from the config")
     asyncio.run(_main(cfg))

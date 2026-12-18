@@ -27,13 +27,12 @@ posix:
 
 samba:
   enabled: true
-  # MUST equal the Samba server's SAM domain:
-  #   standalone file server -> its "netbios name" (e.g. FILESRV)
-  #   classic NT4-style PDC   -> its "workgroup"
-  domain: FILESRV
+  # No domain name to set: the domain entry answers to the name each Samba
+  # server asks for (its netbios name, or its workgroup as an NT4-style PDC),
+  # all with the one SID below, so any number of servers can share it.
   domain_sid: null               # null = generate once and keep in the DB
   algorithmic_rid_base: 1000     # user RID = uidNumber*2+1000, group RID = gid*2+1001
-  policy:                        # published on sambaDomainName=<domain>; Samba enforces lockout
+  policy:                        # published on every sambaDomainName=<name>; Samba enforces lockout
     sambaMinPwdLength: 12
     sambaLockoutThreshold: 5
     sambaLockoutDuration: 900

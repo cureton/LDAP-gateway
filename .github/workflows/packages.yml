@@ -127,36 +127,6 @@ jobs:
           grep -qx "can't open the database /var/lib/entra-ldap/entraldap.db: permission denied for user outsider: run entra-ldap as root or as a member of the group entra-ldap" err
           (cd / && runuser -u entra-ldap -- entra-ldap delete --uid svcx)
 
-      - name: An upgrade from one key seals the stored hashes with the key pair
-        run: |
-          # A store from before 1.9.0: ENTRALDAP_KEY, and a hash it sealed.
-          old=$(python3 -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')
-          python3 - "$old" <<'EOF'
-          import sqlite3, sys
-          from cryptography.fernet import Fernet
-          db = sqlite3.connect("/var/lib/entra-ldap/entraldap.db")
-          with db:
-              db.execute("INSERT INTO passwords (uid, nt_hash_enc, pw_hash, pwd_last_set, changed_via) VALUES (?,?,?,?,?)",
-                         ("legacy1", Fernet(sys.argv[1].encode()).encrypt(b"8846F7EAEE8FB117AD06BDD830B7586C").decode(), "", 0, "admin"))
-          EOF
-          printf "ENTRALDAP_KEY='%s'\nENTRALDAP_PORTAL_SESSION_KEY='x'\n" "$old" > /etc/entra-ldap/secrets.env
-          chmod 640 /etc/entra-ldap/secrets.env
-          /var/lib/dpkg/info/entra-ldap.postinst configure 1.8.0
-          cat /etc/entra-ldap/secrets.env | sed 's/=.*/=.../'
-          test "$(stat -c '%U:%G %a' /etc/entra-ldap/secrets.env)" = "root:root 600"
-          if grep -q '^ENTRALDAP_KEY=' /etc/entra-ldap/secrets.env; then exit 1; fi
-          set -a; . /etc/entra-ldap/secrets.env; set +a
-          PYTHONPATH=/usr/lib/entra-ldap python3 -P - <<'EOF'
-          import os, sqlite3
-          from entraldap.passwords import Vault
-          (v,) = sqlite3.connect("/var/lib/entra-ldap/entraldap.db").execute(
-              "SELECT nt_hash_enc FROM passwords WHERE uid='legacy1'").fetchone()
-          assert Vault.is_current(v), v[:10]
-          assert Vault(private_key=os.environ["ENTRALDAP_PRIVATE_KEY"]).open(v) == "8846F7EAEE8FB117AD06BDD830B7586C"
-          print("sealed with the key pair: OK")
-          EOF
-          python3 -c 'import sqlite3; db = sqlite3.connect("/var/lib/entra-ldap/entraldap.db"); db.execute("DELETE FROM passwords WHERE uid=?", ("legacy1",)); db.commit()'
-
       - name: entra-ldap-nis-sync installs the NIS files when they change
         env:
           DEBIAN_FRONTEND: noninteractive

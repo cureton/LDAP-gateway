@@ -1,3 +1,16 @@
+entra-ldap (1.10.0) unstable; urgency=medium
+
+  * Samba's domain entry answers to whatever name Samba asks for, all with
+    the one domain SID, so any number of Samba servers share the one SAM
+    database. samba.domain is gone (ignored, with a warning, if still set);
+    users no longer carry sambaDomainName. export-ldif --samba-domain NAME
+    adds the entry under a name.
+  * Removed what moved 1.8 installs to 1.9.0: the rekey command, opening
+    hashes sealed with the old key (ENTRALDAP_KEY), and the postinst steps
+    that re-sealed them and set the database files' group and mode.
+
+ -- David Cureton <david.cureton@dcureton.com>  Fri, 18 Dec 2026 11:39:59 +1100
+
 entra-ldap (1.9.0) unstable; urgency=medium
 
   * The admin command runs as whoever runs it, reading and writing files as

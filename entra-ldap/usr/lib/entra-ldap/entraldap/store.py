@@ -946,21 +946,6 @@ class Store:
         return sid
 
     # ---- password store -----------------------------------------------------
-    def rekey(self, vlt):
-        """Seal again with vlt's key pair each stored hash still sealed with the
-        old (pre-1.9.0) key, in one transaction. Returns how many Samba and
-        crypt hashes changed."""
-        done = []
-        with self._conn() as c:
-            for table, col in (("passwords", "nt_hash_enc"), ("unix_hashes", "hash_enc")):
-                n = 0
-                for uid, value in c.execute(f"SELECT uid, {col} FROM {table}").fetchall():
-                    if value and not vlt.is_current(value):
-                        c.execute(f"UPDATE {table} SET {col}=? WHERE uid=?", (vlt.seal(vlt.open(value)), uid))
-                        n += 1
-                done.append(n)
-        return tuple(done)
-
     def set_password(self, uid, nt_hash_enc, pw_hash, via, source=None, unix_hash_enc=None):
         """Set a new password. unix_hash_enc is its crypt hash for NIS, or None:
         then any older crypt hash is removed, so the old password stops working there."""

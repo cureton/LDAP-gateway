@@ -23,7 +23,10 @@ DEFAULTS = {
               # value is empty is left out. Fields: {displayName} {room} {work_phone}
               # {home_phone} {tid} {oid} {upn} {uid}
               "gecos_template": "{displayName},{room},{work_phone},{home_phone},tid={tid} oid={oid} upn={upn}"},
-    "samba": {"enabled": True, "domain": "WORKGROUP", "domain_sid": None,
+    # There's no domain name: the sambaDomain entry answers to the name each
+    # Samba server asks for, all with the one SID (domain_sid, else generated
+    # once and kept in the database).
+    "samba": {"enabled": True, "domain_sid": None,
               "algorithmic_rid_base": 1000,
               # Domain policy published on the sambaDomain entry.
               "policy": {"sambaMinPwdLength": 12, "sambaPwdHistoryLength": 0,
@@ -35,10 +38,8 @@ DEFAULTS = {
                         "max_changes_per_hour": 5},
     # The key pair sealing stored hashes (gen-key). The private key opens them:
     # the LDAP service and root have it. The public key only seals new ones:
-    # that's all the portal has. legacy_key_env: the key before 1.9.0, read
-    # only by rekey.
-    "secrets": {"private_key_env": "ENTRALDAP_PRIVATE_KEY", "public_key_env": "ENTRALDAP_PUBLIC_KEY",
-                "legacy_key_env": "ENTRALDAP_KEY"},
+    # that's all the portal has.
+    "secrets": {"private_key_env": "ENTRALDAP_PRIVATE_KEY", "public_key_env": "ENTRALDAP_PUBLIC_KEY"},
     # crypt(3) hashes imported from /etc/shadow, for the move from NIS. While
     # enabled they are exported to NIS (export-nis --shadow), LDAP logins
     # check them (an imported hash is the account's POSIX password until one is
@@ -95,8 +96,7 @@ def vault(cfg, required=True):
             raise SystemExit(f"set {sc['private_key_env']}: it opens the stored password hashes "
                              "(on Debian it's in /etc/entra-ldap/secrets.env, which only root can read)")
         return None
-    return Vault(public_key=os.environ.get(sc["public_key_env"]) or None, private_key=key,
-                 legacy_key=os.environ.get(sc["legacy_key_env"]) or None)
+    return Vault(public_key=os.environ.get(sc["public_key_env"]) or None, private_key=key)
 
 
 def sealer(cfg):

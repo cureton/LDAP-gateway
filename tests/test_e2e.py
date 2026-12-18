@@ -341,7 +341,6 @@ def test_end_to_end():
         "db_path": os.path.join(tmp, "db.sqlite"),
         "sync": {"interval_seconds": 2, "max_staleness_seconds": 600},
         "posix": {"reserved_ids": [1002]},
-        "samba": {"domain": "FILESRV"},
         "access": {"allow_anonymous": False, "bind_accounts": [
             {"dn": "cn=sssd,dc=contoso,dc=com", "password_hash": hash_password("s3cret"), "role": "reader"},
             {"dn": "cn=samba,dc=contoso,dc=com", "password_hash": hash_password(smb_admin_pw), "role": "samba"}]},
@@ -964,29 +963,18 @@ carol:garbage$$:19000::::::
         err = cli_in(caller, "export-nis", "--passwd", "nodir/passwd")
         assert f"can't write {caller}/nodir/passwd: its folder doesn't exist" in err and "Traceback" not in err, err
 
-        # --- Stored hashes are sealed with the key pair; rekey moves old ones to it ---
-        from cryptography.fernet import Fernet
+        # --- Stored hashes are sealed with the key pair; the public key can't open them ---
         vlt = Vault(private_key=private_key)
         db = sqlite3.connect(cfg["db_path"])
         (sealed,) = db.execute("SELECT nt_hash_enc FROM passwords WHERE uid='alice'").fetchone()
-        assert Vault.is_current(sealed), sealed[:20]
+        assert sealed.startswith("x25519:"), sealed[:20]
         try:
             Vault(public_key=Vault.public_key_of(private_key)).open(sealed)
         except RuntimeError as e:
             assert "without the private key" in str(e)
         else:
             raise AssertionError("the public key opened a stored hash")
-        nt = vlt.open(sealed)
-        old_key = Fernet.generate_key().decode()
-        with db:
-            db.execute("UPDATE passwords SET nt_hash_enc=? WHERE uid='alice'",
-                       (Fernet(old_key.encode()).encrypt(nt.encode()).decode(),))
-        err = run_cli_err(cfg_path, env, "rekey")
-        assert "nothing changed" in err and "ENTRALDAP_KEY" in err, err
-        assert "sealed with the key pair: 1 Samba hash(es)" in run_cli(cfg_path, "rekey", env=dict(env, ENTRALDAP_KEY=old_key))
-        (resealed,) = db.execute("SELECT nt_hash_enc FROM passwords WHERE uid='alice'").fetchone()
-        assert Vault.is_current(resealed) and vlt.open(resealed) == nt
-        assert "sealed with the key pair: 0 Samba hash(es), 0 crypt hash(es)" in cli("rekey")
+        assert re.fullmatch(r"[0-9A-F]{32}", vlt.open(sealed))
         db.close()
         err = run_cli_err(cfg_path, dict(env, ENTRALDAP_PRIVATE_KEY=""), "export-nis", "--shadow", "s", "--passwd", "p")
         assert "set ENTRALDAP_PRIVATE_KEY" in err, err

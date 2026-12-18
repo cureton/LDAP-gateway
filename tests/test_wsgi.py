@@ -26,14 +26,14 @@ def test_read_env_file(d):
     p = write(os.path.join(d, "a.env"), """# Made by the entra-ldap package.
 ; also a comment
 
-ENTRALDAP_KEY='abc-_='
+ENTRALDAP_PUBLIC_KEY='abc-_='
 PLAIN=value
  SPACED = 'x'
 EMPTY=''
 BARE=
 DOUBLE="d q"
 """)
-    assert read_env_file(p) == {"ENTRALDAP_KEY": "abc-_=", "PLAIN": "value", "SPACED": "x",
+    assert read_env_file(p) == {"ENTRALDAP_PUBLIC_KEY": "abc-_=", "PLAIN": "value", "SPACED": "x",
                                 "EMPTY": "", "BARE": "", "DOUBLE": "d q"}, read_env_file(p)
     for bad in ("no equals sign\n", "=value\n", "K='unclosed\n", "K=two words\n"):
         try:

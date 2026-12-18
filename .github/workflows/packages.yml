@@ -134,10 +134,8 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          # The settings of entra-ldap-nis, as this package was called, carry over.
-          printf 'NIS_DIR=/srv/nis\nREBUILD="touch /srv/rebuilt"\n' > /etc/default/entra-ldap-nis
           apt-get install -y --no-install-recommends ./dist/entra-ldap-nis-sync_*_all.deb
-          grep -q '^NIS_DIR=/srv/nis$' /etc/default/entra-ldap-nis-sync && test ! -e /etc/default/entra-ldap-nis
+          printf 'NIS_DIR=/srv/nis\nREBUILD="touch /srv/rebuilt"\n' >> /etc/default/entra-ldap-nis-sync
           test -x /usr/sbin/entra-ldap-nis-sync && test -e /usr/lib/systemd/system/entra-ldap-nis-sync.timer
           cd /root/import
           for i in 0 1 2 3 4 5 6 7 8 9; do echo "nis$i:x:180$i:180$i:NIS $i,,,:/home/nis$i:/bin/sh"; done > p2

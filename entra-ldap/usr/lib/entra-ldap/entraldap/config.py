@@ -86,8 +86,6 @@ def load(path):
         # Only a sync needs it, and the portal can't read it.
         if "client_secret_env" in t:
             t["client_secret"] = os.environ.get(t["client_secret_env"])
-    if "uid_range" in cfg["posix"]:  # v1 name
-        cfg["posix"]["id_range"] = cfg["posix"].pop("uid_range")
     return cfg
 
 

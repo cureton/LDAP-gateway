@@ -1,3 +1,12 @@
+entra-ldap (1.11.1) unstable; urgency=medium
+
+  * Removed the upgrade shims: entra-ldap-nis-sync no longer replaces
+    entra-ldap-nis or moves its /etc/default file; entra-ldap-web no longer
+    reads the proxy secret from web.env; posix.uid_range is no longer read
+    as id_range; a leftover samba.domain is ignored without a warning.
+
+ -- David Cureton <david.cureton@dcureton.com>  Sat, 19 Dec 2026 10:21:54 +1100
+
 entra-ldap (1.11.0) unstable; urgency=medium
 
   * add-local: add an account with no Entra identity, active at once, with

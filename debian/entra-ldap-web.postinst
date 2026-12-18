@@ -69,9 +69,8 @@ configure() {
 		return 0
 	fi
 
-	# Made once, then kept. Before 1.9.0 the proxy secret was in web.env.
+	# Made once, then kept.
 	PROXY_SECRET=$(secret "$PORTALENV" "s/^ENTRALDAP_PORTAL_PROXY_SECRET='\([0-9a-f]*\)'\$/\1/p")
-	[ -n "$PROXY_SECRET" ] || PROXY_SECRET=$(secret "$WEBENV" "s/^ENTRALDAP_PORTAL_PROXY_SECRET='\([0-9a-f]*\)'\$/\1/p")
 	[ -n "$PROXY_SECRET" ] || PROXY_SECRET=$(random_hex)
 	SESSION_KEY=$(secret "$PORTALENV" "s/^ENTRALDAP_PORTAL_SESSION_KEY='\([0-9a-f]*\)'\$/\1/p")
 	[ -n "$SESSION_KEY" ] || SESSION_KEY=$(random_hex)

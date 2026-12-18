@@ -685,7 +685,4 @@ async def _main(cfg):
 
 
 def serve(cfg):
-    if "domain" in cfg["samba"]:
-        log.warning("samba.domain is ignored: the domain entry answers to the name each "
-                    "Samba server asks for; remove it from the config")
     asyncio.run(_main(cfg))

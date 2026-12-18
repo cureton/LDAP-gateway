@@ -390,8 +390,8 @@ the domain: `(objectClass=sambaDomain)` on its own finds none. A search or
 compare on that DN works too. The name must be a NetBIOS name: letters,
 digits, `.`, `_` and `-`, at most 15 characters.
 
-- **Nothing to configure.** There's no `samba.domain` setting. The server
-  logs a warning if the config still has one, and ignores it.
+- **Nothing to configure.** There's no `samba.domain` setting: one left in
+  a config is ignored.
 - **The `sambaNext*Rid` counters** that Samba writes to its domain entry are
   shared by every name.
 - **Users carry no `sambaDomainName`.** Samba takes each one as an account

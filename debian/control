@@ -42,8 +42,6 @@ Package: entra-ldap-nis-sync
 Architecture: all
 Depends: ${misc:Depends}, entra-ldap (= ${binary:Version}), util-linux,
  coreutils, diffutils, mawk | awk
-Conflicts: entra-ldap-nis
-Replaces: entra-ldap-nis
 Recommends: rsync, openssh-client
 Suggests: ypserv
 Description: keep an NIS master's files up to date from entra-ldap

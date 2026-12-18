@@ -19,7 +19,10 @@ Files
   /etc/entra-ldap/config.d/50-web.yaml tenant, base DN, portal address
                                        (written by entra-ldap-web)
   /etc/entra-ldap/config.d/*.yaml      read after config.yaml, in name
-                                       order; later files win
+                                       order; later files win. To see
+                                       the result: entra-ldap config
+                                       (--source: which file set each
+                                       setting)
   /etc/entra-ldap/secrets.env          the private key, which opens the
                                        stored password hashes (root only,
                                        mode 600; systemd hands it to the

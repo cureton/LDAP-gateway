@@ -33,8 +33,6 @@ posix:
 
 samba:
   enabled: true
-  # No domain name to set: the domain entry answers to the name each Samba
-  # server asks for, all with the one SID, so any number can share it.
 
 password_policy:                 # enforced by the portal and the passwd command
   min_length: 12

@@ -355,6 +355,23 @@ def test_end_to_end():
         yaml.safe_dump(cfg, f)
     cli = lambda *a: run_cli(cfg_path, *a, env=env)  # noqa: E731
 
+    # `config`: the merged configuration, secrets hidden, and where each setting came from.
+    os.makedirs(os.path.join(tmp, "config.d"))
+    with open(os.path.join(tmp, "config.d", "50-test.yaml"), "w") as f:
+        f.write("posix:\n  default_shell: /bin/zsh\n  uid_range: [1, 2]\n")
+    shown = cli("config")
+    assert "base_dn: dc=contoso,dc=com" in shown and "default_shell: /bin/zsh" in shown, shown
+    assert "pbkdf2_sha256" not in shown and shown.count("password_hash: (hidden)") == 2
+    assert "client_secret: (set)" in shown and "client_secret: y" not in shown
+    assert "# not used by entra-ldap: posix.uid_range" in shown
+    assert "pbkdf2_sha256$" in cli("config", "--show-hashes")
+    src = {l.split(":")[0]: l.rsplit("# ", 1)[1] for l in cli("config", "--source").splitlines()
+           if not l.startswith("#")}
+    assert src["base_dn"] == "config.yaml" and src["posix.default_shell"] == "config.d/50-test.yaml", src
+    assert src["posix.home_template"] == "default" and src["access.bind_accounts"] == "config.yaml"
+    assert src["posix.uid_range"] == "config.d/50-test.yaml; not used by entra-ldap"
+    os.unlink(os.path.join(tmp, "config.d", "50-test.yaml"))
+
     # Server output goes to a file: an unread pipe fills up and blocks the server.
     server_log = open(os.path.join(tmp, "server.log"), "w")
     proc = subprocess.Popen([sys.executable, "-m", "entraldap", "-c", cfg_path, "serve"], cwd=ROOT, env=env,

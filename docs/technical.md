@@ -399,6 +399,25 @@ digits, `.`, `_` and `-`, at most 15 characters.
 - **Each name is logged** the first time it's asked for, with the client's
   address.
 
+## Seeing the configuration
+
+`entra-ldap config` prints the configuration the way entra-ldap reads it:
+the defaults, then `config.yaml`, then each `config.d/*.yaml` in name order,
+merged.
+
+- **Secrets are hidden.** The bind accounts' password hashes show as
+  `(hidden)`; `--show-hashes` shows them. A tenant's client secret only ever
+  shows as `(set)` or `(not set)`.
+- **`--source`** prints one line per setting, with the file that set it:
+  `config.yaml`, `config.d/60-binds.yaml`, or `default`.
+- **Settings entra-ldap doesn't use** are listed as "not used by
+  entra-ldap": a misspelt name, or one that has been retired, such as
+  `samba.domain` or `posix.uid_range`.
+
+It reads the files as they are now. The service read them when it last
+started, so after an edit, restart it (`systemctl restart entra-ldap`) for
+the change to take effect.
+
 ## Debian packages
 
 The repository is a Debian source package. `debian/` holds the packaging

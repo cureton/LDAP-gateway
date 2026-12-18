@@ -4,8 +4,12 @@ entra-ldap (1.11.1) unstable; urgency=medium
     entra-ldap-nis or moves its /etc/default file; entra-ldap-web no longer
     reads the proxy secret from web.env; posix.uid_range is no longer read
     as id_range; a leftover samba.domain is ignored without a warning.
+  * entra-ldap config: print the merged configuration, secrets hidden;
+    --source gives the file that set each setting, and settings entra-ldap
+    doesn't use are listed.
+  * The shipped config.yaml no longer has a comment about Samba domain names.
 
- -- David Cureton <david.cureton@dcureton.com>  Sat, 19 Dec 2026 10:21:54 +1100
+ -- David Cureton <david.cureton@dcureton.com>  Sat, 19 Dec 2026 10:35:40 +1100
 
 entra-ldap (1.11.0) unstable; urgency=medium
 

@@ -73,14 +73,59 @@ def _merge(base, over):
     return out
 
 
+def _layers(path):
+    """(file, settings) for the config file, then each config.d/*.yaml beside it in name order."""
+    for name in [path] + sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(path)),
+                                                       "config.d", "*.yaml"))):
+        with open(name) as f:
+            yield os.path.abspath(name), yaml.safe_load(f) or {}
+
+
+def sources(path):
+    """{dotted setting: the file that set it} for each setting a file sets. A
+    setting no file sets is a default; one set inside a value set whole (a list,
+    or a section that replaced a non-section) has that value's file."""
+    src = {}
+
+    def walk(base, over, prefix, name):
+        for k, v in over.items():
+            key = prefix + str(k)
+            if isinstance(v, dict) and isinstance(base.get(k), dict):
+                walk(base[k], v, key + ".", name)
+            else:
+                for old in [x for x in src if x.startswith(key + ".")]:
+                    del src[old]
+                src[key] = name
+
+    cfg = DEFAULTS
+    for name, data in _layers(path):
+        walk(cfg, data, "", name)
+        cfg = _merge(cfg, data)
+    return src
+
+
+def unused(cfg):
+    """Settings in cfg that entra-ldap doesn't have (a misspelt or retired name):
+    names that aren't in DEFAULTS, in a section whose names are all fixed."""
+    out = []
+
+    def walk(d, defaults, prefix):
+        for k, v in d.items():
+            key = prefix + str(k)
+            if k not in defaults:
+                out.append(key)
+            elif isinstance(v, dict) and isinstance(defaults[k], dict) and key != "samba.policy":
+                walk(v, defaults[k], key + ".")
+    walk(cfg, DEFAULTS, "")
+    return out
+
+
 def load(path):
     """Read the config file, then each config.d/*.yaml beside it in name order;
     a later file's settings override earlier ones (lists are replaced whole)."""
-    with open(path) as f:
-        cfg = _merge(DEFAULTS, yaml.safe_load(f) or {})
-    for extra in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(path)), "config.d", "*.yaml"))):
-        with open(extra) as f:
-            cfg = _merge(cfg, yaml.safe_load(f) or {})
+    cfg = DEFAULTS
+    for _, data in _layers(path):
+        cfg = _merge(cfg, data)
     for t in cfg["tenants"]:
         t["tenant_id"] = norm_guid(t["tenant_id"])
         # Only a sync needs it, and the portal can't read it.

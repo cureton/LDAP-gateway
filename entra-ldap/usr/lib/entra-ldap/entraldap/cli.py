@@ -184,6 +184,56 @@ def _export_ldif(cfg, store, args):
     return 0
 
 
+def _print_config(args):
+    """The merged configuration, secrets hidden: the bind accounts' password
+    hashes (unless --show-hashes) and the tenants' client secrets (always)."""
+    import json
+    import yaml
+    _read(args.config)  # exits saying why, if it can't be read
+    try:
+        cfg = config_mod.load(args.config)
+        src = config_mod.sources(args.config) if args.source else None
+    except OSError as e:  # a config.d file
+        sys.exit(f"can't read {e.filename}: {e.strerror}")
+    here = os.path.dirname(os.path.abspath(args.config))
+    unused = config_mod.unused(cfg)
+    for t in cfg["tenants"]:
+        if "client_secret" in t:
+            t["client_secret"] = "(set)" if t["client_secret"] else "(not set)"
+    if not args.show_hashes:
+        for a in cfg["access"]["bind_accounts"]:
+            if "password_hash" in a:
+                a["password_hash"] = "(hidden)"
+    print(f"# {os.path.abspath(args.config)}, merged with the defaults and config.d/*.yaml in name order."
+          "\n# The service read these files when it last started; a change takes effect when it restarts.")
+    if not args.source:
+        print(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000), end="")
+        for k in unused:
+            print(f"# not used by entra-ldap: {k}")
+        return 0
+
+    def leaves(d, prefix=""):
+        for k, v in d.items():
+            key = prefix + str(k)
+            if isinstance(v, dict) and v:
+                yield from leaves(v, key + ".")
+            else:
+                yield key, v
+
+    def origin(key):
+        while key:
+            if key in src:
+                return os.path.relpath(src[key], here)
+            key = key.rpartition(".")[0]
+        return "default"
+    rows = [(k, json.dumps(v, ensure_ascii=False), origin(k) + ("; not used by entra-ldap" if k in unused else ""))
+            for k, v in leaves(cfg)]
+    width = max(len(f"{k}: {v}") for k, v, _ in rows)
+    for k, v, o in rows:
+        print(f"{k}: {v}".ljust(min(width, 70)) + f"  # {o}")
+    return 0
+
+
 def _new_password(cfg, uid, from_stdin=False):
     """A new password, asked for twice (or one line of standard input), that
     meets password_policy."""
@@ -217,6 +267,12 @@ def main(argv=None):
     p.add_argument("-c", "--config", default="config.yaml")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    cf = sub.add_parser("config", help="print the configuration as entra-ldap sees it: the defaults, "
+                        "config.yaml and config.d/*.yaml merged")
+    cf.add_argument("--source", action="store_true",
+                    help="one line per setting, with the file that set it (or 'default')")
+    cf.add_argument("--show-hashes", action="store_true",
+                    help="show the bind accounts' password hashes (hidden by default)")
     sub.add_parser("serve", help="run the LDAP server and sync loop")
     sub.add_parser("sync", help="sync from Entra once and show the directory")
     sub.add_parser("status", help="show per-tenant sync state")
@@ -370,6 +426,9 @@ def main(argv=None):
     if args.cmd == "hash-password":
         print(config_mod.hash_password(args.password or getpass.getpass("Password: ")))
         return 0
+
+    if args.cmd == "config":
+        return _print_config(args)
 
     cfg = config_mod.load(args.config)
     _check_db_access(cfg["db_path"])

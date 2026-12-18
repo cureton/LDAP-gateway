@@ -27,6 +27,9 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/var/lib/entra-ldap
+# bind.log: systemd makes the folder, the service's and writable by it alone.
+LogsDirectory=entra-ldap
+LogsDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

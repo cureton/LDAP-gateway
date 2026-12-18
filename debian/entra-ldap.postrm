@@ -4,6 +4,7 @@ set -e
 #DEBHELPER#
 
 if [ "$1" = purge ]; then
+	rm -rf /var/log/entra-ldap
 	# The database and the key that decrypts its Samba passwords are kept:
 	# uid/gid numbers and passwords can't be recreated. Remove them by hand.
 	if [ -e /var/lib/entra-ldap ] || [ -e /etc/entra-ldap/secrets.env ]; then

@@ -671,6 +671,43 @@ imported account's POSIX password is its `/etc/shadow` hash ("the
 can't log in to Linux by password until the user sets one in the portal.
 Logins only check passwords: they never store or change one.
 
+**Last Linux login.** Each time an account binds to LDAP as itself (SSSD
+does this for every Linux password login), the server records the result:
+
+- **Service log** (`journalctl -u entra-ldap`): one line per bind, for example
+  `bind alice from 172.18.1.20: ok`. A failed bind gives its reason: `wrong
+  password`, `no POSIX password`, `POSIX password locked`, `locked out after
+  failed logins`, `inactive (…)`, or `no such account` for a name that isn't
+  in the directory. A failed bind by a bind account (`cn=sssd`, `cn=samba`)
+  is logged as a warning. A successful one is logged only at debug level,
+  because SSSD and Samba bind all the time. Passwords are never logged.
+- **Directory tab, Last Linux login column:** the time of the account's last
+  good bind and the host it came from, or *never*. If its last failed bind
+  came after that, the column shows **failed**, with when, from where and
+  why.
+- **LDAP bind log** (`/admin/binds`, linked from the admin page and the
+  audit log, and from **all binds** in the column): every bind as an
+  account, good or failed, with the time, the host and, for a failure, the
+  reason. It also has failed binds by names that aren't accounts, and by bind
+  accounts using a wrong password. You can filter by account and by result.
+  It's kept apart from the audit log: the audit log records changes to the
+  directory, the bind log records its use. It has one entry for every Linux
+  password login and screen unlock. It's the database's `bind_log` table,
+  and entries older than `bind_log.keep_days` (30 by default; 0 keeps them
+  for ever) are deleted every hour.
+- **`/var/log/entra-ldap/bind.log`** (`bind_log.file`): the same binds as
+  the page, one line each, for example
+  `2026-12-19T09:00:00+1100 bind alice from 172.18.1.20: ok`. The folder is
+  the service's (mode 0750) and the file is 0640, so root and the
+  entra-ldap user can read it. logrotate rotates it daily and keeps 30 days,
+  compressed (`/etc/logrotate.d/entra-ldap`). The service opens the file
+  again after a rotation, so no restart is needed. Set `bind_log.file` to
+  `null` to have no file. Purging the package removes the folder.
+
+The host is the address of the machine that bound, which with SSSD is the
+Linux host the person logged in to. Where they came from (an SSH client's
+address, for example) is in that host's own `auth.log` or journal.
+
 **Locking POSIX passwords.** To stop Linux and NIS password logins while
 file shares keep working, lock the POSIX password:
 

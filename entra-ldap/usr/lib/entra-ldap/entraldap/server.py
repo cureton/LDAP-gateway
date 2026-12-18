@@ -15,6 +15,7 @@ and search semantics are in directory.py.
 """
 import asyncio
 import logging
+import logging.handlers
 import re
 import ssl
 import unicodedata
@@ -30,6 +31,10 @@ from .graph import GraphClient
 from .store import Store
 
 log = logging.getLogger("entraldap")
+# bind_log.file: one line per bind as an account, apart from the service log.
+bindlog = logging.getLogger("entraldap.binds")
+bindlog.propagate = False
+bindlog.setLevel(logging.INFO)
 
 SECRET_ATTRS = {"sambantpassword", "sambalmpassword", "userpassword"}
 # Attributes Samba (role "samba") may write. Everything else stays read-only.
@@ -310,19 +315,24 @@ class Gateway:
                              row["tid"], row["oid"], row["uid"], "samba")
 
     # ---- binds (blocking: PBKDF2 is slow on purpose) ----------------------
-    def check_user_password(self, row, pw):
+    def check_user_bind(self, row, pw):
+        """(True, None) if the account may bind with this password, else (False, why)."""
+        if not row["active"]:
+            return False, f"inactive ({row['status']})"
+        if row.get("samba", {}).get("locked") == "1":
+            return False, "locked out after failed logins"
         if row.get("posix_locked"):  # POSIX password locked: Linux logins by password are off
-            return False
-        if row.get("pw_hash"):
-            return check_password(pw, row["pw_hash"])
-        if not self.vault:
-            return False
+            return False, "POSIX password locked"
         # The POSIX password only: the one set in the portal (or by an admin), else the hash
         # imported from /etc/shadow. A login only checks it, never stores or changes anything.
         # Samba hashes are for Samba alone: never checked here.
-        if row.get("unix_hash_enc") and self.cfg["shadow"]["enabled"]:
-            return unixcrypt.verify(pw, self.vault.open(row["unix_hash_enc"]))
-        return False
+        if row.get("pw_hash"):
+            good = check_password(pw, row["pw_hash"])
+        elif row.get("unix_hash_enc") and self.cfg["shadow"]["enabled"] and self.vault:
+            good = unixcrypt.verify(pw, self.vault.open(row["unix_hash_enc"]))
+        else:
+            return False, "no POSIX password"
+        return (True, None) if good else (False, "wrong password")
 
     # ---- connections -----------------------------------------------------
     async def handle(self, reader, writer):
@@ -473,21 +483,39 @@ class Connection:
 
         # PBKDF2 is deliberately slow: check in a worker thread so one bind
         # never stalls every other client.
+        host = self.peer[0] if isinstance(self.peer, tuple) else str(self.peer)
         for acct_dn, acct in self.gw.bind_accounts:
             if acct_dn == dn:
                 if not await asyncio.to_thread(check_password, pw, acct["password_hash"]):
+                    log.warning("bind %s from %s: wrong password", _printable(name), host)
+                    await self._record_bind(_printable(name), False, host, "wrong password", account=False)
                     raise LDAPError(A.INVALID_CREDENTIALS)
+                log.debug("bind %s from %s: ok", _printable(name), host)
                 self.role = acct.get("role", "reader")
                 await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
                 return
-        if self.gw.cfg["access"]["allow_user_binds"]:
-            row = self.gw.user_for_dn(dn)
-            if row and row.get("samba", {}).get("locked") != "1":
-                if await asyncio.to_thread(self.gw.check_user_password, row, pw):
-                    self.role = "user"
-                    await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
-                    return
-        raise LDAPError(A.INVALID_CREDENTIALS)
+        row = self.gw.user_for_dn(dn, active_only=False)
+        if row is None:
+            log.info("bind %s from %s: no such account", _printable(name), host)
+            await self._record_bind(_printable(name), False, host, "no such account", account=False)
+            raise LDAPError(A.INVALID_CREDENTIALS)
+        if not self.gw.cfg["access"]["allow_user_binds"]:
+            log.info("bind %s from %s: user binds are off (access.allow_user_binds)", row["uid"], host)
+            raise LDAPError(A.INVALID_CREDENTIALS)
+        ok, reason = await asyncio.to_thread(self.gw.check_user_bind, row, pw)
+        log.info("bind %s from %s: %s", row["uid"], host, "ok" if ok else reason)
+        await self._record_bind(row["uid"], ok, host, reason)
+        if not ok:
+            raise LDAPError(A.INVALID_CREDENTIALS)
+        self.role = "user"
+        await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
+
+    async def _record_bind(self, who, ok, host, reason, account=True):
+        bindlog.info("bind %s from %s: %s", who, host, "ok" if ok else reason)
+        try:
+            await asyncio.to_thread(self.gw.store.record_bind, who, ok, host, reason, account)
+        except Exception as e:  # noting it mustn't decide the login
+            log.warning("couldn't record %s's bind in the LDAP bind log: %s", who, e)
 
     # ---- read -----------------------------------------------------------
     def _root_dse(self):
@@ -567,6 +595,13 @@ class Connection:
 # --------------------------------------------------------------------------- #
 # Service
 # --------------------------------------------------------------------------- #
+def _printable(raw):
+    """A client-sent name, safe to log: decoded, control characters escaped, cut short."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    text = "".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in text)
+    return text[:200] + ("…" if len(text) > 200 else "")
+
+
 def _equality_values(f, attr):
     """Values a decoded Filter asks attribute `attr` (lower case) to equal."""
     kind, v = f.getName(), f.getComponent()
@@ -590,8 +625,27 @@ async def _every(seconds, fn, now):
             log.exception("periodic task failed")
 
 
+def open_bind_log(path):
+    """Write bind lines to path as well. WatchedFileHandler opens the file again
+    once logrotate has moved it."""
+    for h in list(bindlog.handlers):
+        bindlog.removeHandler(h)
+        h.close()
+    if not path:
+        return
+    try:
+        h = logging.handlers.WatchedFileHandler(path, encoding="utf-8")
+    except OSError as e:
+        log.warning("can't write the bind log %s: %s; binds go to the service log and the "
+                    "database only", path, e)
+        return
+    h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%dT%H:%M:%S%z"))
+    bindlog.addHandler(h)
+
+
 async def _main(cfg):
     store = Store(cfg["db_path"])
+    open_bind_log(cfg["bind_log"]["file"])
     gw = Gateway(cfg, store, vault(cfg, required=cfg["samba"]["enabled"]))
     gw.republish()  # serve last-known (non-stale) state immediately on restart
 
@@ -612,9 +666,16 @@ async def _main(cfg):
     async def refresh():
         gw.republish_if_changed()
 
+    async def expunge():
+        n = await asyncio.to_thread(store.expunge_bind_log, cfg["bind_log"]["keep_days"])
+        if n:
+            log.info("bind log: deleted %d entries older than %s days", n, cfg["bind_log"]["keep_days"])
+
     tasks = [asyncio.create_task(_every(cfg["sync"]["interval_seconds"], sync, now=True)),
              # Picks up portal password changes and CLI mapping edits within ~2s.
              asyncio.create_task(_every(2, refresh, now=False))]
+    if cfg["bind_log"]["keep_days"]:
+        tasks.append(asyncio.create_task(_every(3600, expunge, now=True)))
     try:
         async with server:
             await server.serve_forever()

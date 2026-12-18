@@ -146,7 +146,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .create{margin:0 0 16px}.create input[name=gid]{width:120px}th.narrow{white-space:normal;width:90px}th.del{width:56px}.savebar{margin-top:12px;gap:12px}.savebar .small{max-width:560px}
  td.actions{white-space:normal;width:170px;min-width:170px}td.actions>form{margin-bottom:6px}
 </style></head><body><main>
-<header><h1>Directory admin</h1><span><a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<header><h1>Directory admin</h1><span><a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('admin_binds') }}">LDAP bind log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
 {% if error %}<div class="msg err">{{ error }}</div>{% endif %}
 {% if ok %}<div class="msg okm">{{ ok }}</div>{% endif %}
 
@@ -243,7 +243,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   </details>
   {% endif %}
   {% if accounts %}
-  <table><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Status</th><th>Samba password</th><th>POSIX password</th><th></th></tr>
+  <table><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Status</th><th>Samba password</th><th>POSIX password</th><th>Last Linux login</th><th></th></tr>
   {% for a in accounts %}
     <tr><td>{{ a.uid }}</td><td class="num">{{ a.uid_number }} / {{ a.gid_number or a.uid_number }}</td>
       <td>{{ a.display_name or '' }}{% if a.upn and not a.imported %}<br><span class="muted">{{ a.upn }}</span>{% endif %}</td>
@@ -261,6 +261,10 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
           <input type="hidden" name="lock" value="{{ '0' if a.posix_pw_locked else '1' }}">
           <button type="submit" class="link">{{ 'Unlock' if a.posix_pw_locked else 'Lock' }} POSIX password</button></form>{% endif %}</td>
+      <td class="logins">{% if a.bind_ok %}{{ a.bind_ok }}<br><span class="muted small">from {{ a.bind.ok_host }}</span>{% else %}<span class="muted">never</span>{% endif %}
+        {% if a.bind_fail %}<br><span class="pill locked" title="last failed: {{ a.bind_fail }} from {{ a.bind.fail_host }}">failed</span>
+          <span class="muted small">{{ a.bind_fail }} from {{ a.bind.fail_host }}: {{ a.bind.fail_reason }}</span>{% endif %}
+        {% if a.bind_ok or a.bind.fail_at %}<br><a href="{{ url_for('admin_binds', who=a.uid) }}" class="small">all binds</a>{% endif %}</td>
       <td class="actions">{% if a.active or a.locked_at or a.samba.get('locked') == '1' %}
         {% if a.locked_at or a.samba.get('locked') == '1' %}
         <form method="post" action="{{ url_for('admin_unlock') }}">
@@ -336,9 +340,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 # The audit log page: the admin page's look, its own body.
 AUDIT_PAGE = ADMIN_PAGE[:ADMIN_PAGE.index("<body>")].replace("<title>Directory admin</title>", "<title>Audit log</title>") \
     + """<body><main>
-<header><h1>Audit log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<header><h1>Audit log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('admin_binds') }}">LDAP bind log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
 <section>
-  <p class="sub">Every change to the directory, newest first: who it was about, who did it and from where. Kept in the database's <code>audit</code> table.</p>
+  <p class="sub">Every change to the directory, newest first: who it was about, who did it and from where. Kept in the database's <code>audit</code> table. LDAP binds (Linux logins) are in the <a href="{{ url_for('admin_binds') }}">LDAP bind log</a>.</p>
   <form method="get" action="{{ url_for('admin_audit') }}" class="create audit-filter">
     <input name="uid" value="{{ uid or '' }}" list="audit-accounts" autocomplete="off" placeholder="account" aria-label="only this account">
     <select name="event" aria-label="only this event"><option value="">all events</option>
@@ -370,12 +374,41 @@ AUDIT_EVENTS = {
     "admin_locked": "locked by an admin", "admin_unlocked": "unlocked by an admin",
     "account_locked": "locked out (failed logins)", "account_unlocked": "lockout cleared", "locked": "locked out",
     "password_set": "password set", "password_cleared": "password cleared", "password_imported": "password imported",
-    "portal_login": "signed in to the portal", "unix_hashes_purged": "Unix (crypt) hashes purged",
+    "portal_login": "signed in to the portal",  "unix_hashes_purged": "Unix (crypt) hashes purged",
     "posix_password_locked": "POSIX password locked", "posix_password_unlocked": "POSIX password unlocked",
     "posix_passwords_locked": "all POSIX passwords locked", "posix_passwords_unlocked": "all POSIX passwords unlocked",
     "group_created": "group created", "group_members_added": "added to group",
     "group_members_removed": "removed from group",
 }
+
+
+# The LDAP bind log page: binds to the directory (Linux logins), apart from the audit log's changes.
+BIND_LOG_PAGE = AUDIT_PAGE[:AUDIT_PAGE.index("<body>")].replace("<title>Audit log</title>", "<title>LDAP bind log</title>") \
+    + """<body><main>
+<header><h1>LDAP bind log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<section>
+  <p class="sub">Every LDAP bind as an account, newest first: a Linux password login through SSSD, good or failed, with the host it came from. Failed binds by names that aren't accounts are here too. Changes to the directory are in the <a href="{{ url_for('admin_audit') }}">audit log</a>. Kept in the database's <code>bind_log</code> table.</p>
+  <form method="get" action="{{ url_for('admin_binds') }}" class="create audit-filter">
+    <input name="who" value="{{ who or '' }}" list="bind-accounts" autocomplete="off" placeholder="account" aria-label="only this account">
+    <select name="result" aria-label="only these results"><option value="">all binds</option>
+      <option value="ok"{% if result == 'ok' %} selected{% endif %}>good</option>
+      <option value="failed"{% if result == 'failed' %} selected{% endif %}>failed</option></select>
+    <button type="submit">Show</button>{% if who or result %} <a href="{{ url_for('admin_binds') }}">clear</a>{% endif %}
+  </form>
+  <datalist id="bind-accounts">{% for a in accounts %}<option value="{{ a }}">{% endfor %}</datalist>
+  {% if rows %}
+  <table class="audit binds"><tr><th>When</th><th>Account</th><th>From</th><th>Result</th></tr>
+  {% for r in rows %}
+    <tr><td class="num">{{ r.when }}</td>
+      <td><a href="{{ url_for('admin_binds', who=r.who, result=result or None) }}">{{ r.who }}</a>
+        {% if r.display_name %}<br><span class="muted small">{{ r.display_name }}</span>{% endif %}</td>
+      <td>{{ r.host or '' }}</td>
+      <td>{% if r.ok %}<span class="pill active">ok</span>{% else %}<span class="pill locked">failed</span> {{ r.reason or '' }}{% endif %}</td></tr>
+  {% endfor %}</table>
+  {% if more %}<p><a href="{{ url_for('admin_binds', who=who or None, result=result or None, before=rows[-1].id) }}">Older entries →</a></p>{% endif %}
+  {% else %}<p class="muted">No binds{% if who or result %} that match{% endif %}.</p>{% endif %}
+</section>
+</main></body></html>"""
 
 
 def audit_label(event):
@@ -542,7 +575,14 @@ def create_app(cfg, store=None, vlt=None):
         if "csrf" not in session:
             session["csrf"] = secrets.token_urlsafe(32)
         accounts = store.directory_rows(list(tenants), s["max_staleness_seconds"], s["require_account_enabled"])
+        binds = store.user_binds()
         for a in accounts:
+            # The last LDAP bind as the account (a Linux password login through SSSD), and
+            # the last failed one if it came after that.
+            b = a["bind"] = binds.get(a["uid"], {})
+            a["bind_ok"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(b["ok_at"])) if b.get("ok_at") else None
+            a["bind_fail"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(b["fail_at"])) \
+                if b.get("fail_at") and (b["fail_at"] > (b.get("ok_at") or 0)) else None
             a["last_seen_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(a["last_seen"])) \
                 if a.get("last_seen") else "never"
             has_pw = a.get("nt_hash_enc") or a.get("pw_hash")
@@ -633,6 +673,25 @@ def create_app(cfg, store=None, vlt=None):
                           key=str.casefold)
         return render_template_string(AUDIT_PAGE, rows=rows, more=more, uid=uid, event=event,
                                       events=store.audit_events(), accounts=accounts, label=audit_label)
+
+    @app.get("/admin/binds")
+    def admin_binds():
+        require_admin()
+        page_size = 100
+        who = (request.args.get("who") or "").strip() or None
+        result = request.args.get("result") if request.args.get("result") in ("ok", "failed") else None
+        before = request.args.get("before")
+        before = int(before) if before and before.isdigit() else None
+        rows = store.bind_log(limit=page_size + 1, before=before, who=who,
+                                ok=None if result is None else result == "ok")
+        more = len(rows) > page_size
+        rows = rows[:page_size]
+        for r in rows:
+            r["when"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"]))
+        accounts = sorted({a["uid"] for a in store.list_mappings()} | {a["uid"] for a in store.legacy_accounts()},
+                          key=str.casefold)
+        return render_template_string(BIND_LOG_PAGE, rows=rows, more=more, who=who, result=result,
+                                      accounts=accounts)
 
     @app.post("/admin/allocate")
     def admin_allocate():

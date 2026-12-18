@@ -1,0 +1,13 @@
+# bind.log: one line per LDAP bind as an account. The service opens the file
+# again once it has been moved, so no restart is needed.
+/var/log/entra-ldap/*.log {
+	su entra-ldap entra-ldap
+	daily
+	rotate 30
+	maxage 30
+	missingok
+	notifempty
+	compress
+	delaycompress
+	create 0640 entra-ldap entra-ldap
+}

@@ -103,6 +103,18 @@ CREATE TABLE IF NOT EXISTS unix_hashes (
     uid TEXT PRIMARY KEY, hash_enc TEXT NOT NULL, last_change INTEGER NOT NULL, source TEXT NOT NULL,
     aging TEXT NOT NULL DEFAULT '', lastchg_raw TEXT
 );
+-- The LDAP bind log, apart from the audit table's changes to the directory: every
+-- bind as an account (a Linux password login, through SSSD), good or failed,
+-- and every failed bind by a name that isn't one (who: the uid, else the DN).
+CREATE TABLE IF NOT EXISTS bind_log (
+    ts REAL NOT NULL, who TEXT NOT NULL, tid TEXT, oid TEXT, service TEXT NOT NULL,
+    host TEXT, ok INTEGER NOT NULL, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS bind_log_who ON bind_log (who);
+-- Each account's last good and last failed bind, for the Directory tab.
+CREATE TABLE IF NOT EXISTS user_binds (
+    uid TEXT PRIMARY KEY, ok_at REAL, ok_host TEXT, fail_at REAL, fail_host TEXT, fail_reason TEXT
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit (
     ts REAL NOT NULL, tid TEXT, oid TEXT, uid TEXT, event TEXT NOT NULL,
@@ -346,7 +358,7 @@ class Store:
             for n in {r["uid_number"], r["gid_number"] if r["upg"] else None} - {None}:
                 c.execute("INSERT OR IGNORE INTO retired_ids VALUES (?,?,?,?,?)",
                           (n, r["uid"], r["tid"], r["oid"], time.time()))
-            for t in ("accounts", "passwords", "samba_attrs", "unix_hashes"):
+            for t in ("accounts", "passwords", "samba_attrs", "unix_hashes", "user_binds"):
                 c.execute(f"DELETE FROM {t} WHERE uid=?", (r["uid"],))
             self._audit(c, r["tid"], r["oid"], r["uid"], "unmapped", source,
                         f"retired {r['uid_number']}")
@@ -372,7 +384,7 @@ class Store:
                 for n in {r["uid_number"], r["gid_number"] if r["upg"] else None} - {None}:
                     c.execute("INSERT OR IGNORE INTO retired_ids VALUES (?,?,?,?,?)",
                               (n, r["uid"], None, None, time.time()))
-                for t in ("accounts", "passwords", "samba_attrs", "unix_hashes"):
+                for t in ("accounts", "passwords", "samba_attrs", "unix_hashes", "user_binds"):
                     c.execute(f"DELETE FROM {t} WHERE uid=?", (r["uid"],))
                 self._audit(c, None, None, r["uid"], "deleted", source, f"retired {r['uid_number']}")
             if rows:
@@ -1060,6 +1072,56 @@ class Store:
                   GROUP BY a.rowid ORDER BY a.rowid DESC LIMIT ?"""
         with self._conn() as c:
             return [dict(r) for r in c.execute(sql, (*args, int(limit)))]
+
+    def record_bind(self, who, ok, host, reason=None, account=True):
+        """Note a bind in the LDAP bind log. who is an account's uid (account=True,
+        and then its last good or failed bind is kept too), else the DN that was
+        tried. Not an audit entry, and doesn't change the directory."""
+        now = time.time()
+        with self._conn() as c:
+            a = c.execute("SELECT tid, oid FROM accounts WHERE uid=?", (who,)).fetchone() if account else None
+            c.execute("INSERT INTO bind_log VALUES (?,?,?,?,?,?,?,?)",
+                      (now, who, a["tid"] if a else None, a["oid"] if a else None, "ldap", host,
+                       1 if ok else 0, reason))
+            if not account:
+                return
+            if ok:
+                c.execute("""INSERT INTO user_binds (uid, ok_at, ok_host) VALUES (?,?,?)
+                             ON CONFLICT(uid) DO UPDATE SET ok_at=excluded.ok_at, ok_host=excluded.ok_host""",
+                          (who, now, host))
+            else:
+                c.execute("""INSERT INTO user_binds (uid, fail_at, fail_host, fail_reason) VALUES (?,?,?,?)
+                             ON CONFLICT(uid) DO UPDATE SET fail_at=excluded.fail_at,
+                               fail_host=excluded.fail_host, fail_reason=excluded.fail_reason""",
+                          (who, now, host, reason))
+
+    def bind_log(self, limit=100, before=None, who=None, ok=None):
+        """LDAP bind log entries, newest first: up to limit, older than rowid before,
+        for one account or DN (who), good (ok=True) or failed (ok=False) only."""
+        where, args = [], []
+        if before:
+            where.append("l.rowid < ?"); args.append(int(before))
+        if who:
+            where.append("l.who = ?"); args.append(who)
+        if ok is not None:
+            where.append("l.ok = ?"); args.append(1 if ok else 0)
+        sql = f"""SELECT l.rowid AS id, l.*, e.display_name AS display_name, e.upn AS upn
+                  FROM bind_log l LEFT JOIN entra_users e ON e.tid = l.tid AND e.oid = l.oid
+                  {"WHERE " + " AND ".join(where) if where else ""}
+                  ORDER BY l.rowid DESC LIMIT ?"""
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(sql, (*args, int(limit)))]
+
+    def expunge_bind_log(self, keep_days):
+        """Delete bind log entries older than keep_days; how many went."""
+        with self._conn() as c:
+            return c.execute("DELETE FROM bind_log WHERE ts < ?",
+                             (time.time() - float(keep_days) * 86400,)).rowcount
+
+    def user_binds(self):
+        """{uid: its last good and failed bind}."""
+        with self._conn() as c:
+            return {r["uid"]: dict(r) for r in c.execute("SELECT * FROM user_binds")}
 
     def audit_events(self):
         """The events the audit log holds, for filtering."""

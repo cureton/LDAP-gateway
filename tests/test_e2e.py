@@ -30,6 +30,7 @@ ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 sys.path.insert(0, ROOT)
 from entraldap import config as config_mod  # noqa: E402
 from entraldap.passwords import Vault, hash_password, nt_hash  # noqa: E402
+from entraldap.store import Store  # noqa: E402
 
 TID = "11111111-2222-3333-4444-555555555555"
 ALICE = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -339,6 +340,7 @@ def test_end_to_end():
         "listen": {"host": "127.0.0.1", "port": ldap_port},
         "base_dn": "dc=contoso,dc=com",
         "db_path": os.path.join(tmp, "db.sqlite"),
+        "bind_log": {"file": os.path.join(tmp, "bind.log"), "keep_days": 30},
         "sync": {"interval_seconds": 2, "max_staleness_seconds": 600},
         "posix": {"reserved_ids": [1002]},
         "access": {"allow_anonymous": False, "bind_accounts": [
@@ -1136,6 +1138,70 @@ carol:garbage$$:19000::::::
         assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
         assert "no account 'nobody'" in run_cli_err(cfg_path, env, "posix-password", "lock", "--uid", "nobody")
 
+        # --- Linux logins (user binds): the server log, the Directory tab, the audit log ---
+        assert not Connection(srv, f"uid=jsmith,ou=people,{base}", "Wrong-Pass-7").bind()
+        assert not Connection(srv, f"uid=nosuchuser,ou=people,{base}", "Wrong-Pass-7").bind()
+
+        def directory_row(uid):
+            page = admin.get("/admin?tab=directory").data.decode()
+            return page.split('id="panel-directory"')[1].split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]
+        row = directory_row("jsmith")
+        assert "from 127.0.0.1" in row and ">failed<" in row and "from 127.0.0.1: wrong password" in row, row
+        assert "Last Linux login" in admin.get("/admin?tab=directory").data.decode()
+        assert ">never<" in directory_row("carol").split('class="logins"')[1], "never bound"
+        # The LDAP bind log has every bind; the audit log, only changes.
+        assert portal_login(cfg_path, ALICE).get("/admin/binds").status_code == 403, "admins only"
+        assert '<a href="/admin/binds?who=jsmith" class="small">all binds</a>' in directory_row("jsmith")
+        js = admin.get("/admin/binds?who=jsmith").data.decode()
+        assert "<h1>LDAP bind log</h1>" in js and "<title>LDAP bind log</title>" in js
+        body = js.split('<table class="audit binds">')[1].split("</table>")[0]
+        assert ">failed</span> wrong password" in body and ">failed</span> POSIX password locked" in body, body
+        assert ">ok</span>" in body and "127.0.0.1" in body and "John Smith" in body
+        assert body.count("<tr>") - 1 == body.count(">jsmith</a>"), "one account"
+        bad = admin.get("/admin/binds?result=failed").data.decode().split('<table class="audit binds">')[1]
+        assert ">ok</span>" not in bad.split("</table>")[0] and f"uid=nosuchuser,ou=people,{base}" in bad
+        assert "no such account" in bad
+        good = admin.get("/admin/binds?result=ok&who=jsmith").data.decode().split("</table>")[0]
+        assert ">failed</span>" not in good and ">ok</span>" in good
+        assert "No binds that match" in admin.get("/admin/binds?who=nobody").data.decode()
+        audit_page = admin.get("/admin/audit?uid=jsmith").data.decode()
+        assert "wrong password" not in audit_page.split('<table class="audit">')[1], "binds aren't audit entries"
+        assert '<a href="/admin/binds">LDAP bind log</a>' in audit_page
+        assert '<a href="/admin/binds">LDAP bind log</a>' in admin.get("/admin").data.decode()
+        assert Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind()
+        assert "wrong password" not in directory_row("jsmith"), "a good login after it hides the failure"
+        srvlog = open(server_log.name).read()
+        assert "bind jsmith from 127.0.0.1: ok" in srvlog and "bind jsmith from 127.0.0.1: wrong password" in srvlog
+        assert "bind jsmith from 127.0.0.1: POSIX password locked" in srvlog
+        assert f"bind uid=nosuchuser,ou=people,{base} from 127.0.0.1: no such account" in srvlog
+        assert "Wrong-Pass-7" not in srvlog and JS_UNIX not in srvlog, "passwords are never logged"
+        # bind.log: the same binds, one line each, and nothing else.
+        blog_path = cfg["bind_log"]["file"]
+        blog = open(blog_path).read().splitlines()
+        assert all(re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} bind \S+ from 127\.0\.0\.1: ", l)
+                   for l in blog), blog[:3]
+        assert any(l.endswith("bind jsmith from 127.0.0.1: ok") for l in blog)
+        assert any(l.endswith("bind jsmith from 127.0.0.1: wrong password") for l in blog)
+        assert any(l.endswith(f"bind uid=nosuchuser,ou=people,{base} from 127.0.0.1: no such account") for l in blog)
+        assert not any("synced" in l or "listening" in l for l in blog), "service messages stay in the service log"
+        assert "Wrong-Pass-7" not in "\n".join(blog) and JS_UNIX not in "\n".join(blog)
+        # After logrotate moves it, the next bind starts a new file (no restart).
+        os.rename(blog_path, blog_path + ".1")
+        assert Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind()
+        assert open(blog_path).read().endswith("bind jsmith from 127.0.0.1: ok\n")
+        # Entries older than keep_days are deleted (the service does it every hour).
+        st = Store(cfg["db_path"])
+        db = sqlite3.connect(cfg["db_path"])
+        db.execute("UPDATE bind_log SET ts = ts - 31 * 86400 WHERE rowid IN "
+                   "(SELECT rowid FROM bind_log ORDER BY rowid LIMIT 2)")
+        db.commit()
+        n_before = db.execute("SELECT count(*) FROM bind_log").fetchone()[0]
+        assert st.expunge_bind_log(30) == 2 and st.expunge_bind_log(30) == 0
+        assert db.execute("SELECT count(*) FROM bind_log").fetchone()[0] == n_before - 2
+        assert db.execute("SELECT count(*) FROM user_binds WHERE uid='jsmith'").fetchone()[0] == 1, \
+            "the Directory tab's last login stays"
+        db.close()
+
         # --- The audit log page ---
         assert portal_login(cfg_path, ALICE).get("/admin/audit").status_code == 403, "admins only"
         page = admin.get("/admin").data.decode()
@@ -1143,7 +1209,8 @@ carol:garbage$$:19000::::::
         log_page = admin.get("/admin/audit").data.decode()
         assert "<h1>Audit log</h1>" in log_page and '<table class="audit">' in log_page
         rows = log_page.split('<table class="audit">')[1].split("</table>")[0].split("<tr>")[2:]
-        changes = [r for r in rows if "signed in to the portal" not in r]  # the logins just above
+        # Leave out the portal sign-ins just above.
+        changes = [r for r in rows if "signed in to the portal" not in r]
         assert "POSIX password unlocked" in changes[0] and "jsmith" in changes[0], ("newest first", changes[:2])
         assert "entra-ldap command" in changes[0]
         assert "signed in to the portal" in log_page and "the user" in log_page and "from 127.0.0.1" in log_page

@@ -10,6 +10,10 @@ DEFAULTS = {
     "listen": {"host": "127.0.0.1", "port": 3389, "tls_cert": None, "tls_key": None},
     "base_dn": "dc=example,dc=com",
     "db_path": "entraldap.db",
+    # Binds as accounts (Linux logins), good and failed: one line each in
+    # file (null: none; rotated by logrotate), and rows in the database's
+    # bind_log table, deleted after keep_days (0: kept for ever).
+    "bind_log": {"file": "/var/log/entra-ldap/bind.log", "keep_days": 30},
     "sync": {"interval_seconds": 300, "max_staleness_seconds": 3600,
              "require_account_enabled": True},
     # New users get the lowest number >= id_range[0] free as BOTH uid and gid.

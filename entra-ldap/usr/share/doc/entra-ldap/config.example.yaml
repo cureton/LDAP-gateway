@@ -7,6 +7,10 @@ listen:
 base_dn: dc=contoso,dc=com
 db_path: /var/lib/entra-ldap/entraldap.db
 
+bind_log:                        # every bind as an account (Linux logins), good and failed
+  file: /var/log/entra-ldap/bind.log   # one line each (null: none); logrotate keeps 30 days
+  keep_days: 30                  # the bind log page's entries (database) are deleted after this; 0: kept
+
 sync:
   interval_seconds: 300          # how often to pull users from Entra
   max_staleness_seconds: 3600    # fail-closed: tenant publishes nothing if last good sync is older

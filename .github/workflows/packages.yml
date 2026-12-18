@@ -78,6 +78,9 @@ jobs:
           grep -q "^ENTRALDAP_PUBLIC_KEY='..*'$" /etc/entra-ldap/public.env
           # Apache runs the portal: there is no service of its own.
           test ! -e /usr/lib/systemd/system/entra-ldap-portal.service
+          # bind.log is rotated by logrotate, and systemd makes its folder.
+          grep -q '^/var/log/entra-ldap/\*.log' /etc/logrotate.d/entra-ldap
+          grep -qx 'LogsDirectory=entra-ldap' /usr/lib/systemd/system/entra-ldap.service
           if dpkg -L entra-ldap | grep -q __pycache__; then exit 1; fi
 
       - name: The admin command runs as whoever runs it; the database's permissions decide

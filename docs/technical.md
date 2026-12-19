@@ -690,28 +690,31 @@ imported account's POSIX password is its `/etc/shadow` hash ("the
 can't log in to Linux by password until the user sets one in the portal.
 Logins only check passwords: they never store or change one.
 
-**Last Linux login.** Each time an account binds to LDAP as itself (SSSD
-does this for every Linux password login), the server records the result:
+**The LDAP bind log.** The server records every LDAP bind, good or failed:
+binds as users (SSSD does one for every Linux password login), binds by bind
+accounts such as `cn=sssd` and `cn=samba`, anonymous binds, and binds by
+names that aren't accounts. A bind is recorded in these places:
 
 - **Service log** (`journalctl -u entra-ldap`): one line per bind, for example
-  `bind alice from 172.18.1.20: ok`. A failed bind gives its reason: `wrong
-  password`, `no POSIX password`, `POSIX password locked`, `locked out after
-  failed logins`, `inactive (…)`, or `no such account` for a name that isn't
-  in the directory. A failed bind by a bind account (`cn=sssd`, `cn=samba`)
-  is logged as a warning. A successful one is logged only at debug level,
-  because SSSD and Samba bind all the time. Passwords are never logged.
-- **Directory tab, Last Linux login column:** the time of the account's last
+  `bind alice from 172.18.1.20: ok`, `bind cn=samba,dc=… from 172.18.1.3: ok`
+  or `bind (anonymous) from …: ok`. A user's DN is shown as their username,
+  and any other bind as the DN it sent. A failed bind gives its reason:
+  `wrong password`, `no POSIX password`, `POSIX password locked`, `locked
+  out after failed logins`, `inactive (…)`, `no such account`, `not a DN`,
+  `no password (unauthenticated bind)`, `SASL isn't supported`, and so on. A
+  bind account using a wrong password is logged as a warning. Passwords are
+  never logged.
+- **Directory tab, Last Linux login column** (users only): the time of the account's last
   good bind and the host it came from, or *never*. If its last failed bind
   came after that, the column shows **failed**, with when, from where and
   why.
-- **LDAP bind log** (`/admin/binds`, linked from the admin page and the
-  audit log, and from **all binds** in the column): every bind as an
-  account, good or failed, with the time, the host and, for a failure, the
-  reason. It also has failed binds by names that aren't accounts, and by bind
-  accounts using a wrong password. You can filter by account and by result.
+- **LDAP bind log page** (`/admin/binds`, linked from the admin page and the
+  audit log, and from **all binds** in the column): every bind, with the
+  time, the host and, for a failure, the reason. You can filter by account
+  (or DN) and by result.
   It's kept apart from the audit log: the audit log records changes to the
-  directory, the bind log records its use. It has one entry for every Linux
-  password login and screen unlock. It's the database's `bind_log` table,
+  directory, the bind log records its use. It has one entry for every bind,
+  so it grows with use. It's the database's `bind_log` table,
   and entries older than `bind_log.keep_days` (30 by default; 0 keeps them
   for ever) are deleted every hour.
 - **`/var/log/entra-ldap/bind.log`** (`bind_log.file`): the same binds as
@@ -722,6 +725,22 @@ does this for every Linux password login), the server records the result:
   compressed (`/etc/logrotate.d/entra-ldap`). The service opens the file
   again after a rotation, so no restart is needed. Set `bind_log.file` to
   `null` to have no file. Purging the package removes the folder.
+
+**Checking a password with `ldapwhoami`.** The server supports the LDAP
+"Who am I?" operation (RFC 4532), which the root DSE lists under
+`supportedExtension`. It answers with the DN the connection is bound as, so
+`ldapwhoami` is a quick way to check a user's or a bind account's password
+without searching:
+
+```
+$ ldapwhoami -x -H ldaps://ldap.contoso.com -D uid=alice,ou=people,dc=contoso,dc=com -W
+dn:uid=alice,ou=people,dc=contoso,dc=com
+```
+
+A wrong password fails the bind (`Invalid credentials (49)`). An anonymous
+connection gets an empty answer. The check is a bind, so it is in the LDAP
+bind log too. No other extended operation is supported: StartTLS isn't, so
+use `ldaps://`.
 
 The host is the address of the machine that bound, which with SSSD is the
 Linux host the person logged in to. Where they came from (an SSH client's
@@ -883,8 +902,8 @@ The Samba part needs root and `smbd`, and is skipped otherwise.
 
 `python3 tests/test_ldap_libldap.py` checks the LDAP server, over plain LDAP
 and LDAPS, against OpenLDAP's client library (what SSSD uses): binds, nested
-filters, scopes, limits, paged results, compare, Samba's lockout writes, the
-writes it refuses, and bytes that aren't LDAP.
+filters, scopes, limits, paged results, compare, "Who am I?", Samba's lockout
+writes, the writes it refuses, and bytes that aren't LDAP.
 
 The GitHub workflow `.github/workflows/packages.yml` builds both packages on
 Debian trixie for every push and pull request, installs the gateway package

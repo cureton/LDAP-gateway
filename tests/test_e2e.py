@@ -1195,12 +1195,25 @@ carol:garbage$$:19000::::::
         # bind.log: the same binds, one line each, and nothing else.
         blog_path = cfg["bind_log"]["file"]
         blog = open(blog_path).read().splitlines()
-        assert all(re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} bind \S+ from 127\.0\.0\.1: ", l)
+        assert all(re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} bind .+ from 127\.0\.0\.1: ", l)
                    for l in blog), blog[:3]
         assert any(l.endswith("bind jsmith from 127.0.0.1: ok") for l in blog)
         assert any(l.endswith("bind jsmith from 127.0.0.1: wrong password") for l in blog)
         assert any(l.endswith(f"bind uid=nosuchuser,ou=people,{base} from 127.0.0.1: no such account") for l in blog)
         assert not any("synced" in l or "listening" in l for l in blog), "service messages stay in the service log"
+        # Every bind, not only users': bind accounts (by DN), anonymous, refused before a password check.
+        assert any(l.endswith(f"bind cn=sssd,{base} from 127.0.0.1: ok") for l in blog), "bind account"
+        assert not Connection(srv, f"cn=samba,{base}", "Wrong-Pass-7").bind()
+        assert Connection(srv).bind(), "anonymous"
+        assert not Connection(srv, "not a dn", "Wrong-Pass-7").bind()
+        blog = open(blog_path).read().splitlines()
+        assert any(l.endswith(f"bind cn=samba,{base} from 127.0.0.1: wrong password") for l in blog)
+        assert any(l.endswith("bind (anonymous) from 127.0.0.1: ok") for l in blog)
+        assert any(l.endswith("bind not a dn from 127.0.0.1: not a DN") for l in blog), blog[-3:]
+        assert f"bind cn=samba,{base} from 127.0.0.1: wrong password" in open(server_log.name).read()
+        page = admin.get(f"/admin/binds?who=cn=sssd,{base}&result=ok").data.decode()
+        assert f">cn=sssd,{base}</a>" in page and ">ok</span>" in page, "bind accounts are on the page"
+        assert "(anonymous)" in admin.get("/admin/binds").data.decode()
         assert "Wrong-Pass-7" not in "\n".join(blog) and JS_UNIX not in "\n".join(blog)
         # After logrotate moves it, the next bind starts a new file (no restart).
         os.rename(blog_path, blog_path + ".1")

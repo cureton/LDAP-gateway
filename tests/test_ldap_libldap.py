@@ -100,11 +100,15 @@ for name, res, args in [
         ("ldap_create_page_control", ctypes.c_int, [P, ctypes.c_int, ctypes.POINTER(Berval), ctypes.c_int, ctypes.POINTER(P)]),
         ("ldap_control_free", None, [P]),
         ("ldap_unbind_ext_s", ctypes.c_int, [P, P, P]),
+        ("ldap_whoami_s", ctypes.c_int, [P, ctypes.POINTER(ctypes.POINTER(Berval)), P, P]),
+        ("ldap_extended_operation_s", ctypes.c_int, [P, ctypes.c_char_p, ctypes.POINTER(Berval), P, P,
+                                                     ctypes.POINTER(P), ctypes.POINTER(ctypes.POINTER(Berval))]),
         ("ldap_err2string", ctypes.c_char_p, [ctypes.c_int])]:
     f = getattr(lib, name)
     f.restype, f.argtypes = res, args
 lber.ber_free.argtypes, lber.ber_free.restype = [P, ctypes.c_int], None
 lber.ber_memfree.argtypes, lber.ber_memfree.restype = [P], None
+lber.ber_bvfree.argtypes, lber.ber_bvfree.restype = [ctypes.POINTER(Berval)], None
 # OpenLDAP's LDIF reader (in libldap): records, unfolded lines, base64 values.
 for name, res, args in [
         ("ldif_open", P, [ctypes.c_char_p, ctypes.c_char_p]),
@@ -214,6 +218,29 @@ class Client:
 
     def delete(self, dn):
         return lib.ldap_delete_ext_s(self.ld, dn.encode(), None, None)
+
+    def whoami(self):
+        """(result code, authzId) from "Who am I?" (RFC 4532), as ldapwhoami asks it."""
+        out = ctypes.POINTER(Berval)()
+        rc = lib.ldap_whoami_s(self.ld, ctypes.byref(out), None, None)
+        if not out:
+            return rc, ""
+        v = out.contents
+        text = ctypes.string_at(v.bv_val, v.bv_len).decode() if v.bv_len else ""
+        lber.ber_bvfree(out)
+        return rc, text
+
+    def extended(self, oid, value=None):
+        """The result code of an extended operation."""
+        retoid, retdata = P(), ctypes.POINTER(Berval)()
+        v = berval(value) if value is not None else None
+        rc = lib.ldap_extended_operation_s(self.ld, oid.encode(), ctypes.byref(v) if v is not None else None,
+                                           None, None, ctypes.byref(retoid), ctypes.byref(retdata))
+        if retoid:
+            lber.ber_memfree(retoid)
+        if retdata:
+            lber.ber_bvfree(retdata)
+        return rc
 
     def close(self):
         lib.ldap_unbind_ext_s(self.ld, None, None)
@@ -380,10 +407,16 @@ def check(uri, port):
     rc, r = c.search("", 0, "(objectClass=*)", ["*", "+"])
     assert rc == 0 and r[""]["namingContexts"] == [BASE], (rc, r)
     assert "1.2.840.113556.1.4.319" in r[""]["supportedControl"]
+    assert r[""]["supportedExtension"] == ["1.3.6.1.4.1.4203.1.11.3"], "Who am I?"
+    assert c.whoami() == (0, ""), "anonymous"
     assert c.search(BASE, 2, "(objectClass=*)")[0] == 50, "anonymous search must be refused"
     assert c.bind(f"cn=sssd,{BASE}", "wrong") == 49
     assert c.bind(f"cn=nobody,{BASE}", "x") == 49
     assert c.bind(f"CN=SSSD, DC=Contoso, DC=Com", READER_PW) == 0, "DNs compare case-insensitively"
+    assert c.whoami() == (0, f"dn:cn=sssd,{BASE}"), c.whoami()
+    assert c.extended("1.3.6.1.4.1.4203.1.11.3", b"x") == 2, "Who am I? takes no request value"
+    assert c.extended("1.3.6.1.4.1.1466.20037") == 2, "other extended operations (StartTLS) aren't supported"
+    assert c.whoami() == (0, f"dn:cn=sssd,{BASE}"), "still bound"
 
     # What SSSD asks for.
     rc, r = c.search(BASE, 2, "(&(uid=alice)(objectclass=posixAccount))",
@@ -434,8 +467,10 @@ def check(uri, port):
 
     # Users bind with their portal password; Samba sees hashes and may write lockout data.
     u = Client(uri)
-    assert u.bind(f"uid=alice,{PEOPLE}", ALICE_PW) == 0
+    assert u.bind(f"uid=ALICE,{PEOPLE}", ALICE_PW) == 0
+    assert u.whoami() == (0, f"dn:uid=alice,{PEOPLE}"), u.whoami()
     assert u.bind(f"uid=alice,{PEOPLE}", "wrong") == 49
+    assert u.whoami() == (0, ""), "a failed bind leaves the connection anonymous"
     assert u.bind(f"uid=bob,{PEOPLE}", "anything") == 49, "no password set"
     assert u.bind(f"uid=carol,{PEOPLE}", "anything") == 49, "inactive"
     u.close()

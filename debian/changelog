@@ -1,3 +1,15 @@
+entra-ldap (1.11.2) unstable; urgency=medium
+
+  * The admin, audit log and LDAP bind log pages use the browser's full
+    width (their explanatory text stays at most 900px wide).
+  * The LDAP bind log has every bind, not only binds as users: bind
+    accounts (shown by DN, good binds included), anonymous binds, and binds
+    refused before a password is checked (not a DN, no password, SASL).
+  * LDAP "Who am I?" (RFC 4532): ldapwhoami gets the DN the connection is
+    bound as, so it can check a password without a search.
+
+ -- David Cureton <david.cureton@dcureton.com>  Sat, 19 Dec 2026 11:05:03 +1100
+
 entra-ldap (1.11.1) unstable; urgency=medium
 
   * Removed the upgrade shims: entra-ldap-nis-sync no longer replaces

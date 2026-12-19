@@ -34,6 +34,7 @@ OTHER = 80
 
 PAGED_RESULTS_OID = "1.2.840.113556.1.4.319"  # RFC 2696
 NOTICE_OF_DISCONNECTION_OID = "1.3.6.1.4.1.1466.20036"
+WHOAMI_OID = "1.3.6.1.4.1.4203.1.11.3"  # RFC 4532 "Who am I?"
 
 
 def _app(n, constructed=True):
@@ -346,6 +347,14 @@ def encode_entry(message_id, dn, attributes):
                 vs[j] = v.encode() if isinstance(v, str) else v
             al[i] = pa
     return encode(message_id, "searchResEntry", fill)
+
+
+def encode_extended(message_id, value):
+    """A successful ExtendedResponse carrying responseValue (no responseName)."""
+    def fill(op):
+        _fill_result(op, 0)
+        op["responseValue"] = value.encode()
+    return encode(message_id, "extendedResp", fill)
 
 
 def encode_paged_value(cookie=b""):

@@ -357,6 +357,7 @@ class Connection:
     def __init__(self, gw, reader, writer):
         self.gw, self.reader, self.writer = gw, reader, writer
         self.role = None  # None | "reader" | "samba" | "user"
+        self.bound_dn = None  # who bound, for "Who am I?"; None: anonymous
         self.peer = writer.get_extra_info("peername")
 
     async def _read_message(self):
@@ -432,7 +433,7 @@ class Connection:
             elif kind == "modifyRequest":
                 await self._modify(mid, req)
             elif kind == "extendedReq":
-                raise LDAPError(A.PROTOCOL_ERROR, f"extended operation {A.text(req['requestName'])} isn't supported")
+                await self._extended(mid, req)
             else:  # add, delete, modify DN
                 raise LDAPError(A.UNWILLING_TO_PERFORM, "read-only; manage accounts with the CLI or portal")
         except LDAPError as e:
@@ -460,68 +461,89 @@ class Connection:
 
     # ---- bind -----------------------------------------------------------
     async def _bind(self, mid, req):
-        self.role = None
+        """Every bind, good or failed, goes in the service log, bind.log and the
+        bind_log table (see _note_bind), whoever it's by."""
+        self.role = self.bound_dn = None
+        name = bytes(req["name"])
+        who = _printable(name)
         if int(req["version"]) != 3:
+            await self._note_bind(who, False, f"LDAP version {int(req['version'])} not supported")
             raise LDAPError(A.PROTOCOL_ERROR, f"version {int(req['version'])} not supported")
         auth = req["authentication"]
         if auth.getName() != "simple":
+            await self._note_bind(who, False, "SASL isn't supported")
             raise LDAPError(A.AUTH_METHOD_NOT_SUPPORTED, "only simple binds are supported")
-        name = bytes(req["name"])
         try:
             pw = bytes(auth["simple"]).decode("utf-8")
         except UnicodeDecodeError:
+            await self._note_bind(who, False, "password isn't UTF-8")
             raise LDAPError(A.INVALID_CREDENTIALS) from None
         if not name and not pw:  # anonymous
+            await self._note_bind("(anonymous)", True, None)
             await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
             return
         if not pw:  # RFC 4513 unauthenticated bind: refuse rather than treat as success
+            await self._note_bind(who, False, "no password (unauthenticated bind)")
             raise LDAPError(A.INVALID_CREDENTIALS)
         try:
             dn = dnlib.parse(name)
         except dnlib.DNError:
+            await self._note_bind(who, False, "not a DN")
             raise LDAPError(A.INVALID_CREDENTIALS) from None
 
         # PBKDF2 is deliberately slow: check in a worker thread so one bind
         # never stalls every other client.
-        host = self.peer[0] if isinstance(self.peer, tuple) else str(self.peer)
         for acct_dn, acct in self.gw.bind_accounts:
             if acct_dn == dn:
                 if not await asyncio.to_thread(check_password, pw, acct["password_hash"]):
-                    log.warning("bind %s from %s: wrong password", _printable(name), host)
-                    await self._record_bind(_printable(name), False, host, "wrong password", account=False)
+                    await self._note_bind(who, False, "wrong password", warn=True)
                     raise LDAPError(A.INVALID_CREDENTIALS)
-                log.debug("bind %s from %s: ok", _printable(name), host)
                 self.role = acct.get("role", "reader")
+                self.bound_dn = acct["dn"]
+                await self._note_bind(who, True, None)
                 await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
                 return
         row = self.gw.user_for_dn(dn, active_only=False)
         if row is None:
-            log.info("bind %s from %s: no such account", _printable(name), host)
-            await self._record_bind(_printable(name), False, host, "no such account", account=False)
+            await self._note_bind(who, False, "no such account")
             raise LDAPError(A.INVALID_CREDENTIALS)
         if not self.gw.cfg["access"]["allow_user_binds"]:
-            log.info("bind %s from %s: user binds are off (access.allow_user_binds)", row["uid"], host)
+            await self._note_bind(row["uid"], False, "user binds are off (access.allow_user_binds)", account=True)
             raise LDAPError(A.INVALID_CREDENTIALS)
         ok, reason = await asyncio.to_thread(self.gw.check_user_bind, row, pw)
-        log.info("bind %s from %s: %s", row["uid"], host, "ok" if ok else reason)
-        await self._record_bind(row["uid"], ok, host, reason)
+        await self._note_bind(row["uid"], ok, reason, account=True)
         if not ok:
             raise LDAPError(A.INVALID_CREDENTIALS)
         self.role = "user"
+        self.bound_dn = f"uid={dnlib.escape_value(row['uid'])},ou=people,{self.gw.cfg['base_dn']}"
         await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
 
-    async def _record_bind(self, who, ok, host, reason, account=True):
+    async def _note_bind(self, who, ok, reason, account=False, warn=False):
+        """Log a bind: who is an account's uid (account=True: its last good or
+        failed bind is kept too), else the DN as sent, or (anonymous)."""
+        host = self.peer[0] if isinstance(self.peer, tuple) else str(self.peer)
+        (log.warning if warn else log.info)("bind %s from %s: %s", who, host, "ok" if ok else reason)
         bindlog.info("bind %s from %s: %s", who, host, "ok" if ok else reason)
         try:
             await asyncio.to_thread(self.gw.store.record_bind, who, ok, host, reason, account)
-        except Exception as e:  # noting it mustn't decide the login
+        except Exception as e:  # noting it mustn't decide the bind
             log.warning("couldn't record %s's bind in the LDAP bind log: %s", who, e)
+
+    # ---- extended operations ---------------------------------------------
+    async def _extended(self, mid, req):
+        name = A.text(req["requestName"])
+        if name != A.WHOAMI_OID:
+            raise LDAPError(A.PROTOCOL_ERROR, f"extended operation {name} isn't supported")
+        if req["requestValue"].isValue:  # RFC 4532: the request has no value
+            raise LDAPError(A.PROTOCOL_ERROR, "Who am I? takes no request value")
+        await self._send(A.encode_extended(mid, f"dn:{self.bound_dn}" if self.bound_dn else ""))
 
     # ---- read -----------------------------------------------------------
     def _root_dse(self):
         return Entry("", {"objectClass": ["top"], "supportedLDAPVersion": ["3"],
                           "namingContexts": [self.gw.cfg["base_dn"]],
                           "supportedControl": [A.PAGED_RESULTS_OID],
+                          "supportedExtension": [A.WHOAMI_OID],
                           "vendorName": ["entra-ldap"]})
 
     async def _search(self, mid, req, paged):

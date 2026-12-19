@@ -88,11 +88,11 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <style>
  :root{--fg:#1d1d1f;--muted:#6e6e73;--line:#e3e3e8;--accent:#0b57d0;--bad:#b3261e;--ok:#146c2e;--warn:#8a5300}
  *{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--fg);background:#f5f5f7}
- main{max-width:1100px;margin:32px auto;padding:0 20px}
+ main{margin:32px 0;padding:0 20px}  /* the whole window: the tables need it */
  header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:20px}h1{font-size:22px;margin:0}
  header a{color:var(--muted)}
  section{background:#fff;border:1px solid var(--line);border-radius:12px;padding:20px;margin-bottom:20px;overflow-x:auto}
- h2{font-size:16px;margin:0 0 4px}p.sub{color:var(--muted);margin:0 0 14px}
+ h2{font-size:16px;margin:0 0 4px}p.sub{color:var(--muted);margin:0 0 14px;max-width:900px}
  table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:8px 10px;border-top:1px solid var(--line);vertical-align:middle;white-space:nowrap}
  th{font-weight:600;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.03em;border-top:0}
  td.num{font-variant-numeric:tabular-nums}td.wrap{white-space:normal;min-width:220px}td.upn{white-space:normal;overflow-wrap:anywhere;min-width:180px}
@@ -387,7 +387,7 @@ BIND_LOG_PAGE = AUDIT_PAGE[:AUDIT_PAGE.index("<body>")].replace("<title>Audit lo
     + """<body><main>
 <header><h1>LDAP bind log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
 <section>
-  <p class="sub">Every LDAP bind as an account, newest first: a Linux password login through SSSD, good or failed, with the host it came from. Failed binds by names that aren't accounts are here too. Changes to the directory are in the <a href="{{ url_for('admin_audit') }}">audit log</a>. Kept in the database's <code>bind_log</code> table.</p>
+  <p class="sub">Every LDAP bind, newest first, good or failed, with the host it came from: users (a Linux password login through SSSD), bind accounts such as SSSD's and Samba's (shown by their DN), anonymous binds, and names that aren't accounts. Changes to the directory are in the <a href="{{ url_for('admin_audit') }}">audit log</a>. Kept in the database's <code>bind_log</code> table.</p>
   <form method="get" action="{{ url_for('admin_binds') }}" class="create audit-filter">
     <input name="who" value="{{ who or '' }}" list="bind-accounts" autocomplete="off" placeholder="account" aria-label="only this account">
     <select name="result" aria-label="only these results"><option value="">all binds</option>

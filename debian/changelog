@@ -1,3 +1,14 @@
+entra-ldap (1.11.3) unstable; urgency=medium
+
+  * Rename a POSIX group: entra-ldap group rename --group OLD --to NEW, or
+    Rename... on the POSIX groups tab. Its gid and members stay.
+  * config.example.yaml no longer has a comment about Samba domain names.
+  * POSIX users tab, before POSIX groups, and entra-ldap user set: change an
+    account's login shell and home directory, audited. Nothing else can
+    change: not the uid, uid number, gid or GECOS.
+
+ -- David Cureton <david.cureton@dcureton.com>  Sat, 19 Dec 2026 11:50:45 +1100
+
 entra-ldap (1.11.2) unstable; urgency=medium
 
   * The admin, audit log and LDAP bind log pages use the browser's full

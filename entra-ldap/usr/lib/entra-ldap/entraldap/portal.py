@@ -113,11 +113,14 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .count{display:inline-block;min-width:22px;padding:0 6px;margin-left:4px;border-radius:99px;background:#e8e8ed;font-size:12px;text-align:center}
  .panel{display:none;border-top-left-radius:0}
  #tab-link:checked~.tabbar label[for=tab-link],#tab-setup:checked~.tabbar label[for=tab-setup],
+ #tab-users:checked~.tabbar label[for=tab-users],
  #tab-directory:checked~.tabbar label[for=tab-directory],#tab-groups:checked~.tabbar label[for=tab-groups]{color:var(--fg);background:#fff;border-color:var(--line);border-bottom-color:#fff}
  #tab-link:checked~#panel-link,#tab-setup:checked~#panel-setup,
+ #tab-users:checked~#panel-users,
  #tab-directory:checked~#panel-directory,#tab-groups:checked~#panel-groups{display:block}
  #tab-link:focus-visible~.tabbar label[for=tab-link],#tab-setup:focus-visible~.tabbar label[for=tab-setup],
  #tab-directory:focus-visible~.tabbar label[for=tab-directory],
+ #tab-users:focus-visible~.tabbar label[for=tab-users],
  #tab-groups:focus-visible~.tabbar label[for=tab-groups]{outline:2px solid var(--accent)}
  .filter{margin:0 0 12px;color:var(--muted)}.filter label{margin-left:12px;color:var(--accent);cursor:pointer}
  #who-all:checked~.filter label[for=who-all],#who-members:checked~.filter label[for=who-members],
@@ -125,6 +128,8 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  #who-members:checked~table tr.guest-row,#who-guests:checked~table tr.member-row{display:none}
  label.jump{cursor:pointer}
  details.undo summary{cursor:pointer;color:var(--muted)}details.undo[open]{max-width:170px}
+ details.edit-user[open]{max-width:none}form.edit-user label{display:block;margin:6px 0;color:var(--muted);font-size:12px}
+ form.edit-user input{display:block;width:240px;margin-top:2px}
  details.undo form{margin:8px 0 4px}details.undo p{margin:0;font-size:12px}
  button.danger{background:var(--bad)}
  details.undo form{flex-wrap:wrap}
@@ -292,6 +297,31 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   {% else %}<p class="muted">No accounts yet.</p>{% endif %}
 </section>
 
+<section class="panel" id="panel-users">
+  <h2>POSIX users</h2>
+  <p class="sub">Each account's login shell and home directory. Nothing else can be changed here: the username, uid and gid are what files on disk are owned by, and the name and other GECOS fields come from Entra or the import. Changes reach LDAP and NIS within seconds and are written to the audit log.</p>
+  {% if accounts %}
+  <table id="posix-users"><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Home directory</th><th>Login shell</th><th></th></tr>
+  {% for a in accounts %}
+    <tr><td>{{ a.uid }}</td><td class="num">{{ a.uid_number }} / {{ a.gid_number or a.uid_number }}</td>
+      <td>{{ a.display_name or '' }}{% if not a.imported %}<br><span class="muted small">from Entra</span>{% endif %}</td>
+      <td>{{ a.home or a.home_default }}{% if not a.home %} <span class="muted small">default</span>{% endif %}</td>
+      <td>{{ a.shell or shell_default }}{% if not a.shell %} <span class="muted small">default</span>{% endif %}
+        {% if not a.active %}<br><span class="muted small">inactive: published as {{ inactive_shell }}</span>{% endif %}</td>
+      <td class="actions"><details class="undo edit-user"><summary>Edit…</summary>
+        <form method="post" action="{{ url_for('admin_user_edit') }}" class="edit-user">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
+          <label>Home directory<input name="home" value="{{ a.home or '' }}" placeholder="{{ a.home_default }}" maxlength="255"></label>
+          <label>Login shell<input name="shell" value="{{ a.shell or '' }}" placeholder="{{ shell_default }}" list="shells" maxlength="255"></label>
+          <button type="submit">Save {{ a.uid }}</button>
+        </form>
+        <p class="muted">An empty home directory or login shell is the default. The home directory isn't moved on disk.</p>
+      </details></td></tr>
+  {% endfor %}</table>
+  <datalist id="shells">{% for sh in shells %}<option value="{{ sh }}">{% endfor %}</datalist>
+  {% else %}<p class="muted">No accounts yet.</p>{% endif %}
+</section>
+
 <section class="panel" id="panel-groups">
   {% macro members_cell(g) -%}
       <td class="members">{% for m in g.members %}<form method="post" action="{{ url_for('admin_group_remove') }}" class="member">
@@ -314,9 +344,17 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
     <button type="submit">Create group</button>
   </form>
   {% if shared_groups %}
-  <table id="shared-groups"><tr><th>Group</th><th>GID</th><th>Members</th><th>Add member</th></tr>
+  <table id="shared-groups"><tr><th>Group</th><th>GID</th><th>Members</th><th>Add member</th><th></th></tr>
   {% for g in shared_groups %}
-    <tr><td>{{ g.name }}</td><td class="num">{{ g.gid_number }}</td>{{ members_cell(g) }}</tr>
+    <tr><td>{{ g.name }}</td><td class="num">{{ g.gid_number }}</td>{{ members_cell(g) }}
+      <td class="actions"><details class="undo"><summary>Rename…</summary>
+          <form method="post" action="{{ url_for('admin_group_rename') }}">
+            <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="group" value="{{ g.name }}">
+            <input name="to" placeholder="new name" pattern="[a-z_][a-z0-9_.\\-]{0,31}" required aria-label="new name for {{ g.name }}">
+            <button type="submit">Rename</button>
+          </form>
+          <p class="muted">The gid and members stay; files show the new name.</p>
+        </details></td></tr>
   {% endfor %}</table>
   {% else %}<p class="muted">No shared groups yet: import them with <code>import-passwd --group</code>, or create one above.</p>{% endif %}
 
@@ -377,7 +415,7 @@ AUDIT_EVENTS = {
     "portal_login": "signed in to the portal",  "unix_hashes_purged": "Unix (crypt) hashes purged",
     "posix_password_locked": "POSIX password locked", "posix_password_unlocked": "POSIX password unlocked",
     "posix_passwords_locked": "all POSIX passwords locked", "posix_passwords_unlocked": "all POSIX passwords unlocked",
-    "group_created": "group created", "group_members_added": "added to group",
+    "group_created": "group created", "group_renamed": "group renamed", "account_edited": "account edited", "group_members_added": "added to group",
     "group_members_removed": "removed from group",
 }
 
@@ -409,6 +447,15 @@ BIND_LOG_PAGE = AUDIT_PAGE[:AUDIT_PAGE.index("<body>")].replace("<title>Audit lo
   {% else %}<p class="muted">No binds{% if who or result %} that match{% endif %}.</p>{% endif %}
 </section>
 </main></body></html>"""
+
+
+def login_shells():
+    """The shells in /etc/shells, offered on the POSIX users tab."""
+    try:
+        with open("/etc/shells") as f:
+            return [ln.strip() for ln in f if ln.strip().startswith("/")]
+    except OSError:
+        return []
 
 
 def audit_label(event):
@@ -630,10 +677,14 @@ def create_app(cfg, store=None, vlt=None):
                 user_groups.append({"name": a["uid"], "gid_number": gid_of(a), "user": a, "imported": False})
         user_groups.sort(key=lambda g: g["gid_number"])
         # The tab and the members/guests filter switch in the browser; these set how the
-        # page opens: ?tab=link|setup|groups|directory, ?who=members|guests. Directory is last:
+        # page opens: ?tab=link|setup|users|groups|directory, ?who=members|guests. Directory is last:
         # it is the result, what the directory publishes.
         tabs = [("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
+                ("users", "POSIX users", len(accounts)),
                 ("groups", "POSIX groups", len(shared_groups) + len(user_groups)), ("directory", "Directory", len(accounts))]
+        px = cfg["posix"]
+        for a in accounts:
+            a["home_default"] = px["home_template"].format(uid=a["uid"])
         tab = kw.pop("tab", None) or request.args.get("tab")
         tab = OLD_TAB_KEYS.get(tab, tab)
         if tab not in [t[0] for t in tabs]:
@@ -649,7 +700,9 @@ def create_app(cfg, store=None, vlt=None):
                                       posix_locked_all=store.posix_passwords_locked(),
                                       shadow_on=cfg["shadow"]["enabled"],
                                       tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,
-                                      id_lo=cfg["posix"]["id_range"][0], csrf=session["csrf"], **kw)
+                                      id_lo=cfg["posix"]["id_range"][0], csrf=session["csrf"],
+                                      shells=login_shells(), shell_default=px["default_shell"],
+                                      inactive_shell=px["inactive_shell"], **kw)
 
     @app.get("/admin")
     def admin():
@@ -786,6 +839,32 @@ def create_app(cfg, store=None, vlt=None):
         except ValueError as err:
             return render_admin(error=f"Could not create {name}: {err}", tab="groups")
         return redirect(url_for("admin", tab="groups", ok=f"Created group {name} (gid {n})."))
+
+    @app.post("/admin/user/edit")
+    def admin_user_edit():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        uid = request.form.get("uid", "")
+        changes = {f: request.form[f].strip() for f in ("shell", "home") if f in request.form}
+        try:
+            done = store.edit_account(uid, changes, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not save {uid}: {err}", tab="users")
+        what = ", ".join({"shell": "login shell", "home": "home directory"}[f] for f in done)
+        return redirect(url_for("admin", tab="users", ok=f"Saved {uid}: {what}." if done else f"{uid}: nothing changed."))
+
+    @app.post("/admin/group/rename")
+    def admin_group_rename():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        name, new = request.form.get("group", ""), request.form.get("to", "").strip()
+        try:
+            gid = store.rename_group(name, new, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not rename {name}: {err}", tab="groups")
+        return redirect(url_for("admin", tab="groups", ok=f"Renamed group {name} to {new} (gid {gid})."))
 
     @app.post("/admin/posix-lock")
     def admin_posix_lock():

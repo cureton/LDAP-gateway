@@ -1113,6 +1113,80 @@ carol:garbage$$:19000::::::
         page = admin.get("/admin?tab=groups").data.decode()
         users_row = page.split("<td>users</td>")[1].split("</tr>")[0]
         assert "primary: mlee" in users_row and 'value="alice"' in users_row
+        # Renaming: the gid and members stay; only the name changes.
+        def gid_of(cn):
+            c = reader()
+            c.search(f"ou=groups,{base}", f"(cn={cn})", attributes=["gidNumber"])
+            return str(c.entries[0].gidNumber.value) if c.entries else None
+        web_gid = gid_of("web-team")
+        assert 'aria-label="new name for web-team"' in users_row.split("</table>")[0] or \
+            'aria-label="new name for web-team"' in page
+        cli("group", "add", "--group", "web-team", "--uid", "alice")
+        r = admin.post("/admin/group/rename", data={"csrf": "nope", "group": "web-team", "to": "webdev"})
+        assert r.status_code == 400
+        r = admin.post("/admin/group/rename", data={"csrf": csrf_of(page), "group": "web-team", "to": "webdev"})
+        assert r.status_code == 302 and f"Renamed group web-team to webdev (gid {web_gid})" in \
+            unquote_plus(r.headers["Location"]), r.headers.get("Location")
+        assert wait_for(lambda: gid_of("webdev") == web_gid and members("webdev") == ["alice"])
+        assert gid_of("web-team") is None
+        for to, msg in (("ops", "already used by an existing group"), ("jsmith", "already used by an existing user"),
+                        ("Bad Name", "invalid group name"), ("webdev", "already called that")):
+            r = admin.post("/admin/group/rename", data={"csrf": csrf_of(page), "group": "webdev", "to": to})
+            assert msg in r.data.decode().replace("&#39;", "'"), (to, r.data.decode()[-500:])
+        r = admin.post("/admin/group/rename", data={"csrf": csrf_of(page), "group": "alice", "to": "x"})
+        assert "user private groups can" in r.data.decode(), "made with the account: not here"
+        assert f"renamed group webdev to web-team (gid {web_gid})" in \
+            cli("group", "rename", "--group", "webdev", "--to", "web-team")
+        assert "no group 'gone'" in run_cli_err(cfg_path, env, "group", "rename", "--group", "gone", "--to", "x")
+        assert wait_for(lambda: members("web-team") == ["alice"])
+        assert any(x.startswith(f"web-team:*:{web_gid}:alice") for x in cli("export-nis", "--group", "-").splitlines())
+        cli("group", "rm", "--group", "web-team", "--uid", "alice")
+        renamed = admin.get("/admin/audit?event=group_renamed").data.decode()
+        assert "group renamed" in renamed and "web-team -&gt; webdev" in renamed and "webdev -&gt; web-team" in renamed
+
+        # --- POSIX users tab and `entra-ldap user set`: login shell and home directory only ---
+        page = admin.get("/admin?tab=users").data.decode()
+        labels = re.findall(r'<label for="tab-(\w+)">', page)
+        assert labels.index("users") == labels.index("groups") - 1, ("just before POSIX groups", labels)
+        users_tab = page.split('id="panel-users"')[1].split("</section>")[0]
+        js_row = users_tab.split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
+        assert 'name="shell" value="/bin/zsh"' in js_row and 'name="home" value="/home/jsmith"' in js_row, "as imported"
+        assert 'list="shells"' in js_row
+        for field in ("name", "room", "work_phone", "home_phone", "uid_number", "gid_number", "gecos"):
+            assert f'name="{field}"' not in users_tab, f"{field} isn't editable"
+        r = admin.post("/admin/user/edit", data={"csrf": "nope", "uid": "jsmith", "shell": "/bin/sh"})
+        assert r.status_code == 400
+        form = {"csrf": csrf_of(page), "uid": "jsmith", "home": "/home/jsmith", "shell": "/bin/sh"}
+        r = admin.post("/admin/user/edit", data=form)
+        assert r.status_code == 302 and "Saved jsmith: login shell." in unquote_plus(r.headers["Location"]), \
+            r.headers.get("Location")
+        e = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/bin/sh" else None)(entry("jsmith")))
+        assert e.homeDirectory.value == "/home/jsmith", "home unchanged"
+        gecos_before = e.gecos.value
+        r = admin.post("/admin/user/edit", data=form)
+        assert "jsmith: nothing changed." in unquote_plus(r.headers["Location"])
+        r = admin.post("/admin/user/edit", data={**form, "room": "B12", "name": "X"})
+        assert entry("jsmith").gecos.value == gecos_before, "GECOS fields sent anyway are ignored"
+        for bad in ({"shell": "bin/zsh"}, {"shell": "/bin/a b"}, {"home": "/home/a:b"}, {"home": "srv"}):
+            r = admin.post("/admin/user/edit", data={"csrf": csrf_of(page), "uid": "jsmith", **bad})
+            assert "absolute path" in r.data.decode(), (bad, r.data.decode()[-400:])
+        r = admin.post("/admin/user/edit", data={"csrf": csrf_of(page), "uid": "olduser", "home": "/srv/old"})
+        assert "Saved olduser: home directory." in unquote_plus(r.headers["Location"]), r.headers.get("Location")
+        assert wait_for(lambda: entry("olduser").homeDirectory.value == "/srv/old")
+        assert ":/srv/old:" in [x for x in cli("export-nis", "--passwd", "-").splitlines() if x.startswith("olduser:")][0]
+        # The CLI does the same; '' puts the default back.
+        out = cli("user", "set", "--uid", "jsmith", "--shell", "")
+        assert "jsmith: shell: /bin/sh -> (default)" in out, out
+        assert wait_for(lambda: entry("jsmith").loginShell.value == "/bin/bash")
+        assert "nothing to change" in run_cli_err(cfg_path, env, "user", "set", "--uid", "jsmith")
+        assert "no account 'ghost'" in run_cli_err(cfg_path, env, "user", "set", "--uid", "ghost", "--shell", "/bin/sh")
+        assert "unrecognized arguments: --room" in run_cli_err(cfg_path, env, "user", "set", "--uid", "jsmith",
+                                                               "--room", "B12")
+        edited = admin.get("/admin/audit?event=account_edited").data.decode()
+        assert "account edited" in edited and "shell: /bin/zsh -&gt; /bin/sh" in edited
+        assert "home: /home/olduser -&gt; /srv/old" in edited
+        cli("user", "set", "--uid", "jsmith", "--shell", "/bin/zsh")
+        cli("user", "set", "--uid", "olduser", "--home", "/home/olduser")
 
         # --- POSIX passwords: lock Linux/NIS password logins, keep Samba ---
         assert "Password updated" in portal_set_password(cfg_path, JOHN, JS_UNIX)

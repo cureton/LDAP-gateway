@@ -770,6 +770,47 @@ class Store:
             self._bump(c)
         return gid
 
+    def edit_account(self, uid, changes, source=None):
+        """Change an account's login shell or home directory. changes: {"shell" or
+        "home": value}, '' or None for the default again. Nothing else can
+        change: the uid, uid number and gid are on disk, Entra or the import
+        set the GECOS. Returns {field: (old, new)} for what changed."""
+        bad = set(changes) - {"shell", "home"}
+        if bad:
+            raise ValueError(f"can't edit {', '.join(sorted(bad))}: only the login shell and home directory")
+        for f, v in changes.items():
+            if v and (not v.startswith("/") or ":" in v or any(not ch.isprintable() for ch in v)
+                      or (f == "shell" and " " in v) or len(v) > 255):
+                raise ValueError(f"{'login shell' if f == 'shell' else 'home directory'} must be an "
+                                 f"absolute path with no ':'{' or spaces' if f == 'shell' else ''}: {v!r}")
+        with self._conn() as c:
+            a = self._account(c, uid)
+            done = {}
+            for f in ("shell", "home"):
+                if f in changes and (changes[f] or None) != a[f]:
+                    done[f] = (a[f], changes[f] or None)
+                    c.execute(f"UPDATE accounts SET {f}=? WHERE uid=?", (changes[f] or None, uid))
+            if done:
+                self._audit(c, a["tid"], a["oid"], uid, "account_edited", source,
+                            "; ".join(f"{f}: {o or '(default)'} -> {n or '(default)'}" for f, (o, n) in done.items()))
+                self._bump(c)
+        return done
+
+    def rename_group(self, name, new, source=None):
+        """Give a group a new name. Its gid and members stay, so files keep
+        their group; only the name they show changes. Returns the gid."""
+        if not UID_RE.match(new or ""):
+            raise ValueError(f"invalid group name: {new!r}")
+        with self._conn() as c:
+            g = self._group(c, name)
+            if new == name:
+                raise ValueError(f"{name!r} is already called that")
+            self._check_name_free(c, new)
+            c.execute("UPDATE posix_groups SET name=? WHERE name=?", (new, name))
+            self._audit(c, None, None, None, "group_renamed", source, f"{name} -> {new} gid={g['gid_number']}")
+            self._bump(c)
+        return g["gid_number"]
+
     def group_add_members(self, name, uids, source=None):
         """Add accounts to a group. Each must be an account in the directory.
         Returns the names that weren't members yet."""

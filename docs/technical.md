@@ -201,6 +201,27 @@ uid can't be imported again, unless you free the number (below). It is all or no
 unknown, nothing is deleted. A linked account must be unlinked first (or
 removed with `map rm`).
 
+**POSIX users**
+
+The **POSIX users** tab of `/admin` lists every account with its name, home
+directory and login shell. **Edit…** on a row changes the **login shell**
+(`/etc/shells` is offered as you type) and the **home directory**. Empty
+means the default (`posix.default_shell`, `posix.home_template`). The home
+directory isn't moved or created on disk, and an inactive account is still
+published with `posix.inactive_shell`.
+
+Nothing else can be edited. The username, uid number and gid are what files
+on disk are owned by. The name and the other GECOS fields come from Entra or
+from the import. Each save is written to the audit log as "account edited",
+with the old and new value. The same from the command line (`''` puts the
+default back):
+
+```
+entra-ldap user set --uid jsmith --shell /bin/zsh
+entra-ldap user set --uid backup --home /srv/backup
+entra-ldap user set --uid jsmith --shell ''
+```
+
 **Groups**
 
 The **POSIX groups** tab of `/admin` has two sections.
@@ -210,7 +231,10 @@ The **POSIX groups** tab of `/admin` has two sections.
   (usernames are suggested as you type) or remove one with its ×; create a
   group with the next free gid from `posix.id_range`, or one you give.
   Members are listed alphabetically; accounts whose primary gid is the group
-  are members without being listed, and are shown as primary.
+  are members without being listed, and are shown as primary. **Rename…**
+  gives a group a new name: its gid and members stay, so files keep their
+  group and only show the new name. The new name can't be one a user or
+  another group already has.
 - **User private groups**: each user's own group, named after the user with
   the user's primary gid. One the gateway made with the account holds just
   that user and can't be edited; one imported from `/etc/group` can.
@@ -222,7 +246,12 @@ entra-ldap group ls
 entra-ldap group create --name web-team [--gid 1600]
 entra-ldap group add --group web-team --uid jsmith --uid mlee
 entra-ldap group rm --group web-team --uid mlee
+entra-ldap group rename --group web-team --to webdev
 ```
+
+A group in another system's config by name (a `sudoers` rule, an
+`AllowGroups` line in `sshd_config`, a Samba `valid users = @web-team`) has
+to be changed there too after a rename: those match the name, not the gid.
 
 Only accounts in the directory can be added; names an imported group lists
 that aren't accounts are kept, shown greyed, and can be removed. Changes
@@ -304,7 +333,8 @@ The `/admin` page has four tabs:
 |---|---|---|
 | **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity: link, keep **Active without Entra**, or delete | `imported`, `local`, `delete` |
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
-| **POSIX groups** | Shared groups and their members (add, remove, create), and user private groups | `group` |
+| **POSIX users** | Each account's login shell and home directory (edit) | `user set` |
+| **POSIX groups** | Shared groups and their members (add, remove, create, rename), and user private groups | `group` |
 | **Directory** | every POSIX account published, linked or not: the result | `map ls` |
 
 **Audit log**, at the top of `/admin`, shows the `audit` table, newest

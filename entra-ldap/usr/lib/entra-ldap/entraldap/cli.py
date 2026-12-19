@@ -331,12 +331,21 @@ def main(argv=None):
     sub.add_parser("retired", help="list retired uid/gid numbers (of deleted accounts)")
     ur = sub.add_parser("unretire", help="free a retired number so it can be imported or allocated again")
     ur.add_argument("--number", required=True, type=int, action="append", help="repeat for several")
-    gp = sub.add_parser("group", help="POSIX groups: list, create, add and remove members"
+    us = sub.add_parser("user", help="POSIX users: change a login shell or home directory"
+                        ).add_subparsers(dest="ucmd", required=True)
+    ue = us.add_parser("set", help="change an account's login shell or home directory (nothing else can change)")
+    ue.add_argument("--uid", required=True, help="username")
+    ue.add_argument("--shell", help="login shell ('': the default, posix.default_shell)")
+    ue.add_argument("--home", help="home directory ('': the default, posix.home_template); not moved on disk")
+    gp = sub.add_parser("group", help="POSIX groups: list, create, rename, add and remove members"
                         ).add_subparsers(dest="gcmd", required=True)
     gp.add_parser("ls", help="list groups with their members")
     gc = gp.add_parser("create", help="create a group with no members")
     gc.add_argument("--name", required=True)
     gc.add_argument("--gid", type=int, help="default: the next free number in posix.id_range")
+    gr = gp.add_parser("rename", help="give a group a new name; its gid and members stay")
+    gr.add_argument("--group", required=True, help="the group's name now")
+    gr.add_argument("--to", required=True, help="its new name")
     for verb, what in (("add", "add accounts to a group"), ("rm", "remove accounts from a group")):
         ga = gp.add_parser(verb, help=what)
         ga.add_argument("--group", required=True)
@@ -576,6 +585,19 @@ def main(argv=None):
             print(f"{n} (was {r['uid'] or 'unknown'}) is free again: whoever gets it next owns "
                   f"any file still carrying it")
 
+    elif args.cmd == "user":
+        changes = {f: getattr(args, f) for f in ("shell", "home") if getattr(args, f) is not None}
+        if not changes:
+            sys.exit("nothing to change: give --shell or --home")
+        try:
+            done = store.edit_account(args.uid, changes, source="cli")
+        except ValueError as err:
+            sys.exit(str(err))
+        if not done:
+            print(f"{args.uid}: nothing changed")
+        for f, (old, new) in done.items():
+            print(f"{args.uid}: {f}: {old or '(default)'} -> {new or '(default)'}")
+
     elif args.cmd == "group":
         try:
             if args.gcmd == "ls":
@@ -589,6 +611,9 @@ def main(argv=None):
             elif args.gcmd == "create":
                 gid = store.create_group(args.name, args.gid, tuple(px["id_range"]), px["reserved_ids"], source="cli")
                 print(f"created group {args.name} (gid {gid})")
+            elif args.gcmd == "rename":
+                gid = store.rename_group(args.group, args.to, source="cli")
+                print(f"renamed group {args.group} to {args.to} (gid {gid})")
             elif args.gcmd == "add":
                 added = store.group_add_members(args.group, args.uid, source="cli")
                 print(f"{args.group}: added {', '.join(added)}" if added else f"{args.group}: already members")

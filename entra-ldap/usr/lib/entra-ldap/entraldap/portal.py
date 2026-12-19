@@ -128,8 +128,17 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  #who-members:checked~table tr.guest-row,#who-guests:checked~table tr.member-row{display:none}
  label.jump{cursor:pointer}
  details.undo summary{cursor:pointer;color:var(--muted)}details.undo[open]{max-width:170px}
- details.edit-user[open]{max-width:none}form.edit-user label{display:block;margin:6px 0;color:var(--muted);font-size:12px}
- form.edit-user input{display:block;width:240px;margin-top:2px}
+ .modal-box form.edit-user{display:block;margin:0}
+ form.edit-user label{display:block;margin:10px 0;color:var(--muted);font-size:12px}
+ form.edit-user input{display:block;width:100%;margin-top:3px}
+ .modal{display:none;position:fixed;inset:0;z-index:10;align-items:center;justify-content:center}
+ .modal:target{display:flex}
+ .modal-backdrop{position:absolute;inset:0;background:rgba(0,0,0,.35);cursor:default}
+ .modal-box{position:relative;width:420px;max-width:92vw;background:#fff;border-radius:12px;padding:20px 24px;box-shadow:0 12px 40px rgba(0,0,0,.25);white-space:normal}
+ .modal-box h3{margin:0 0 2px;font-size:16px}
+ .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+ .btn-secondary{display:inline-block;padding:6px 12px;border:1px solid #d2d2d7;border-radius:6px;color:var(--fg);background:#fff;font-weight:600;text-decoration:none}
+ a.edit-open{color:var(--accent)}
  details.undo form{margin:8px 0 4px}details.undo p{margin:0;font-size:12px}
  button.danger{background:var(--bad)}
  details.undo form{flex-wrap:wrap}
@@ -308,16 +317,26 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
       <td>{{ a.home or a.home_default }}{% if not a.home %} <span class="muted small">default</span>{% endif %}</td>
       <td>{{ a.shell or shell_default }}{% if not a.shell %} <span class="muted small">default</span>{% endif %}
         {% if not a.active %}<br><span class="muted small">inactive: published as {{ inactive_shell }}</span>{% endif %}</td>
-      <td class="actions"><details class="undo edit-user"><summary>Edit…</summary>
-        <form method="post" action="{{ url_for('admin_user_edit') }}" class="edit-user">
-          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
-          <label>Home directory<input name="home" value="{{ a.home or '' }}" placeholder="{{ a.home_default }}" maxlength="255"></label>
-          <label>Login shell<input name="shell" value="{{ a.shell or '' }}" placeholder="{{ shell_default }}" list="shells" maxlength="255"></label>
-          <button type="submit">Save {{ a.uid }}</button>
-        </form>
-        <p class="muted">An empty home directory or login shell is the default. The home directory isn't moved on disk.</p>
-      </details></td></tr>
+      <td class="actions"><a href="#edit-{{ a.uid }}" class="edit-open">Edit…</a></td></tr>
   {% endfor %}</table>
+  {# The pop-out windows: no script (the page's CSP forbids it), so each opens as the
+     URL's #target; Cancel, or a click outside it, goes back to the table. #}
+  {% for a in accounts %}
+  <div class="modal" id="edit-{{ a.uid }}" role="dialog" aria-modal="true" aria-labelledby="edit-{{ a.uid }}-title">
+    <a href="#posix-users" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+    <div class="modal-box">
+      <h3 id="edit-{{ a.uid }}-title">Edit {{ a.uid }}</h3>
+      <p class="muted small">{{ a.display_name or '' }} · uid {{ a.uid_number }} · gid {{ a.gid_number or a.uid_number }}</p>
+      <form method="post" action="{{ url_for('admin_user_edit') }}" class="edit-user">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
+        <label>Home directory<input name="home" value="{{ a.home or '' }}" placeholder="{{ a.home_default }}" maxlength="255"></label>
+        <label>Login shell<input name="shell" value="{{ a.shell or '' }}" placeholder="{{ shell_default }}" list="shells" maxlength="255"></label>
+        <p class="muted small">Empty means the default. The home directory isn't moved on disk.</p>
+        <div class="modal-actions"><a href="#posix-users" class="btn-secondary">Cancel</a><button type="submit">Save</button></div>
+      </form>
+    </div>
+  </div>
+  {% endfor %}
   <datalist id="shells">{% for sh in shells %}<option value="{{ sh }}">{% endfor %}</datalist>
   {% else %}<p class="muted">No accounts yet.</p>{% endif %}
 </section>
@@ -417,6 +436,9 @@ AUDIT_EVENTS = {
     "posix_passwords_locked": "all POSIX passwords locked", "posix_passwords_unlocked": "all POSIX passwords unlocked",
     "group_created": "group created", "group_renamed": "group renamed", "account_edited": "account edited", "group_members_added": "added to group",
     "group_members_removed": "removed from group",
+    "entra_sync": "Entra sync: changes", "entra_changed": "changed in Entra",
+    "entra_sync_failed": "Entra sync failing", "entra_sync_stale": "Entra sync stale: accounts inactive",
+    "entra_sync_recovered": "Entra sync working again",
 }
 
 
@@ -480,6 +502,8 @@ def audit_by(row):
         return "entra-ldap command", rest or None
     if kind in ("import", "shadow", "smbpasswd"):
         return "import", rest or None
+    if kind == "sync":
+        return "Entra sync", None
     return src, None
 
 

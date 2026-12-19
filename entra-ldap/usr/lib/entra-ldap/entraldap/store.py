@@ -444,6 +444,9 @@ class Store:
         tid = norm_guid(tid)
         now = time.time()
         with self._conn() as c:
+            old = {r["oid"]: dict(r) for r in c.execute("SELECT * FROM entra_users WHERE tid=?", (tid,))}
+            state = c.execute("SELECT last_success, last_error FROM sync_state WHERE tid=?", (tid,)).fetchone()
+            self._audit_sync(c, tid, old, users, state)
             c.execute("DELETE FROM entra_users WHERE tid=?", (tid,))
             c.executemany(
                 """INSERT INTO entra_users (tid, oid, upn, display_name, given_name, surname, mail,
@@ -467,9 +470,87 @@ class Store:
                       (tid, now, now, len(users)))
             self._bump(c)
 
+    # What an Entra sync changed, compared field by field: Graph name -> (column, label).
+    SYNC_FIELDS = (("displayName", "display_name", "display name"), ("userPrincipalName", "upn", "upn"),
+                   ("givenName", "given_name", "given name"), ("surname", "surname", "surname"),
+                   ("mail", "mail", "mail"), ("userType", "user_type", "user type"))
+
+    def _audit_sync(self, c, tid, old, users, state):
+        """Audit one sync: an entra_sync entry summing up what changed in the tenant,
+        and an entra_changed entry for each account it changes. Nothing when nothing
+        changed, so the regular sync doesn't fill the log."""
+        src = "sync:entra"
+        if state and state["last_error"]:
+            self._audit(c, tid, None, None, "entra_sync_recovered", src,
+                        f"syncing again; the last error was: {state['last_error']}")
+        new = {norm_guid(u["id"]): u for u in users}
+        if not old:  # the tenant's first sync: everyone is new, nothing to compare
+            if state is None or state["last_success"] is None:
+                self._audit(c, tid, None, None, "entra_sync", src, f"first sync: {len(new)} users")
+            return
+        linked = {r["oid"]: r["uid"] for r in c.execute(
+            "SELECT oid, uid FROM accounts WHERE tid=? AND oid IS NOT NULL", (tid,))}
+        joined = [o for o in new if o not in old]
+        left = [o for o in old if o not in new]
+        changed, per_account = [], {}
+        for oid in new.keys() & old.keys():
+            n, o = new[oid], old[oid]
+            what = [label for graph, col, label in self.SYNC_FIELDS if (o[col] or None) != (n.get(graph) or None)]
+            diffs = [f"{label}: {o[col]!r} -> {n.get(graph)!r}" for graph, col, label in self.SYNC_FIELDS
+                     if label in what]
+            enabled = 1 if n.get("accountEnabled", True) else 0
+            if enabled != o["enabled"]:
+                what.insert(0, "enabled in Entra" if enabled else "disabled in Entra")
+                diffs.insert(0, what[0])
+            if diffs:
+                changed.append(oid)
+                if oid in linked:
+                    per_account[oid] = (", ".join(what), "; ".join(diffs))
+        for oid in left:
+            if oid in linked:
+                per_account[oid] = ("left Entra", f"left Entra (was {old[oid]['upn']})")
+        for oid in joined:
+            if oid in linked:
+                per_account[oid] = ("back in Entra", f"back in Entra as {new[oid].get('userPrincipalName')}")
+        if not (joined or left or changed):
+            return
+        for oid, (_, detail) in per_account.items():
+            self._audit(c, tid, oid, linked[oid], "entra_changed", src, detail)
+        parts = [f"{len(new)} users"]
+        parts += [f"{len(joined)} new in Entra"] if joined else []
+        parts += [f"{len(left)} gone from Entra"] if left else []
+        parts += [f"{len(changed)} changed"] if changed else []
+        if per_account:
+            parts.append("accounts affected: " + ", ".join(
+                f"{linked[o]} ({short})" for o, (short, _) in sorted(per_account.items(), key=lambda kv: linked[kv[0]])))
+        else:
+            parts.append("no account affected")
+        self._audit(c, tid, None, None, "entra_sync", src, "; ".join(parts))
+
+    def note_sync_stale(self, tid, max_staleness):
+        """Audit once when a tenant's last good sync gets too old (its accounts go
+        inactive), and again when it syncs (entra_sync_recovered)."""
+        tid = norm_guid(tid)
+        with self._conn() as c:
+            st = c.execute("SELECT last_success, last_error FROM sync_state WHERE tid=?", (tid,)).fetchone()
+            if not st or st["last_success"] is None or time.time() - st["last_success"] <= max_staleness:
+                return
+            key = f"sync_stale:{tid}"
+            if c.execute("SELECT 1 FROM meta WHERE key=? AND value=?", (key, str(st["last_success"]))).fetchone():
+                return  # already said so
+            c.execute("INSERT INTO meta VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      (key, str(st["last_success"])))
+            n = c.execute("SELECT count(*) FROM accounts WHERE tid=?", (tid,)).fetchone()[0]
+            self._audit(c, tid, None, None, "entra_sync_stale", "sync:entra",
+                        f"no good sync since {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st['last_success']))}: "
+                        f"its accounts ({n}) are inactive until it syncs; last error: {st['last_error']}")
+
     def record_sync_failure(self, tid, error):
         tid = norm_guid(tid)
         with self._conn() as c:
+            st = c.execute("SELECT last_error FROM sync_state WHERE tid=?", (tid,)).fetchone()
+            if not st or not st["last_error"]:  # the first failure, not every retry
+                self._audit(c, tid, None, None, "entra_sync_failed", "sync:entra", str(error)[:500])
             c.execute("""INSERT INTO sync_state VALUES (?,NULL,?,?,NULL)
                          ON CONFLICT(tid) DO UPDATE SET last_attempt=excluded.last_attempt,
                            last_error=excluded.last_error""",

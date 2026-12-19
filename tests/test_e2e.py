@@ -860,6 +860,34 @@ def test_end_to_end():
         c = reader()
         c.search(f"ou=groups,{base}", "(cn=alice)", attributes=["gidNumber"])
         assert int(c.entries[0].gidNumber.value) == 1001, "private group stays too"
+        # ... and the audit log says why: the sync's summary, and an entry on alice's own history.
+        mine = admin.get("/admin/audit?uid=alice&event=entra_changed").data.decode()
+        assert "changed in Entra" in mine and "left Entra (was alice@contoso.com)" in mine and "Entra sync" in mine, mine[-600:]
+        summary = admin.get("/admin/audit?event=entra_sync").data.decode()
+        assert "1 gone from Entra" in summary and "accounts affected: alice (left Entra)" in summary, summary[-600:]
+        n_sync = summary.count("Entra sync: changes")
+        time.sleep(5)  # more syncs, nothing changed in Entra: no more entries
+        assert admin.get("/admin/audit?event=entra_sync").data.decode().count("Entra sync: changes") == n_sync
+        # Entra renames and disables mary: one entry for her, with old and new values.
+        mary = next(u for u in ENTRA["users"] if u["id"] == MARY)
+        mary_was = dict(mary)
+        mary.update(displayName="Mary Lee-Smith", accountEnabled=False)
+        wait_for(lambda: "Mary Lee-Smith" in admin.get("/admin/audit?event=entra_changed").data.decode())
+        ch = admin.get("/admin/audit?event=entra_changed").data.decode()
+        assert "disabled in Entra; display name: &#39;Mary Lee&#39; -&gt; &#39;Mary Lee-Smith&#39;" in ch, ch[-800:]
+        mary.clear(); mary.update(mary_was)
+        wait_for(lambda: "enabled in Entra" in admin.get("/admin/audit?event=entra_changed").data.decode())
+        # Failing, stale and recovering, once each however many syncs fail (the store directly).
+        st = Store(os.path.join(tmp, "sync-audit.db"))
+        T0, U0 = "11111111-1111-1111-1111-111111111111", {"id": ALICE, "displayName": "A", "accountEnabled": True}
+        st.replace_entra_snapshot(T0, [U0])
+        st.allocate(T0, ALICE, uid="alice")
+        for _ in range(3):
+            st.record_sync_failure(T0, "HTTP 503")
+            st.note_sync_stale(T0, 0)
+        st.replace_entra_snapshot(T0, [U0])
+        ev = [r["event"] for r in reversed(st.audit_log(50)) if r["event"].startswith("entra_sync")]
+        assert ev == ["entra_sync", "entra_sync_failed", "entra_sync_stale", "entra_sync_recovered"], ev
 
         # --- /etc/shadow: imported crypt hashes carry Unix passwords across from NIS ---
         from entraldap import unixcrypt
@@ -1150,8 +1178,13 @@ carol:garbage$$:19000::::::
         assert labels.index("users") == labels.index("groups") - 1, ("just before POSIX groups", labels)
         users_tab = page.split('id="panel-users"')[1].split("</section>")[0]
         js_row = users_tab.split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
-        assert 'name="shell" value="/bin/zsh"' in js_row and 'name="home" value="/home/jsmith"' in js_row, "as imported"
-        assert 'list="shells"' in js_row
+        assert '<a href="#edit-jsmith" class="edit-open">Edit…</a>' in js_row, "opens the pop-out window"
+        js_modal = users_tab.split('<div class="modal" id="edit-jsmith"')[1].split('<div class="modal" ')[0]
+        assert 'role="dialog"' in js_modal and ">Edit jsmith</h3>" in js_modal
+        assert 'name="shell" value="/bin/zsh"' in js_modal and 'name="home" value="/home/jsmith"' in js_modal, "as imported"
+        assert 'list="shells"' in js_modal and '<button type="submit">Save</button>' in js_modal
+        assert '<a href="#posix-users" class="btn-secondary">Cancel</a>' in js_modal, "Cancel closes it"
+        assert ".modal:target{display:flex}" in page and "<script" not in page, "CSS only: the CSP forbids scripts"
         for field in ("name", "room", "work_phone", "home_phone", "uid_number", "gid_number", "gecos"):
             assert f'name="{field}"' not in users_tab, f"{field} isn't editable"
         r = admin.post("/admin/user/edit", data={"csrf": "nope", "uid": "jsmith", "shell": "/bin/sh"})

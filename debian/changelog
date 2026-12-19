@@ -1,3 +1,15 @@
+entra-ldap (1.11.4) unstable; urgency=medium
+
+  * POSIX users tab: Edit... opens a pop-out window with Save and Cancel
+    (CSS only: the admin pages run no script).
+  * The audit log records Entra syncs that change something: a summary of
+    the sync, and an entry for each account it changes (renamed, disabled
+    or enabled, left or back in Entra) with old and new values. Also a
+    failing sync, a tenant going stale (its accounts inactive) and its
+    recovery, each once.
+
+ -- David Cureton <david.cureton@dcureton.com>  Sat, 19 Dec 2026 12:19:05 +1100
+
 entra-ldap (1.11.3) unstable; urgency=medium
 
   * Rename a POSIX group: entra-ldap group rename --group OLD --to NEW, or

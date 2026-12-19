@@ -252,6 +252,7 @@ class Gateway:
             except Exception as e:  # keep last good snapshot; staleness check handles expiry
                 self.store.record_sync_failure(tid, e)
                 log.error("tenant %s: sync failed: %s", tid, e)
+                self.store.note_sync_stale(tid, self.cfg["sync"]["max_staleness_seconds"])
 
     def republish(self):
         s = self.cfg["sync"]

@@ -205,7 +205,8 @@ removed with `map rm`).
 
 The **POSIX users** tab of `/admin` lists every account with its name, home
 directory and login shell. **Edit…** on a row changes the **login shell**
-(`/etc/shells` is offered as you type) and the **home directory**. Empty
+(`/etc/shells` is offered as you type) and the **home directory**, in a
+pop-out window with **Save** and **Cancel**. Empty
 means the default (`posix.default_shell`, `posix.home_template`). The home
 directory isn't moved or created on disk, and an inactive account is still
 published with `posix.inactive_shell`.
@@ -339,8 +340,22 @@ The `/admin` page has four tabs:
 
 **Audit log**, at the top of `/admin`, shows the `audit` table, newest
 first, 100 at a time: what happened, to which account, and who did it (an
-admin by name, the user from their address, the `entra-ldap` command, or an
-import and its file). Filter it by account or by event.
+admin by name, the user from their address, the `entra-ldap` command, an
+import and its file, or **Entra sync**). Filter it by account or by event.
+
+The Entra sync writes to it only when something changed, so the regular
+sync doesn't fill it:
+
+| Event | When | Detail |
+|---|---|---|
+| Entra sync: changes | a sync found users new in Entra, gone from it, or changed | counts, and each account affected, e.g. `42 users; 1 new in Entra; 2 changed; accounts affected: jsmith (disabled in Entra, display name)` |
+| changed in Entra | per account, the same sync: on the account's own history | old and new values: `disabled in Entra; display name: 'Jon Smith' -> 'John Smith'`, `left Entra (was …)`, `back in Entra as …` |
+| Entra sync failing | the first failed sync, not every retry | the error |
+| Entra sync stale: accounts inactive | no good sync for `sync.max_staleness_seconds`: the tenant's accounts go inactive | the last good sync, the number of accounts, the last error |
+| Entra sync working again | the first good sync after a failure | the last error |
+
+The fields compared are the display name, UPN, given name, surname, mail,
+user type (member or guest) and whether the account is enabled.
 
 To link an imported account, type in its **Link to** box: it suggests Entra
 users with no POSIX account, by name or UPN, as you type.

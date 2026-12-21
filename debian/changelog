@@ -1,3 +1,13 @@
+entra-ldap (1.12.0) unstable; urgency=medium
+
+  * shadow.publish_ldap (off by default): the crypt hashes in LDAP, as
+    shadowAccount entries with userPassword {CRYPT}, for bind accounts with
+    the new role "shadow" only, so clients that check passwords themselves
+    can move off NIS before the hashes go. The same fields as
+    export-nis --shadow; no other role sees them.
+
+ -- David Cureton <david.cureton@dcureton.com>  Tue, 22 Dec 2026 09:56:45 +1100
+
 entra-ldap (1.11.4) unstable; urgency=medium
 
   * POSIX users tab: Edit... opens a pop-out window with Save and Cancel

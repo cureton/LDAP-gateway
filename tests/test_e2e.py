@@ -345,7 +345,9 @@ def test_end_to_end():
         "posix": {"reserved_ids": [1002]},
         "access": {"allow_anonymous": False, "bind_accounts": [
             {"dn": "cn=sssd,dc=contoso,dc=com", "password_hash": hash_password("s3cret"), "role": "reader"},
-            {"dn": "cn=samba,dc=contoso,dc=com", "password_hash": hash_password(smb_admin_pw), "role": "samba"}]},
+            {"dn": "cn=samba,dc=contoso,dc=com", "password_hash": hash_password(smb_admin_pw), "role": "samba"},
+            {"dn": "cn=shadow,dc=contoso,dc=com", "password_hash": hash_password("Shadow-Svc-9"), "role": "shadow"}]},
+        "shadow": {"publish_ldap": True},
         "portal": {"public_url": "https://password.contoso.com"},
         "tenants": [{"tenant_id": TID, "client_id": "x", "client_secret": "y",
                      "authority": gurl, "graph_url": gurl}],
@@ -361,7 +363,7 @@ def test_end_to_end():
         f.write("posix:\n  default_shell: /bin/zsh\n  uid_range: [1, 2]\n")
     shown = cli("config")
     assert "base_dn: dc=contoso,dc=com" in shown and "default_shell: /bin/zsh" in shown, shown
-    assert "pbkdf2_sha256" not in shown and shown.count("password_hash: (hidden)") == 2
+    assert "pbkdf2_sha256" not in shown and shown.count("password_hash: (hidden)") == 3
     assert "client_secret: (set)" in shown and "client_secret: y" not in shown
     assert "# not used by entra-ldap: posix.uid_range" in shown
     assert "pbkdf2_sha256$" in cli("config", "--show-hashes")
@@ -950,6 +952,57 @@ carol:garbage$$:19000::::::
         shadow = {line.split(":")[0]: line.split(":") for line in open(sh_file).read().splitlines()}
         assert unixcrypt.verify(JS_UNIX, shadow["jsmith"][1]) and shadow["jsmith"][2] == "19500"
         assert shadow["jsmith"][1].startswith("$y$") and len(shadow["jsmith"]) == 9
+
+        # --- shadow.publish_ldap: the same hashes in LDAP, for role "shadow" only ---
+        SHADOW_LDAP = ("userPassword", "shadowLastChange", "shadowMin", "shadowMax", "shadowWarning",
+                       "shadowInactive", "shadowExpire", "shadowFlag")
+
+        def ldap_shadow(conn):
+            """{uid: [hash, lastchg, min, max, warn, inactive, expire, flag]} as a shadow line has them."""
+            conn.search(f"ou=people,{base}", "(objectClass=posixAccount)",
+                        attributes=["uid", "objectClass", *SHADOW_LDAP])
+            out = {}
+            for e in conn.response:
+                if e.get("type") != "searchResEntry":
+                    continue
+                a = e["raw_attributes"]
+                if b"shadowAccount" not in a.get("objectClass", []):
+                    continue
+                v = [a[k][0].decode() if a.get(k) else "" for k in SHADOW_LDAP]
+                assert v[0].startswith("{CRYPT}"), v[0]
+                out[a["uid"][0].decode()] = [v[0][7:], *v[1:]]
+            return out
+
+        def shadow_conn():
+            return Connection(srv, f"cn=shadow,{base}", "Shadow-Svc-9", auto_bind=True)
+
+        want = {u: f[1:] for u, f in shadow.items()}
+        assert wait_for(lambda: ldap_shadow(shadow_conn()) == want), ("LDAP and export-nis --shadow agree",
+                                                                      ldap_shadow(shadow_conn()))
+        published = ldap_shadow(shadow_conn())
+        assert unixcrypt.verify(JS_UNIX, published["jsmith"][0]) and published["olduser"][0] == "!"
+        assert published["mlee"][0] == "*" and published["alice"][0] == "!"
+        sc = shadow_conn()
+        sc.search(f"uid=jsmith,ou=people,{base}", "(objectClass=*)", attributes=["sambaNTPassword", "uidNumber"])
+        assert not sc.response[0]["raw_attributes"].get("sambaNTPassword") and sc.response[0]["raw_attributes"]["uidNumber"], "role shadow: crypt hashes, never Samba's"
+        assert not sc.modify(f"uid=jsmith,ou=people,{base}", {"sambaBadPasswordCount": [("MODIFY_REPLACE", ["1"])]})
+        assert not sc.compare(f"uid=jsmith,ou=people,{base}", "userPassword", "{CRYPT}" + published["jsmith"][0])
+        # Nobody else sees them: readers, users, Samba, nor by searching on them.
+        users_conn = Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX, auto_bind=True)
+        samba_conn = Connection(srv, f"cn=samba,{base}", smb_admin_pw, auto_bind=True)
+        for who, conn in (("reader", reader()), ("user", users_conn), ("samba", samba_conn)):
+            assert ldap_shadow(conn) == {}, f"{who} sees no crypt hashes"
+            for flt in ("(userPassword=*)", "(objectClass=shadowAccount)", "(shadowLastChange=*)"):
+                conn.search(f"ou=people,{base}", flt, attributes=["uid"])
+                assert not [r for r in conn.response if r.get("type") == "searchResEntry"], (who, flt)
+        # Off unless both settings say so.
+        from entraldap.server import Gateway
+        for sh in ({"enabled": True, "publish_ldap": False}, {"enabled": False, "publish_ldap": True}):
+            c2 = config_mod.load(cfg_path)
+            c2["shadow"].update(sh)
+            gw2 = Gateway(c2, Store(c2["db_path"]), config_mod.vault(c2))
+            gw2.republish()
+            assert not gw2.publish_shadow and gw2.shadow_tree is gw2.tree, sh
         original = {line.split(":")[0]: line for line in open(shadow_src).read().splitlines()}
         exported = {line.split(":")[0]: line for line in open(sh_file).read().splitlines()}
         assert exported["jsmith"] == original["jsmith"], "an unchanged account comes back as imported"
@@ -971,6 +1024,7 @@ carol:garbage$$:19000::::::
         assert not unixcrypt.verify(DAVE_UNIX, dave_hash)
         assert wait_for(lambda: Connection(srv, f"uid=dave,ou=people,{base}", DAVE_NEW).bind())
         assert not Connection(srv, f"uid=dave,ou=people,{base}", DAVE_UNIX).bind()
+        assert wait_for(lambda: ldap_shadow(shadow_conn())["dave"][0] == dave_hash), "LDAP follows a new password"
         assert "SKIP  dave: already has a newer password set via portal" in cli("import-shadow", "--file", shadow_src)
         # Locked: "!" in NIS too.
         cli("lock", "--uid", "dave")
@@ -982,6 +1036,7 @@ carol:garbage$$:19000::::::
         assert "deleted 3 crypt hashes" in cli("purge-shadow", "--yes")
         run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
         assert "jsmith:*:" in open(sh_file).read() and "$" not in open(sh_file).read()
+        assert wait_for(lambda: ldap_shadow(shadow_conn())["jsmith"][0] == "*"), "purged in LDAP too"
         assert wait_for(lambda: not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind()), "nothing learned"
 
         # --- export-nis: passwd and group files, line for line what LDAP publishes ---

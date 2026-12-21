@@ -59,6 +59,7 @@ shadow:
   enabled: true                  # false at the end of the move; then purge-shadow --yes
   hash_method: sha512            # new hashes: sha512 ($6$, any Linux) or yescrypt ($y$)
   all_users: false               # true: new hashes for accounts that never had one too
+  publish_ldap: false            # true: also in LDAP, for role shadow only, so NIS can go first
 
 access:
   allow_anonymous: false
@@ -70,6 +71,9 @@ access:
     - dn: cn=samba,dc=contoso,dc=com
       role: samba                # sees sambaNTPassword; may update lockout counters
       password_hash: "pbkdf2_sha256$600000$...$..."
+    # - dn: cn=shadow,dc=contoso,dc=com
+    #   role: shadow             # reader's view + crypt hashes (shadow.publish_ldap): no NIS
+    #   password_hash: "pbkdf2_sha256$600000$...$..."
 
 portal:
   # Apache runs the portal through mod_wsgi; its mod_auth_openidc signs users

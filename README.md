@@ -61,12 +61,26 @@ accepts only the writes Samba needs.
 
 ## Getting started
 
-On Debian (trixie or later), download both packages from the
-[releases](https://github.com/cureton/LDAP-gateway/releases) and install them:
+On Debian (trixie or later), install from the apt repository, which holds
+the last three [releases](https://github.com/cureton/LDAP-gateway/releases).
+It isn't signed yet, so apt takes it only with `Trusted: yes`, which
+installs whatever the server sends:
 
 ```
-apt install ./entra-ldap_*_all.deb ./entra-ldap-web_*_all.deb
+sudo tee /etc/apt/sources.list.d/entra-ldap.sources <<'END'
+Types: deb
+URIs: https://cureton.github.io/LDAP-gateway
+Suites: stable
+Components: main
+Trusted: yes
+END
+sudo apt update
+sudo apt install entra-ldap entra-ldap-web
 ```
+
+`apt upgrade` then picks up each new release. Or download the packages
+from a release and install them: `apt install ./entra-ldap_*_all.deb
+./entra-ldap-web_*_all.deb`.
 
 To build them yourself from this repository, which is a Debian source
 package: `apt build-dep ./ && dpkg-buildpackage -us -uc -b`

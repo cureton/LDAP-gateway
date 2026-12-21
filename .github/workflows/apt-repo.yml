@@ -1,0 +1,63 @@
+# Publishes the apt repository on GitHub Pages, built by .github/apt-repo.sh
+# from the last 3 published releases: after a v* tag's "Debian packages" run
+# has released, and when started by hand.
+#
+# It runs as main (workflow_run always does), which the github-pages
+# environment lets deploy; the tag's own run couldn't without a rule for
+# tags. Pages must be set to deploy from GitHub Actions (Settings, Pages,
+# Source). The repository isn't signed.
+name: apt repository
+
+on:
+  workflow_run:
+    workflows: ["Debian packages"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # For a tag push, head_branch is the tag's name.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install apt-ftparchive
+        run: command -v apt-ftparchive || { sudo apt-get update && sudo apt-get install -y apt-utils; }
+
+      - name: Build the repository
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          bash .github/apt-repo.sh
+          { echo '```'; cat site/versions.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5

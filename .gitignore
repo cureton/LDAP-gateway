@@ -33,3 +33,7 @@ debian/*.debhelper.log
 debian/entra-ldap/
 debian/entra-ldap-web/
 debian/entra-ldap-nis-sync/
+
+# The apt repository, built locally by .github/apt-repo.sh
+/site/
+/cache/

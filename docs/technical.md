@@ -501,6 +501,25 @@ for the new version (`dch -v 1.6.1`), commit it, and push the tag `v1.6.1`:
 CI refuses a tag that doesn't match the changelog. Builds of other commits
 get a snapshot version such as `1.6.1~git20261217.94a250f`.
 
+**The apt repository.** Once a tag's build has made its release, the
+workflow "apt repository" (`.github/workflows/apt-repo.yml`) runs
+`.github/apt-repo.sh` and deploys the result to GitHub Pages, at
+<https://cureton.github.io/LDAP-gateway>. It can also be run by hand from
+the Actions tab, such as after deleting a release. The script:
+
+1. takes the last 3 published releases (not drafts or pre-releases);
+2. downloads their `.deb` files and checks each against the SHA-256 that
+   GitHub's API gives for it, and its version against the tag;
+3. builds the `stable` suite, `main` component, with `apt-ftparchive`, the
+   `all` packages listed for amd64, arm64, armhf and i386, and a page with
+   the `.sources` file.
+
+It isn't signed, so a `.sources` file needs `Trusted: yes` (see the
+README). Pages must be set to deploy from GitHub Actions (repository
+Settings, Pages, Source). To build it locally: `bash .github/apt-repo.sh`,
+which writes `site/`; it needs `curl`, `python3`, `dpkg-deb`, `sha256sum`
+and `apt-ftparchive` (`apt install apt-utils`).
+
 After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
 
 ## Exporting as LDIF

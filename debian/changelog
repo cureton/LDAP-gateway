@@ -4,6 +4,13 @@ entra-ldap (1.12.2) unstable; urgency=medium
     retired, also leaves every shared POSIX group it was in, so a later
     account of the same name doesn't inherit its access. Each group is
     audited on the account.
+  * Password page: clearer cues for password managers: no autocomplete=off
+    on the form, a visible read-only username, maxlength and passwordrules
+    from password_policy (so a generated password meets it), and
+    /.well-known/change-password redirecting to the page.
+  * Admin, audit and bind log pages: their fields are marked for password
+    managers to ignore (1Password, LastPass, Bitwarden, Dashlane), so they
+    stop offering logins in username and filter boxes.
 
  -- David Cureton <david.cureton@dcureton.com>  Wed, 23 Dec 2026 06:23:52 +1100
 

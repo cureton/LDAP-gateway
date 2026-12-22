@@ -180,6 +180,16 @@ def portal_set_password(cfg_path, oid, password):
     if "Set your password" not in page or "name=\"password\"" not in page:
         return page
     csrf = csrf_of(page)
+    # Cues for password managers: generate a new password, to the policy, for this username.
+    form = page.split('action="/password"')[1].split("</form>")[0]
+    assert 'autocomplete="off"' not in page.split('action="/password"')[0][-200:] + form, "nothing turns them off"
+    assert form.count('autocomplete="new-password"') == 2 and 'maxlength="128"' in form
+    assert form.count('passwordrules="minlength: 12; maxlength: 128; required: lower; required: upper; '
+                      'required: digit; allowed: lower, upper, digit, special;"') == 2, form
+    user_field = re.search(r'<input id="username"[^>]*>', form).group(0)
+    assert 'autocomplete="username"' in user_field and "readonly" in user_field and " hidden" not in user_field
+    r = c.get("/.well-known/change-password")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/"), r.headers.get("Location")
     assert "at least" in c.post("/password", data={"csrf": csrf, "password": "short", "confirm": "short"}).data.decode()
     assert "match" in c.post("/password", data={"csrf": csrf, "password": password, "confirm": password + "x"}).data.decode()
     assert c.post("/password", data={"csrf": "nope", "password": password, "confirm": password}).status_code == 400
@@ -1193,6 +1203,15 @@ carol:garbage$$:19000::::::
         cli("group", "rm", "--group", "web-team", "--uid", "alice")
         renamed = admin.get("/admin/audit?event=group_renamed").data.decode()
         assert "group renamed" in renamed and "web-team -&gt; webdev" in renamed and "webdev -&gt; web-team" in renamed
+
+        # --- Password managers leave the admin pages' fields alone ---
+        for path in ("/admin", "/admin/audit", "/admin/binds"):
+            html = admin.get(path).data.decode()
+            fields = [t for t in re.findall(r"<input\b[^>]*>", html)
+                      if not re.search(r'type="(hidden|radio|checkbox|submit)"', t)]
+            assert fields and all('data-1p-ignore' in t and 'data-lpignore="true"' in t and "data-bwignore" in t
+                                  and 'data-form-type="other"' in t and t.count("autocomplete=") == 1
+                                  and 'autocomplete="off"' in t for t in fields), (path, fields)
 
         # --- POSIX users tab and `entra-ldap user set`: login shell and home directory only ---
         page = admin.get("/admin?tab=users").data.decode()

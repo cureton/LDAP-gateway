@@ -8,6 +8,7 @@ currently publishable (exists in Entra, enabled, fresh sync).
 import ipaddress
 import logging
 import os
+import re
 import secrets
 import time
 import urllib.parse
@@ -35,6 +36,7 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  label{display:block;font-weight:600;font-size:14px;margin:16px 0 6px}
  input{width:100%;padding:10px 12px;font:inherit;border:1px solid var(--line);border-radius:8px}
  input:focus{outline:2px solid var(--accent);outline-offset:1px}
+ input.plain{border:0;padding:0 0 4px;background:none;font-weight:600}input.plain:focus{outline:0}
  button,.btn{display:inline-block;margin-top:20px;padding:10px 18px;font:inherit;font-weight:600;color:#fff;background:var(--accent);border:0;border-radius:8px;cursor:pointer;text-decoration:none}
  .msg{padding:12px 14px;border-radius:8px;margin:0 0 16px;font-size:14px}.err{background:#fce8e6;color:var(--bad)}.okm{background:#e6f4ea;color:var(--ok)}
  ul.req{font-size:13px;color:var(--muted);padding-left:18px;margin:8px 0 0}
@@ -53,17 +55,21 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   {% if errors %}<div class="msg err">Password {{ errors|join('; ') }}.</div>{% endif %}
   {% if done %}<div class="msg okm">Password updated. It works for file shares and Linux logins within a few seconds.</div>{% endif %}
   {% if acct %}
-    <dl><dt>Username</dt><dd>{{ acct.uid }}</dd>
-        <dt>Last changed</dt><dd>{{ acct.last_set }}</dd>
+    <dl><dt>Last changed</dt><dd>{{ acct.last_set }}</dd>
         {% if acct.locked %}<dt>Status</dt><dd>Locked after failed logins. Setting a new password unlocks it.</dd>{% endif %}
         {% if acct.posix_locked %}<dt>Linux</dt><dd>Password logins to Linux are turned off for your account: this password is for file shares.</dd>{% endif %}</dl>
-    <form method="post" action="{{ url_for('change') }}" autocomplete="off">
+    {# Cues for password managers: a visible username for the saved entry, "new-password"
+       to offer a generated one, and passwordrules (Safari, 1Password) so it meets the policy. #}
+    <form method="post" action="{{ url_for('change') }}">
       <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input type="text" name="username" value="{{ acct.uid }}" autocomplete="username" hidden>
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" value="{{ acct.uid }}" autocomplete="username" readonly class="plain">
       <label for="pw">New password</label>
-      <input id="pw" name="password" type="password" autocomplete="new-password" required minlength="{{ policy.min_length }}">
+      <input id="pw" name="password" type="password" autocomplete="new-password" required
+             minlength="{{ policy.min_length }}" maxlength="{{ policy.max_length }}" passwordrules="{{ password_rules }}">
       <label for="pw2">Confirm new password</label>
-      <input id="pw2" name="confirm" type="password" autocomplete="new-password" required>
+      <input id="pw2" name="confirm" type="password" autocomplete="new-password" required
+             minlength="{{ policy.min_length }}" maxlength="{{ policy.max_length }}" passwordrules="{{ password_rules }}">
       <ul class="req"><li>At least {{ policy.min_length }} characters</li>
         <li>{{ policy.min_character_classes }} of: lowercase, uppercase, digits, symbols</li>
         <li>Not containing your username or name</li></ul>
@@ -471,6 +477,36 @@ BIND_LOG_PAGE = AUDIT_PAGE[:AUDIT_PAGE.index("<body>")].replace("<title>Audit lo
 </main></body></html>"""
 
 
+# The admin pages' fields are usernames, group names, paths and filters, not a
+# login: tell password managers to leave them alone (autocomplete="off" alone is
+# ignored by most). 1Password, LastPass, Bitwarden and Dashlane each have their own
+# attribute. Hidden fields, radios and checkboxes aren't touched.
+NO_AUTOFILL = ' autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore data-form-type="other"'
+
+
+def _no_autofill(html):
+    def mark(m):
+        tag = m.group(0)
+        if re.search(r'type="(hidden|radio|checkbox|submit)"', tag):
+            return tag
+        return "<input" + NO_AUTOFILL + re.sub(r' autocomplete="off"', "", tag[len("<input"):])
+    return re.sub(r"<input\b[^>]*>", mark, html)
+
+
+ADMIN_PAGE, AUDIT_PAGE, BIND_LOG_PAGE = (_no_autofill(t) for t in (ADMIN_PAGE, AUDIT_PAGE, BIND_LOG_PAGE))
+
+
+def password_rules(policy):
+    """password_policy as a passwordrules attribute, for password managers that
+    generate to it. "n of 4 character classes" can't be said there, so it asks for
+    the first n, which always meets the policy."""
+    classes = ["lower", "upper", "digit", "special"][:max(0, min(4, policy["min_character_classes"]))]
+    rules = [f"minlength: {policy['min_length']}", f"maxlength: {policy['max_length']}"]
+    rules += [f"required: {c}" for c in classes]
+    rules.append("allowed: lower, upper, digit, special")
+    return "; ".join(rules) + ";"
+
+
 def login_shells():
     """The shells in /etc/shells, offered on the POSIX users tab."""
     try:
@@ -594,7 +630,13 @@ def create_app(cfg, store=None, vlt=None):
             session["csrf"] = secrets.token_urlsafe(32)
         return render_template_string(PAGE, user=g.user, acct=acct,
                                       error=kw.pop("error", None) or g.claims_error or err,
-                                      csrf=session["csrf"], policy=cfg["password_policy"], **kw)
+                                      csrf=session["csrf"], policy=cfg["password_policy"],
+                                      password_rules=password_rules(cfg["password_policy"]), **kw)
+
+    @app.get("/.well-known/change-password")
+    def well_known_change_password():
+        # The standard address password managers send people to, to change a password.
+        return redirect(url_for("index"))
 
     @app.get("/")
     def index():

@@ -13,8 +13,16 @@ bind_log:                        # every bind as an account (Linux logins), good
 
 sync:
   interval_seconds: 300          # how often to pull users from Entra
-  max_staleness_seconds: 3600    # fail-closed: tenant publishes nothing if last good sync is older
-  require_account_enabled: true  # disabled Entra accounts are unpublished
+  require_account_enabled: true  # an account disabled in Entra is inactive
+
+# Disconnected operation: when Entra can't be reached, how long each tenant's
+# accounts stay as they were at the last good sync, counted from when a sync
+# is overdue. Then they go inactive (still published, so numbers resolve, but
+# no login, LDAP bind or Samba) until a sync succeeds. A duration such as 30m,
+# 12h or 3d; 0 for as soon as a sync is overdue; unlimited to never expire.
+# `entra-ldap status` shows when each tenant's accounts would go inactive.
+disconnected:
+  max_duration: 24h
 
 posix:
   id_range: [1001, 59999]        # new users get the lowest number free as BOTH uid and gid

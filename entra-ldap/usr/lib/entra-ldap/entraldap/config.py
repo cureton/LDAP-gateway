@@ -1,5 +1,7 @@
 import glob
+import math
 import os
+import re
 
 import yaml
 
@@ -14,8 +16,14 @@ DEFAULTS = {
     # file (null: none; rotated by logrotate), and rows in the database's
     # bind_log table, deleted after keep_days (0: kept for ever).
     "bind_log": {"file": "/var/log/entra-ldap/bind.log", "keep_days": 30},
-    "sync": {"interval_seconds": 300, "max_staleness_seconds": 3600,
-             "require_account_enabled": True},
+    "sync": {"interval_seconds": 300, "require_account_enabled": True},
+    # Disconnected operation: how long a tenant's accounts stay as last synced
+    # when Entra can't be reached, counted from when a sync is overdue
+    # (sync.interval_seconds after the last good one). Then they go inactive:
+    # still published, so numbers resolve, but no login, bind or Samba. A
+    # duration such as 30m, 12h or 3d; 0 for as soon as a sync is overdue;
+    # "unlimited" to keep the last sync's state for ever.
+    "disconnected": {"max_duration": "24h"},
     # New users get the lowest number >= id_range[0] free as BOTH uid and gid.
     "posix": {"id_range": [1001, 59999], "reserved_ids": [], "default_gid": None,
               "inactive_shell": "/usr/sbin/nologin",
@@ -120,12 +128,73 @@ def unused(cfg):
     return out
 
 
+DURATION = re.compile(r"(\d+)\s*([smhd]?)")
+UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_duration(value, what="duration"):
+    """Seconds in a duration: a number of seconds, or 30s / 15m / 12h / 3d;
+    "unlimited" is infinity."""
+    if isinstance(value, bool):
+        raise ValueError(f"{what}: {value!r} isn't a duration")
+    if isinstance(value, (int, float)) and value >= 0:
+        return float(value)
+    text = str(value).strip().lower()
+    if text in ("unlimited", "never", "inf", "infinity"):
+        return math.inf
+    m = DURATION.fullmatch(text)
+    if not m:
+        raise ValueError(f"{what}: {value!r} isn't a duration such as 30m, 12h, 3d, 0 or unlimited")
+    return float(int(m.group(1)) * UNITS[m.group(2)])
+
+
+# A sync running long, or starting late, isn't a disconnection.
+SYNC_SLACK = 60
+
+
+def stale_after(cfg):
+    """Seconds after a tenant's last good sync that its accounts go inactive:
+    a sync interval, the disconnected time allowed, and a minute's slack."""
+    allowed = parse_duration(cfg["disconnected"]["max_duration"], "disconnected.max_duration")
+    return cfg["sync"]["interval_seconds"] + allowed + SYNC_SLACK
+
+
+def sync_status(cfg, states, now):
+    """Each tenant's sync and disconnected state, for `entra-ldap status` and the
+    admin page's Status tab: one dict per tenant, with text, the line both show."""
+    limit = stale_after(cfg)
+    out = []
+    for t in cfg["tenants"]:
+        tid = t["tenant_id"]
+        st = states.get(tid, {})
+        last = st.get("last_success")
+        s = {"tenant_id": tid, "last_success": last, "last_attempt": st.get("last_attempt"),
+             "user_count": st.get("user_count"), "last_error": st.get("last_error"),
+             "deadline": None if not last or math.isinf(limit) else last + limit}
+        if not last:
+            s["state"], s["text"] = "never", "inactive: never synced"
+        elif s["deadline"] is None:
+            s["state"] = "ok" if not s["last_error"] else "disconnected"
+            s["text"] = "active while disconnected: unlimited"
+        elif now > s["deadline"]:
+            s["state"], s["text"] = "inactive", "inactive since {deadline} (disconnected too long)"
+        else:
+            s["state"] = "ok" if not s["last_error"] else "disconnected"
+            s["text"] = "accounts stay active until {deadline} without a sync"
+        out.append(s)
+    return out
+
+
 def load(path):
     """Read the config file, then each config.d/*.yaml beside it in name order;
     a later file's settings override earlier ones (lists are replaced whole)."""
     cfg = DEFAULTS
     for _, data in _layers(path):
         cfg = _merge(cfg, data)
+    try:
+        stale_after(cfg)
+    except ValueError as err:
+        raise SystemExit(f"{path}: {err}") from None
     for t in cfg["tenants"]:
         t["tenant_id"] = norm_guid(t["tenant_id"])
         # Only a sync needs it, and the portal can't read it.

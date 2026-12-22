@@ -1,3 +1,18 @@
+entra-ldap (1.13.0) unstable; urgency=medium
+
+  * Disconnected operation is now set explicitly: disconnected.max_duration
+    (24h by default; 30m, 12h, 3d, 0 or unlimited) is how long a tenant's
+    accounts stay as last synced when Entra can't be reached, counted from
+    when a sync is overdue. It replaces sync.max_staleness_seconds (3600),
+    which is no longer read: set disconnected.max_duration instead.
+  * entra-ldap status shows when each tenant's accounts would go inactive.
+  * Admin page: a Status tab, first and opened by default, with what
+    entra-ldap status shows (each tenant's sync, error and disconnected
+    deadline) plus the directory's counts, the POSIX password lock and the
+    work waiting on the other tabs.
+
+ -- David Cureton <david.cureton@dcureton.com>  Wed, 23 Dec 2026 07:20:13 +1100
+
 entra-ldap (1.12.2) unstable; urgency=medium
 
   * A deleted account (map rm, delete, or the admin page), whose numbers are

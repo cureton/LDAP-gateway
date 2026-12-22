@@ -332,6 +332,7 @@ The `/admin` page has four tabs:
 
 | Tab | Lists | CLI |
 |---|---|---|
+| **Status** (first; opens by default) | each Entra tenant's last good sync, last attempt and error, and when its accounts would go inactive while disconnected; counts of accounts, groups and crypt hashes; the POSIX password lock; the work waiting on the other tabs | `status` |
 | **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity: link, keep **Active without Entra**, or delete | `imported`, `local`, `delete` |
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
 | **POSIX users** | Each account's login shell and home directory (edit) | `user set` |
@@ -351,7 +352,7 @@ sync doesn't fill it:
 | Entra sync: changes | a sync found users new in Entra, gone from it, or changed | counts, and each account affected, e.g. `42 users; 1 new in Entra; 2 changed; accounts affected: jsmith (disabled in Entra, display name)` |
 | changed in Entra | per account, the same sync: on the account's own history | old and new values: `disabled in Entra; display name: 'Jon Smith' -> 'John Smith'`, `left Entra (was …)`, `back in Entra as …` |
 | Entra sync failing | the first failed sync, not every retry | the error |
-| Entra sync stale: accounts inactive | no good sync for `sync.max_staleness_seconds`: the tenant's accounts go inactive | the last good sync, the number of accounts, the last error |
+| Entra sync stale: accounts inactive | disconnected for longer than `disconnected.max_duration`: the tenant's accounts go inactive | the last good sync, the number of accounts, the last error |
 | Entra sync working again | the first good sync after a failure | the last error |
 
 The fields compared are the display name, UPN, given name, surname, mail,
@@ -371,7 +372,7 @@ resolving for files on disk. Each account is in one of two states:
 
 | | Active | Inactive |
 |---|---|---|
-| When | In a fresh Entra sync and enabled, or local (active without Entra) | Removed or disabled in Entra, the sync is older than `max_staleness_seconds`, locked by an admin, or imported, not linked and not local |
+| When | In a fresh Entra sync and enabled, or local (active without Entra) | Removed or disabled in Entra, disconnected for longer than `disconnected.max_duration`, locked by an admin, or imported, not linked and not local |
 | uid/gid, name, gecos, group | published | published, using the last-known name |
 | `loginShell` | configured shell | `/usr/sbin/nologin` |
 | `description` | — | `inactive: not in Entra` (or the reason) |
@@ -527,6 +528,39 @@ and `apt-ftparchive` (`apt install apt-utils`).
 
 After installing, see `/usr/share/doc/entra-ldap/README.Debian`.
 
+## Disconnected operation
+
+The gateway works from its last good Entra sync when Entra can't be reached
+(no internet, a Graph outage, an expired client secret). Each tenant's
+accounts keep the state they had then, for a time you choose, then go
+inactive until a sync succeeds again:
+
+```yaml
+disconnected:
+  max_duration: 24h     # 30m, 12h, 3d; 0: as soon as a sync is overdue; unlimited
+```
+
+- **Counted from when a sync is overdue:** a tenant's accounts go inactive
+  `sync.interval_seconds` + `max_duration` + a minute after its last good
+  sync. With the defaults (300 s and 24 h) that's 24 h 6 min after it.
+- **Inactive** means what it does for anyone disabled in Entra: still
+  published, so uid and gid numbers resolve and files keep their owners, but
+  with the `posix.inactive_shell`, no LDAP bind and no Samba password.
+  Accounts with no Entra identity (local, active without Entra) aren't
+  affected.
+- **The trade-off:** while disconnected, someone disabled or removed in
+  Entra keeps access until `max_duration` runs out, because the gateway
+  can't know. A short duration closes that window sooner; a long one rides
+  out longer outages. `unlimited` never expires the last sync, so it never
+  locks anyone out, and never takes anyone's access away either, until a
+  sync works.
+- **Seeing it:** `entra-ldap status`, and the **Status** tab of `/admin`,
+  show each tenant's last good sync and when its accounts would go
+  inactive, or since when they have been.
+  The audit log records "Entra sync failing" at the first failed sync, and
+  "Entra sync stale: accounts inactive" when the time runs out.
+- A restart doesn't reset it: the last good sync's time is in the database.
+
 ## Exporting as LDIF
 
 `entra-ldap export-ldif` writes the directory as the server publishes it,
@@ -553,7 +587,8 @@ write. Delete a file `--with-secrets` wrote when you're done with it.
 - `--with-secrets` adds `sambaNTPassword`, which is as good as the password
   for Samba logins. It needs `-o`, and creates that file (it won't overwrite
   one) readable by its owner only.
-- If a tenant's last good sync is older than `sync.max_staleness_seconds`,
+- If a tenant has been disconnected for longer than
+  `disconnected.max_duration` ([Disconnected operation](#disconnected-operation)),
   its users are exported as inactive, as the server publishes them; the
   command warns, and says so in the file's header.
 

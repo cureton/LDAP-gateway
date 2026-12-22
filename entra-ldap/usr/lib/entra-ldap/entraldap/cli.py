@@ -95,7 +95,7 @@ def _warn_stale(cfg, store):
     stale = []
     for t in cfg["tenants"]:
         last = states.get(t["tenant_id"], {}).get("last_success")
-        if not last or now - last > cfg["sync"]["max_staleness_seconds"]:
+        if not last or now - last > config_mod.stale_after(cfg):
             stale.append(t["tenant_id"])
             print(f"warning: tenant {t['tenant_id']} has no recent good sync (last {_fmt_ts(last)}); "
                   "its users are exported as inactive", file=sys.stderr)
@@ -602,7 +602,7 @@ def main(argv=None):
         try:
             if args.gcmd == "ls":
                 primary = {}
-                for a in store.directory_rows(tenants, s["max_staleness_seconds"], s["require_account_enabled"]):
+                for a in store.directory_rows(tenants, config_mod.stale_after(cfg), s["require_account_enabled"]):
                     primary.setdefault(a["gid_number"], []).append(a["uid"])
                 for g in store.posix_groups():
                     prim = [u for u in primary.get(g["gid_number"], []) if u not in g["members"]]
@@ -625,7 +625,7 @@ def main(argv=None):
 
     elif args.cmd == "posix-password":
         if args.ppcmd == "status":
-            locked = [a["uid"] for a in store.directory_rows(tenants, s["max_staleness_seconds"],
+            locked = [a["uid"] for a in store.directory_rows(tenants, config_mod.stale_after(cfg),
                                                               s["require_account_enabled"]) if a["posix_pw_locked"]]
             print("all POSIX passwords are locked" if store.posix_passwords_locked()
                   else "POSIX passwords are not locked for everyone")
@@ -641,7 +641,7 @@ def main(argv=None):
             if lock:
                 print("Linux and NIS password logins stop; Samba passwords and SSH keys keep working")
             elif args.all and any(a["posix_pw_locked"] for a in store.directory_rows(
-                    tenants, s["max_staleness_seconds"], s["require_account_enabled"])):
+                    tenants, config_mod.stale_after(cfg), s["require_account_enabled"])):
                 print("accounts locked one by one stay locked: see `posix-password status`")
 
     elif args.cmd == "add-local":
@@ -744,7 +744,7 @@ def main(argv=None):
     elif args.cmd == "sync":
         from .server import Gateway
         Gateway(cfg, store, config_mod.vault(cfg, required=False)).sync_blocking()
-        rows = store.directory_rows(tenants, s["max_staleness_seconds"], s["require_account_enabled"])
+        rows = store.directory_rows(tenants, config_mod.stale_after(cfg), s["require_account_enabled"])
         print(f"{len(rows)} published, {sum(r['active'] for r in rows)} active, "
               f"{len(store.unallocated(tenants))} unallocated in Entra")
 
@@ -755,11 +755,12 @@ def main(argv=None):
         return _export_nis(cfg, store, args)
 
     elif args.cmd == "status":
-        states = store.sync_states()
-        for t in cfg["tenants"]:
-            st = states.get(t["tenant_id"], {})
-            print(f"{t['tenant_id']}  last_success={_fmt_ts(st.get('last_success'))}  "
-                  f"users={st.get('user_count')}  error={st.get('last_error') or '-'}")
+        import time
+        for s in config_mod.sync_status(cfg, store.sync_states(), time.time()):
+            print(f"{s['tenant_id']}  last_success={_fmt_ts(s['last_success'])}  "
+                  f"users={s['user_count']}  error={s['last_error'] or '-'}  "
+                  + s["text"].format(deadline=_fmt_ts(s["deadline"])))
+        print(f"disconnected.max_duration: {cfg['disconnected']['max_duration']}")
 
     elif args.cmd == "map":
         if args.mcmd == "add":
@@ -776,7 +777,7 @@ def main(argv=None):
             n = store.remove_mapping(args.tid, args.oid, args.uid)
             print("removed; its uid/gid numbers are retired and will not be reissued" if n else "not found")
         elif args.mcmd == "ls":
-            rows = store.directory_rows(tenants, s["max_staleness_seconds"], s["require_account_enabled"])
+            rows = store.directory_rows(tenants, config_mod.stale_after(cfg), s["require_account_enabled"])
             print(f"{'UID':<16}{'UIDNUM':<8}{'GIDNUM':<8}{'STATUS':<20}{'PASSWORD':<10}NAME")
             for row in rows:
                 gid = row["gid_number"] or row["uid_number"]

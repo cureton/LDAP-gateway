@@ -25,7 +25,7 @@ from pyasn1.error import PyAsn1Error
 from . import dn as dnlib
 from . import ldapasn1 as A
 from . import unixcrypt
-from .config import check_password, vault
+from .config import check_password, stale_after, vault
 from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
 from .store import Store
@@ -252,12 +252,12 @@ class Gateway:
             except Exception as e:  # keep last good snapshot; staleness check handles expiry
                 self.store.record_sync_failure(tid, e)
                 log.error("tenant %s: sync failed: %s", tid, e)
-                self.store.note_sync_stale(tid, self.cfg["sync"]["max_staleness_seconds"])
+                self.store.note_sync_stale(tid, stale_after(self.cfg))
 
     def republish(self):
         s = self.cfg["sync"]
         self.generation = self.store.generation()
-        rows = self.store.directory_rows(list(self.clients), s["max_staleness_seconds"],
+        rows = self.store.directory_rows(list(self.clients), stale_after(self.cfg),
                                          s["require_account_enabled"])
         sid = self.domain_sid() if self.cfg["samba"]["enabled"] else None
         extra = {a: v for a in SAMBA_DOMAIN_WRITABLE

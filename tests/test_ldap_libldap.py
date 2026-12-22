@@ -377,7 +377,7 @@ def start(tmp, env, graph_url, tls):
     if tls:
         listen["tls_cert"], listen["tls_key"] = make_cert(tmp)
     cfg = {"listen": listen, "base_dn": BASE, "db_path": os.path.join(tmp, "db.sqlite"),
-           "sync": {"interval_seconds": 600, "max_staleness_seconds": 600},
+           "sync": {"interval_seconds": 600}, "disconnected": {"max_duration": "0"},
            "access": {"allow_anonymous": False, "bind_accounts": [
                {"dn": f"cn=sssd,{BASE}", "password_hash": hash_password(READER_PW), "role": "reader"},
                {"dn": f"cn=samba,{BASE}", "password_hash": hash_password(SAMBA_PW), "role": "samba"}]},

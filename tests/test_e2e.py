@@ -351,7 +351,7 @@ def test_end_to_end():
         "base_dn": "dc=contoso,dc=com",
         "db_path": os.path.join(tmp, "db.sqlite"),
         "bind_log": {"file": os.path.join(tmp, "bind.log"), "keep_days": 30},
-        "sync": {"interval_seconds": 2, "max_staleness_seconds": 600},
+        "sync": {"interval_seconds": 2}, "disconnected": {"max_duration": "10m"},
         "posix": {"reserved_ids": [1002]},
         "access": {"allow_anonymous": False, "bind_accounts": [
             {"dn": "cn=sssd,dc=contoso,dc=com", "password_hash": hash_password("s3cret"), "role": "reader"},
@@ -370,6 +370,25 @@ def test_end_to_end():
     with open(os.path.join(tmp, "config.d", "50-test.yaml"), "w") as f:
         f.write("posix:\n  default_shell: /bin/zsh\n  uid_range: [1, 2]\n")
     shown = cli("config")
+    # Disconnected operation: readable durations; a bad one stops the config loading.
+    from entraldap.config import parse_duration, stale_after
+    assert [parse_duration(v) for v in ("0", 90, "30m", "12h", "3d", " 2D ")] == [0, 90, 1800, 43200, 259200, 172800]
+    assert parse_duration("unlimited") == float("inf") and stale_after(config_mod.load(cfg_path)) == 2 + 600 + 60
+    for bad in ("soon", "-5", "1w", "", True):
+        try:
+            parse_duration(bad)
+        except ValueError as err:
+            assert "isn't a duration" in str(err)
+        else:
+            raise AssertionError(bad)
+    with open(os.path.join(tmp, "config.d", "60-bad.yaml"), "w") as f:
+        f.write("disconnected:\n  max_duration: a while\n")
+    assert "disconnected.max_duration: 'a while' isn't a duration" in run_cli_err(cfg_path, env, "status")
+    os.remove(os.path.join(tmp, "config.d", "60-bad.yaml"))
+    with open(os.path.join(tmp, "config.d", "60-old.yaml"), "w") as f:
+        f.write("sync:\n  max_staleness_seconds: 3600\n")
+    assert "# not used by entra-ldap: sync.max_staleness_seconds" in cli("config"), "the old name is gone"
+    os.remove(os.path.join(tmp, "config.d", "60-old.yaml"))
     assert "base_dn: dc=contoso,dc=com" in shown and "default_shell: /bin/zsh" in shown, shown
     assert "pbkdf2_sha256" not in shown and shown.count("password_hash: (hidden)") == 2
     assert "client_secret: (set)" in shown and "client_secret: y" not in shown
@@ -474,9 +493,12 @@ def test_end_to_end():
         # Three tabs, switched in the browser; the server picks the one that opens.
         assert (tab_count(page, "link"), tab_count(page, "setup"), tab_count(page, "directory")) \
             == (2, 5, 3), page
-        assert open_tab(page) == ["link"], "imported accounts waiting: that tab opens first"
+        assert open_tab(page) == ["status"], "Status, the first tab, opens when none is asked for"
+        status = page.split('id="panel-status"')[1].split("</section>")[0]
+        assert '<label for="tab-link" class="link">2</label>' in status, "it points to the work waiting"
+        assert '<label for="tab-setup" class="link">5</label>' in status, status
         assert open_tab(admin.get("/admin?tab=directory").data.decode()) == ["directory"]
-        assert open_tab(admin.get("/admin?tab=bogus").data.decode()) == ["link"]
+        assert open_tab(admin.get("/admin?tab=bogus").data.decode()) == ["status"]
         for old, new in (("imported", "link"), ("unallocated", "setup"), ("allocated", "directory")):
             assert open_tab(admin.get(f"/admin?tab={old}").data.decode()) == [new], "old links still work"
         for label in ("POSIX accounts to link", "Entra users to set up", "Directory"):
@@ -892,6 +914,19 @@ def test_end_to_end():
         c = reader()
         c.search(f"ou=groups,{base}", "(cn=alice)", attributes=["gidNumber"])
         assert int(c.entries[0].gidNumber.value) == 1001, "private group stays too"
+        st_out = cli("status")
+        assert "accounts stay active until" in st_out and "disconnected.max_duration: 10m" in st_out, st_out
+        # The admin page's Status tab: first, open by default, and the same line as the command.
+        page = admin.get("/admin").data.decode()
+        assert re.findall(r'<label for="tab-(\w+)">', page)[0] == "status"
+        assert 'id="tab-status" checked' in page
+        status = page.split('id="panel-status"')[1].split("</section>")[0]
+        cli_line = [ln for ln in st_out.splitlines() if ln.startswith(TID)][0]
+        same = re.compile(r"accounts stay active until \d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d without a sync")
+        assert same.search(cli_line) and same.search(status), (cli_line, status[:1500])
+        assert TID in status and ">syncing<" in status and "10m" in status
+        assert "accounts: " not in status and re.search(r"<dt>Accounts</dt><dd>\d+: \d+ active", status), status
+        assert 'id="tab-directory" checked' in admin.get("/admin?tab=directory").data.decode(), "?tab= still wins"
         # ... and the audit log says why: the sync's summary, and an entry on alice's own history.
         mine = admin.get("/admin/audit?uid=alice&event=entra_changed").data.decode()
         assert "changed in Entra" in mine and "left Entra (was alice@contoso.com)" in mine and "Entra sync" in mine, mine[-600:]

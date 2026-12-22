@@ -16,7 +16,7 @@ import urllib.parse
 from flask import Flask, abort, g, redirect, render_template_string, request, session, url_for
 
 from . import unixcrypt
-from .config import sealer
+from .config import sealer, stale_after, sync_status
 from .passwords import hash_password, nt_hash, policy_errors
 from .legacy import match
 from .proxyauth import CLAIMS_HEADER, SECRET_HEADER, parse_claims, proxy_trusted
@@ -118,12 +118,15 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .tabbar label:hover{color:var(--fg)}
  .count{display:inline-block;min-width:22px;padding:0 6px;margin-left:4px;border-radius:99px;background:#e8e8ed;font-size:12px;text-align:center}
  .panel{display:none;border-top-left-radius:0}
+ #tab-status:checked~.tabbar label[for=tab-status],
  #tab-link:checked~.tabbar label[for=tab-link],#tab-setup:checked~.tabbar label[for=tab-setup],
  #tab-users:checked~.tabbar label[for=tab-users],
  #tab-directory:checked~.tabbar label[for=tab-directory],#tab-groups:checked~.tabbar label[for=tab-groups]{color:var(--fg);background:#fff;border-color:var(--line);border-bottom-color:#fff}
+ #tab-status:checked~#panel-status,
  #tab-link:checked~#panel-link,#tab-setup:checked~#panel-setup,
  #tab-users:checked~#panel-users,
  #tab-directory:checked~#panel-directory,#tab-groups:checked~#panel-groups{display:block}
+ #tab-status:focus-visible~.tabbar label[for=tab-status],
  #tab-link:focus-visible~.tabbar label[for=tab-link],#tab-setup:focus-visible~.tabbar label[for=tab-setup],
  #tab-directory:focus-visible~.tabbar label[for=tab-directory],
  #tab-users:focus-visible~.tabbar label[for=tab-users],
@@ -151,6 +154,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  details.delete-ticked{margin-top:12px}details.delete-ticked[open]{max-width:560px}
  .locked{background:#fce8e6;color:var(--bad)}.nis{background:#f3e8fd;color:#6b2fa0}.small{font-size:12px}
  td.st{white-space:normal;min-width:150px}
+ dl.facts{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0 0 8px}dl.facts dt{color:var(--muted)}dl.facts dd{margin:0}
+ #panel-status h3{margin:22px 0 8px;font-size:15px}#sync-status{margin-bottom:14px}#sync-status td{white-space:normal}label.link{color:var(--accent);text-decoration:underline;cursor:pointer}
+ .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
  td.center{text-align:center}
  .warnm{background:#fdf0e1;color:var(--warn)}.msg form.inline{display:inline-flex;margin-left:12px}
  details.lock-all{margin:0 0 12px}details.lock-all[open]{max-width:560px}
@@ -176,6 +182,38 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <div class="tabset">
 {% for key, label, n in tabs %}<input type="radio" name="tab" class="tab" id="tab-{{ key }}"{% if key == tab %} checked{% endif %}>{% endfor %}
 <nav class="tabbar">{% for key, label, n in tabs %}<label for="tab-{{ key }}">{{ label }} <span class="count">{{ n }}</span></label>{% endfor %}</nav>
+
+<section class="panel" id="panel-status">
+  <h2>Status</h2>
+  <p class="sub">The Entra sync and what the directory publishes now, as <code>entra-ldap status</code> shows it. When Entra can't be reached, a tenant's accounts keep their last synced state until its deadline, then go inactive until a sync works (<code>disconnected.max_duration</code>).</p>
+  <h3>Entra tenants</h3>
+  {% if sync %}
+  <table id="sync-status"><tr><th>Tenant</th><th>State</th><th>Last good sync</th><th>Last attempt</th><th>Users in Entra</th><th>Without a sync</th><th>Last error</th></tr>
+  {% for s in sync %}
+    <tr><td class="mono">{{ s.tenant_id }}</td>
+      <td>{% if s.state == "ok" %}<span class="pill active">syncing</span>{% elif s.state == "disconnected" %}<span class="pill inactive">disconnected</span>{% else %}<span class="pill locked">accounts inactive</span>{% endif %}</td>
+      <td>{{ s.last_success_text }}</td><td>{{ s.last_attempt_text }}</td><td class="num">{{ s.user_count if s.user_count is not none else "" }}</td>
+      <td>{{ s.line }}</td><td>{{ s.last_error or "" }}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p class="muted">No tenants configured.</p>{% endif %}
+  <dl class="facts">
+    <dt>Sync interval</dt><dd>{{ sync_interval }} s</dd>
+    <dt>Disconnected operation</dt><dd>{{ max_duration }} (<code>disconnected.max_duration</code>)</dd>
+  </dl>
+  <h3>Directory</h3>
+  <dl class="facts">
+    <dt>Accounts</dt><dd>{{ accounts|length }}: {{ n_active }} active, {{ accounts|length - n_active }} inactive</dd>
+    <dt>Groups</dt><dd>{{ shared_groups|length }} shared, {{ user_groups|length }} private</dd>
+    <dt>POSIX passwords</dt><dd>{% if posix_locked_all %}<span class="pill locked">locked for everyone</span>{% else %}not locked for everyone{% endif %}{% if n_posix_locked %}; {{ n_posix_locked }} locked one by one{% endif %}</dd>
+    <dt>Crypt hashes for NIS</dt><dd>{% if shadow_on %}on (<code>shadow.enabled</code>); accounts with one: {{ n_unix_hashes }}{% else %}off{% endif %}</dd>
+    <dt>Samba</dt><dd>{{ "on" if samba_on else "off" }}</dd>
+  </dl>
+  <h3>Waiting for you</h3>
+  <dl class="facts">
+    <dt>POSIX accounts to link</dt><dd>{% if imported %}<label for="tab-link" class="link">{{ imported|length }}</label>{% else %}none{% endif %}</dd>
+    <dt>Entra users to set up</dt><dd>{% if unallocated %}<label for="tab-setup" class="link">{{ unallocated|length }}</label>{% else %}none{% endif %}</dd>
+  </dl>
+</section>
 
 <section class="panel" id="panel-link">
   <h2>POSIX accounts with no Entra identity</h2>
@@ -610,7 +648,7 @@ def create_app(cfg, store=None, vlt=None):
         if not u:
             return None, None
         s = cfg["sync"]
-        row = store.find_active(list(tenants), s["max_staleness_seconds"],
+        row = store.find_active(list(tenants), stale_after(cfg),
                                 s["require_account_enabled"], tid=u["tid"], oid=u["oid"])
         if not row:
             if store.is_locked(u["tid"], u["oid"]):
@@ -687,7 +725,7 @@ def create_app(cfg, store=None, vlt=None):
         s = cfg["sync"]
         if "csrf" not in session:
             session["csrf"] = secrets.token_urlsafe(32)
-        accounts = store.directory_rows(list(tenants), s["max_staleness_seconds"], s["require_account_enabled"])
+        accounts = store.directory_rows(list(tenants), stale_after(cfg), s["require_account_enabled"])
         binds = store.user_binds()
         for a in accounts:
             # The last LDAP bind as the account (a Linux password login through SSSD), and
@@ -743,9 +781,15 @@ def create_app(cfg, store=None, vlt=None):
                 user_groups.append({"name": a["uid"], "gid_number": gid_of(a), "user": a, "imported": False})
         user_groups.sort(key=lambda g: g["gid_number"])
         # The tab and the members/guests filter switch in the browser; these set how the
-        # page opens: ?tab=link|setup|users|groups|directory, ?who=members|guests. Directory is last:
+        # page opens: ?tab=status|link|setup|users|groups|directory, ?who=members|guests. Directory is last:
         # it is the result, what the directory publishes.
-        tabs = [("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
+        now = time.time()
+        sync = sync_status(cfg, store.sync_states(), now)
+        for s in sync:
+            fmt = lambda ts: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "never"  # noqa: E731
+            s["last_success_text"], s["last_attempt_text"] = fmt(s["last_success"]), fmt(s["last_attempt"])
+            s["line"] = s["text"].format(deadline=fmt(s["deadline"]))
+        tabs = [("status", "Status", len(sync)), ("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
                 ("users", "POSIX users", len(accounts)),
                 ("groups", "POSIX groups", len(shared_groups) + len(user_groups)), ("directory", "Directory", len(accounts))]
         px = cfg["posix"]
@@ -754,7 +798,7 @@ def create_app(cfg, store=None, vlt=None):
         tab = kw.pop("tab", None) or request.args.get("tab")
         tab = OLD_TAB_KEYS.get(tab, tab)
         if tab not in [t[0] for t in tabs]:
-            tab = "link" if imported else "setup" if unalloc else "directory"
+            tab = "status"
         who = request.args.get("who")
         who = who if who in ("members", "guests") else ""
         n_guests = sum(u["guest"] for u in unalloc)
@@ -768,7 +812,13 @@ def create_app(cfg, store=None, vlt=None):
                                       tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,
                                       id_lo=cfg["posix"]["id_range"][0], csrf=session["csrf"],
                                       shells=login_shells(), shell_default=px["default_shell"],
-                                      inactive_shell=px["inactive_shell"], **kw)
+                                      inactive_shell=px["inactive_shell"],
+                                      sync=sync, sync_interval=cfg["sync"]["interval_seconds"],
+                                      max_duration=cfg["disconnected"]["max_duration"],
+                                      n_active=sum(1 for a in accounts if a["active"]),
+                                      n_posix_locked=sum(1 for a in accounts if a["posix_pw_locked"]),
+                                      n_unix_hashes=sum(1 for a in accounts if a.get("unix_hash_enc")),
+                                      samba_on=cfg["samba"]["enabled"], **kw)
 
     @app.get("/admin")
     def admin():

@@ -391,45 +391,13 @@ password.
 
 | Bind | Sees | Can write |
 |---|---|---|
-| `role: samba` (Samba's `ldap admin dn`) | everything except the crypt hashes, including `sambaNTPassword` | `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`, the `sambaNext*Rid` counters |
-| `role: shadow` (clients that check passwords themselves) | the reader's view plus `shadowAccount`: `userPassword: {CRYPT}…` and `shadowLastChange`…`shadowFlag`, only with `shadow.publish_ldap` | nothing |
+| `role: samba` (Samba's `ldap admin dn`) | everything, including `sambaNTPassword` | `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`, the `sambaNext*Rid` counters |
 | `role: reader` (SSSD etc.) | POSIX and Samba attributes, no hashes | nothing |
 | a user (`uid=alice,ou=people,…`) | same as reader | nothing |
 | anonymous | rootDSE only (unless `allow_anonymous`) | nothing |
 
-`userPassword` is never published, except the crypt hashes to `role: shadow`
-(below). Compare requests on hash attributes are refused, so they can't be
-used to test guesses. No role sees both kinds of hash: Samba's are for Samba,
-crypt hashes for everything else.
-
-**Shadow over LDAP, to turn NIS off first.** With `shadow.publish_ldap: true`
-(and `shadow.enabled`), a bind account with `role: shadow` sees each account
-as a `shadowAccount` too, exactly as `export-nis --shadow` writes its line:
-`userPassword: {CRYPT}<hash>`, `{CRYPT}!` for an inactive or POSIX-locked
-account, `{CRYPT}*` for one with no hash, and the aging fields as
-`shadowLastChange`, `shadowMin`, `shadowMax`, `shadowWarning`,
-`shadowInactive`, `shadowExpire` and `shadowFlag`. It's for clients that
-check passwords against the hash themselves, such as `nslcd` with
-`pam_unix`, or an NIS server fed from LDAP. SSSD doesn't need it: it checks
-passwords with a bind, which never lets a hash leave the gateway.
-
-```yaml
-shadow:
-  publish_ldap: true
-access:
-  bind_accounts:
-    - dn: cn=shadow,dc=ceos,dc=com,dc=au
-      password_hash: <entra-ldap hash-password>
-      role: shadow
-```
-
-Whoever holds that account's password can copy every crypt hash, as anyone
-on an NIS network can today, so give it only to the clients that need it,
-over LDAPS. Its binds are in the bind log. Turn it off with
-`publish_ldap: false`, or end it with the rest of the move from NIS with
-`shadow.enabled: false` or `purge-shadow`; the role then sees what a reader
-sees. Every change, a new password, a lock or an account going inactive,
-reaches it within seconds, like the rest of LDAP.
+`userPassword` is never published. Compare requests on hash attributes are
+refused, so they can't be used to test guesses.
 
 Passwords can be changed only through the portal or the admin CLI. Samba
 cannot write `sambaNTPassword`, so Windows Ctrl-Alt-Del password changes and

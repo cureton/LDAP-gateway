@@ -51,11 +51,7 @@ DEFAULTS = {
     # false ends all of it.
     "shadow": {"enabled": True,
                "hash_method": "sha512",   # for new hashes: sha512 ($6$) or yescrypt ($y$)
-               "all_users": False,        # true: also for accounts that never had one
-               # true: also publish them in LDAP, to bind accounts with role "shadow"
-               # only (userPassword {CRYPT}, shadowAccount), as the shadow file has
-               # them: for clients that check passwords themselves, so NIS can go first.
-               "publish_ldap": False},
+               "all_users": False},       # true: also for accounts that never had one
     "access": {"allow_anonymous": False, "bind_accounts": [], "allow_user_binds": True},
     "portal": {"public_url": "https://localhost",
                # Apache's mod_auth_openidc signs users in. It sends this secret with

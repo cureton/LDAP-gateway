@@ -60,41 +60,31 @@ def lines(entries, password_field=PASSWORD_FIELD):
     return ([line for _, line in sorted(passwd)], [line for _, line in sorted(group)], skipped)
 
 
-def shadow_fields(row, open_hash, enabled=True):
-    """(hash, lastchg, aging) for one account's shadow(5) line, and for its
-    shadowAccount entry in LDAP (role "shadow"): the same rules for both.
-
-    An active account with a crypt hash (from /etc/shadow, or made when its
-    password was last set) gets it; an inactive or POSIX-locked one gets "!",
-    so no login works for it whatever hash it had; any other gets "*". With
-    enabled false (shadow.enabled, the end of the move from NIS) no hash at
-    all. aging is the five fields after lastchg, ':'-separated, as imported.
-    """
-    h, lastchg, aging = "*", "", ":::::"
-    if enabled and row.get("unix_hash_enc"):
-        # The last change and aging fields as imported (or the last change of a
-        # password set since), so an unchanged account exports its original line.
-        lastchg = row.get("unix_lastchg_raw")
-        if lastchg is None:
-            lastchg = str(int(row.get("unix_last_change") or 0) // 86400 or "")
-        aging = row.get("unix_aging") or aging
-        h = open_hash(row["unix_hash_enc"]) if row.get("active") and not row.get("posix_locked") else "!"
-    elif not row.get("active") or row.get("posix_locked"):
-        h = "!"
-    return h, lastchg, aging
-
-
 def shadow_lines(entries, rows_by_uid, open_hash, enabled=True):
     """shadow(5) lines, in uid order, for the accounts in entries.
 
-    Each account's fields are shadow_fields'.
+    An active account with a crypt hash (from /etc/shadow, or made when its
+    password was last set) gets it; an inactive one gets "!", so no NIS login
+    works for it whatever hash it had; any other gets "*". With enabled false
+    (shadow.enabled, the end of the move from NIS) no hash is written at all.
     """
     out = []
     for e in entries:
         if not _has_class(e, "posixAccount"):
             continue
         uid = _first(e, "uid")
-        h, lastchg, aging = shadow_fields(rows_by_uid.get(uid.casefold(), {}), open_hash, enabled)
+        row = rows_by_uid.get(uid.casefold(), {})
+        h, lastchg, aging = "*", "", ":::::"
+        if enabled and row.get("unix_hash_enc"):
+            # The last change and aging fields as imported (or the last change of a
+            # password set since), so an unchanged account exports its original line.
+            lastchg = row.get("unix_lastchg_raw")
+            if lastchg is None:
+                lastchg = str(int(row.get("unix_last_change") or 0) // 86400 or "")
+            aging = row.get("unix_aging") or aging
+            h = open_hash(row["unix_hash_enc"]) if row.get("active") and not row.get("posix_locked") else "!"
+        elif not row.get("active") or row.get("posix_locked"):
+            h = "!"
         if any(":" in x or "\n" in x for x in (h, lastchg)) or aging.count(":") != 5 or "\n" in aging \
                 or _clean([uid]) is None:
             continue

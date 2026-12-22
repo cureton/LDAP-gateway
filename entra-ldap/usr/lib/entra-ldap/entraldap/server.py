@@ -6,8 +6,6 @@ Users and groups are the same whichever Samba server reads them.
 
 Views (chosen per connection after bind):
   role "samba"  - full tree incl. sambaNTPassword; may write Samba runtime attrs
-  role "shadow" - reader's view plus the crypt hashes (userPassword {CRYPT},
-                  shadowAccount), only while shadow.enabled and shadow.publish_ldap
   role "reader" - posix + samba attrs, no password hashes
   user bind     - same as reader (uid=<u>,ou=people,<base> with portal password)
   anonymous     - rootDSE only, unless access.allow_anonymous
@@ -26,7 +24,7 @@ from pyasn1.error import PyAsn1Error
 
 from . import dn as dnlib
 from . import ldapasn1 as A
-from . import nisfiles, unixcrypt
+from . import unixcrypt
 from .config import check_password, vault
 from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
@@ -39,9 +37,6 @@ bindlog.propagate = False
 bindlog.setLevel(logging.INFO)
 
 SECRET_ATTRS = {"sambantpassword", "sambalmpassword", "userpassword"}
-# shadow(5)'s fields after the hash, as RFC 2307 shadowAccount attributes.
-SHADOW_ATTRS = ("shadowLastChange", "shadowMin", "shadowMax", "shadowWarning", "shadowInactive",
-                "shadowExpire", "shadowFlag")
 # Attributes Samba (role "samba") may write. Everything else stays read-only.
 SAMBA_USER_WRITABLE = {"sambabadpasswordcount": "sambaBadPasswordCount",
                        "sambabadpasswordtime": "sambaBadPasswordTime",
@@ -85,9 +80,7 @@ def domain_attrs(cfg, domain_sid, domain_extra=None):
     return dom
 
 
-def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, groups=(), shadow=False):
-    """The directory. include_secrets: sambaNTPassword too (role samba). shadow:
-    the crypt hashes as shadowAccount entries (role shadow), never with Samba's."""
+def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, groups=()):
     base_dn, posix, smb = cfg["base_dn"], cfg["posix"], cfg["samba"]
     esc = dnlib.escape_value
     tree = Directory()
@@ -148,13 +141,6 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, grou
                     attrs[k] = [s[k]]
             if has_pw and include_secrets:
                 attrs["sambaNTPassword"] = [vlt.open(r["nt_hash_enc"])]
-        if shadow:  # as export-nis --shadow writes it: "!" inactive or locked, "*" none
-            h, lastchg, aging = nisfiles.shadow_fields(r, vlt.open, True)
-            attrs["objectClass"].append("shadowAccount")
-            attrs["userPassword"] = ["{CRYPT}" + h]
-            for name, v in zip(SHADOW_ATTRS, [lastchg, *aging.split(":")]):
-                if v.strip():
-                    attrs[name] = [v.strip()]
         tree.add(f"uid={esc(uid)},ou=people,{base_dn}", attrs)
 
         if upg:
@@ -197,14 +183,7 @@ class Gateway:
         self.rows_by_uid = {}     # all published accounts, by case-folded uid
         self.active_by_uid = {}   # only these may bind
         self.generation = -1
-        self.tree = self.secret_tree = self.shadow_tree = build_tree(cfg, [])
-        # Crypt hashes in LDAP, for bind accounts with role "shadow": only while
-        # both settings say so, and only with the private key to open them.
-        sh = cfg["shadow"]
-        self.publish_shadow = bool(sh["enabled"] and sh["publish_ldap"] and vlt)
-        if sh["publish_ldap"] and not self.publish_shadow:
-            log.warning("shadow.publish_ldap is on but %s: role shadow sees no hashes",
-                        "shadow.enabled is false" if not sh["enabled"] else "the private key isn't loaded")
+        self.tree = self.secret_tree = build_tree(cfg, [])
         base = cfg["base_dn"]
         self.base_dn = dnlib.parse(base)
         self.people_dn = dnlib.parse(f"ou=people,{base}")
@@ -287,12 +266,10 @@ class Gateway:
         groups = self.store.posix_groups()
         tree = build_tree(self.cfg, rows, sid, self.vault, include_secrets=False, groups=groups)
         secret_tree = build_tree(self.cfg, rows, sid, self.vault, include_secrets=True, groups=groups)
-        shadow_tree = build_tree(self.cfg, rows, sid, self.vault, groups=groups, shadow=True) \
-            if self.publish_shadow else tree
         self.domain_template = domain_attrs(self.cfg, sid, extra) if sid else None
         self.rows_by_uid = {r["uid"].casefold(): r for r in rows}
         self.active_by_uid = {r["uid"].casefold(): r for r in rows if r["active"]}
-        self.tree, self.secret_tree, self.shadow_tree = tree, secret_tree, shadow_tree
+        self.tree, self.secret_tree = tree, secret_tree
         summary = (len(rows), len(self.active_by_uid), len(groups))
         (log.info if summary != getattr(self, "_last_summary", None) else log.debug)(
             "published %d accounts (%d active), %d imported groups", *summary)
@@ -474,7 +451,7 @@ class Connection:
             raise LDAPError(A.INSUFFICIENT_ACCESS_RIGHTS, "bind required")
 
     def _tree(self):
-        return {"samba": self.gw.secret_tree, "shadow": self.gw.shadow_tree}.get(self.role, self.gw.tree)
+        return self.gw.secret_tree if self.role == "samba" else self.gw.tree
 
     @staticmethod
     def _dn(value):

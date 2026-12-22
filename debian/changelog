@@ -1,3 +1,13 @@
+entra-ldap (1.12.1) unstable; urgency=medium
+
+  * Remove shadow over LDAP (shadow.publish_ldap and the bind account role
+    "shadow", added in 1.12.0 and off by default): it had no use, as SSSD
+    checks passwords with a bind. Crypt hashes leave the gateway only
+    through export-nis --shadow again. A config.yaml that still sets
+    shadow.publish_ldap gets a "not used" note from entra-ldap config.
+
+ -- David Cureton <david.cureton@dcureton.com>  Tue, 22 Dec 2026 12:59:14 +1100
+
 entra-ldap (1.12.0) unstable; urgency=medium
 
   * shadow.publish_ldap (off by default): the crypt hashes in LDAP, as

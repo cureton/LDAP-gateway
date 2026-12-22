@@ -384,6 +384,11 @@ and their old password.
 Mappings are never meant to be deleted. If you do delete one (`map rm`), its
 numbers are recorded as **retired** and are never issued again.
 
+A deleted account, by `map rm`, `delete` or the admin page, also leaves
+every shared POSIX group it was a member of, so a later account given the
+same name doesn't inherit its access. Each group it leaves is in the audit
+log, on the account, as "removed from group" with the reason.
+
 An active user's Samba account also stays `D` (disabled) until they have set a
 password.
 

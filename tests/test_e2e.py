@@ -817,8 +817,27 @@ def test_end_to_end():
         assert "added nopw" in cli("add-local", "--uid", "nopw", "--uid-number", "1051", "--no-password")
         assert wait_for(lambda: entry("nopw")) and not entry("weakpw") and not entry("nogroup1")
         assert not Connection(srv, f"uid=nopw,ou=people,{base}", "anything").bind()
+        # A deleted account leaves every group it was in, so a later account of the
+        # same name doesn't inherit its access.
+        cli("group", "create", "--name", "tools", "--gid", "1042")
+        cli("group", "add", "--group", "builders", "--uid", "svclocal", "--uid", "builder", "--uid", "nopw")
+        cli("group", "add", "--group", "tools", "--uid", "nopw", "--uid", "jsmith")
+
+        def member_uids(group):
+            c = reader()
+            c.search(f"ou=groups,{base}", f"(cn={group})", attributes=["memberUid"])
+            return sorted(str(m) for m in c.entries[0].memberUid.values) if c.entries else None
+
+        assert wait_for(lambda: member_uids("tools") == ["jsmith", "nopw"])
         assert "deleted" in cli("delete", "--uid", "svclocal", "--uid", "builder", "--uid", "nopw")
         assert wait_for(lambda: not entry("svclocal"))
+        assert wait_for(lambda: member_uids("builders") == [] and member_uids("tools") == ["jsmith"]), \
+            (member_uids("builders"), member_uids("tools"))
+        listed = cli("group", "ls")
+        assert "nopw" not in listed and "svclocal" not in listed, listed
+        left = admin.get("/admin/audit?uid=nopw&event=group_members_removed").data.decode()
+        assert "builders: nopw (account deleted, uid 1051 retired)" in left and "tools: nopw (account deleted" in left
+        cli("group", "rm", "--group", "tools", "--uid", "jsmith")
 
         with open(os.path.join(tmp, "alice.txt"), "w") as f:
             f.write(f"alice:1001:{'X' * 32}:{nt_hash('Alice-Old-1')}:[U          ]:LCT-675C9A2B:\n")
@@ -846,7 +865,10 @@ def test_end_to_end():
         samba_check(tmp, ldap_port, smb_admin_pw)
 
         # --- Retired numbers are never reissued ---
+        cli("group", "add", "--group", "tools", "--uid", "bob")
         assert "retired" in cli("map", "rm", "--uid", "bob")
+        assert wait_for(lambda: member_uids("tools") == []), "map rm: out of its groups too"
+        assert "tools: bob (account deleted" in admin.get("/admin/audit?uid=bob&event=group_members_removed").data.decode()
         assert "allocated dave: uid=1004 gid=1004" in cli("allocate", "--oid", DAVE), "1002 reserved, 1003 retired"
 
         # --- Alice leaves Entra: still published (files!), but inactive ---

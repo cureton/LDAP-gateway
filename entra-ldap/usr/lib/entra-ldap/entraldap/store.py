@@ -362,6 +362,7 @@ class Store:
                 c.execute(f"DELETE FROM {t} WHERE uid=?", (r["uid"],))
             self._audit(c, r["tid"], r["oid"], r["uid"], "unmapped", source,
                         f"retired {r['uid_number']}")
+            self._leave_groups(c, r, source)
             self._bump(c)
             return 1
 
@@ -387,9 +388,25 @@ class Store:
                 for t in ("accounts", "passwords", "samba_attrs", "unix_hashes", "user_binds"):
                     c.execute(f"DELETE FROM {t} WHERE uid=?", (r["uid"],))
                 self._audit(c, None, None, r["uid"], "deleted", source, f"retired {r['uid_number']}")
+                self._leave_groups(c, r, source)
             if rows:
                 self._bump(c)
         return [r["uid"] for r in rows]
+
+    def _leave_groups(self, c, r, source):
+        """A deleted (retired) account leaves every shared group it was in: a later
+        account of the same name mustn't inherit its access. Each group's removal
+        is audited on the account, as group_members_removed."""
+        left = []
+        for g in c.execute("SELECT name, members FROM posix_groups").fetchall():
+            members = json.loads(g["members"])
+            if r["uid"] in members:
+                c.execute("UPDATE posix_groups SET members=? WHERE name=?",
+                          (json.dumps([m for m in members if m != r["uid"]]), g["name"]))
+                self._audit(c, r["tid"], r["oid"], r["uid"], "group_members_removed", source,
+                            f"{g['name']}: {r['uid']} (account deleted, uid {r['uid_number']} retired)")
+                left.append(g["name"])
+        return left
 
     def retired(self):
         """Numbers of deleted accounts, held back so files they own never change hands."""

@@ -1,3 +1,12 @@
+entra-ldap (1.12.2) unstable; urgency=medium
+
+  * A deleted account (map rm, delete, or the admin page), whose numbers are
+    retired, also leaves every shared POSIX group it was in, so a later
+    account of the same name doesn't inherit its access. Each group is
+    audited on the account.
+
+ -- David Cureton <david.cureton@dcureton.com>  Wed, 23 Dec 2026 06:23:52 +1100
+
 entra-ldap (1.12.1) unstable; urgency=medium
 
   * Remove shadow over LDAP (shadow.publish_ldap and the bind account role

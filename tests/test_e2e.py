@@ -393,6 +393,7 @@ def test_end_to_end():
     assert "pbkdf2_sha256" not in shown and shown.count("password_hash: (hidden)") == 2
     assert "client_secret: (set)" in shown and "client_secret: y" not in shown
     assert "# not used by entra-ldap: posix.uid_range" in shown
+    assert "# deprecated: cn=samba,dc=contoso,dc=com: role samba in config.yaml is deprecated" in shown
     assert "pbkdf2_sha256$" in cli("config", "--show-hashes")
     src = {l.split(":")[0]: l.rsplit("# ", 1)[1] for l in cli("config", "--source").splitlines()
            if not l.startswith("#")}
@@ -895,6 +896,123 @@ def test_end_to_end():
 
         # --- Real Samba ---
         samba_check(tmp, ldap_port, smb_admin_pw)
+
+        # --- Samba servers: each binds as cn=<fqdn>,ou=samba and sees only its members ---
+        F1, F2 = "filesrv.contoso.com", "media.contoso.com"
+        P1, P2 = "Srv-One-Pass-1", "Srv-Two-Pass-2"
+        dn1, dn2 = f"cn={F1},ou=samba,{base}", f"cn={F2},ou=samba,{base}"
+        assert "added Samba server filesrv.contoso.com: it binds as " + dn1 in \
+            cli("samba-server", "add", "--fqdn", "FileSrv.Contoso.com.", "--hash", hash_password(P1))
+        assert "set-hash" in cli("samba-server", "add", "--fqdn", F2, "--description", "media box")
+        assert "hash:     not set: it can't bind" in cli("samba-server", "ls")
+        assert "not a fully qualified" in run_cli_err(cfg_path, env, "samba-server", "add", "--fqdn", "filesrv")
+        assert "already" in run_cli_err(cfg_path, env, "samba-server", "add", "--fqdn", F1)
+        assert "not a bind password hash" in run_cli_err(cfg_path, env, "samba-server", "set-hash",
+                                                         "--fqdn", F2, "--hash", "secret")
+        weak = hash_password(P2, iterations=1000)
+        assert "at least 600000" in run_cli_err(cfg_path, env, "samba-server", "set-hash", "--fqdn", F2, "--hash", weak)
+        out = subprocess.run([sys.executable, "-m", "entraldap", "-c", cfg_path, "samba-server", "set-hash",
+                              "--fqdn", F2, "--hash", "-"], input=hash_password(P2) + "\n", cwd=ROOT,
+                             capture_output=True, text=True, env=env)
+        assert "bind password hash set" in out.stdout, out
+        # No members yet: binds, sees no accounts, only the domain.
+        wait_for(lambda: Connection(srv, dn1, P1).bind())
+        s1 = Connection(srv, dn1, P1, auto_bind=True)
+        s1.search(base, "(objectClass=posixAccount)", attributes=["uid"])
+        assert s1.entries == [], s1.entries
+        assert not Connection(srv, dn1, P2).bind(), "each server has its own password"
+        # Members: alice by name, and the group devs (jsmith, mlee).
+        assert "added user alice, group devs" in cli("samba-server", "add-member", "--fqdn", F1,
+                                                     "--uid", "alice", "--group", "devs")
+        assert "no account 'ghost'" in run_cli_err(cfg_path, env, "samba-server", "add-member", "--fqdn", F1,
+                                                  "--uid", "ghost")
+        assert "no group 'nope'" in run_cli_err(cfg_path, env, "samba-server", "add-member", "--fqdn", F1,
+                                               "--group", "nope")
+
+        def seen(dn, pw):
+            c_ = Connection(srv, dn, pw, auto_bind=True)
+            c_.search(f"ou=people,{base}", "(objectClass=posixAccount)", attributes=["uid", "sambaNTPassword"])
+            return {str(e.uid): bool(e.entry_attributes_as_dict.get("sambaNTPassword")) for e in c_.entries}
+        assert wait_for(lambda: set(seen(dn1, P1)) == {"alice", "jsmith", "mlee"}), seen(dn1, P1)
+        assert seen(dn1, P1)["alice"], "with its Samba password"
+        assert seen(dn2, P2) == {}, "the other server sees nobody"
+        s1 = Connection(srv, dn1, P1, auto_bind=True)
+        s1.search(f"ou=groups,{base}", "(cn=alice)", attributes=["gidNumber"])
+        assert s1.entries, "its members' private groups too"
+        s1.search(base, "(uid=carol)", attributes=["uid"])
+        assert s1.entries == [], "not a member"
+        assert not s1.compare(f"uid=carol,ou=people,{base}", "uid", "carol"), "compare: no such entry"
+        # Writes: only its members' Samba attributes, and the domain.
+        assert s1.modify(f"uid=alice,ou=people,{base}", {"sambaBadPasswordCount": [("MODIFY_REPLACE", ["0"])]})
+        assert not s1.modify(f"uid=carol,ou=people,{base}", {"sambaBadPasswordCount": [("MODIFY_REPLACE", ["1"])]})
+        assert s1.result["description"] == "noSuchObject", s1.result
+        assert not s1.modify(f"uid=alice,ou=people,{base}", {"sambaNTPassword": [("MODIFY_REPLACE", ["00" * 16])]})
+        # A group's new member reaches the server within seconds, with no change to the server.
+        cli("group", "add", "--group", "devs", "--uid", "carol")
+        assert wait_for(lambda: "carol" in seen(dn1, P1)), "joined devs"
+        cli("group", "rm", "--group", "devs", "--uid", "carol")
+        assert wait_for(lambda: "carol" not in seen(dn1, P1))
+        # A renamed group stays on the server.
+        cli("group", "rename", "--group", "devs", "--to", "developers")
+        assert "groups:   developers" in cli("samba-server", "ls")
+        cli("group", "rename", "--group", "developers", "--to", "devs")
+        # Disabled: binds refused, everything kept; enabled again: the same view.
+        assert "disabled" in cli("samba-server", "disable", "--fqdn", F1)
+        assert "(already)" in cli("samba-server", "disable", "--fqdn", F1)
+        assert wait_for(lambda: not Connection(srv, dn1, P1).bind())
+        ls = cli("samba-server", "ls")
+        assert "filesrv.contoso.com  (DISABLED)" in ls and "users:    alice" in ls and "groups:   devs" in ls, ls
+        cli("samba-server", "enable", "--fqdn", F1)
+        assert wait_for(lambda: Connection(srv, dn1, P1).bind())
+        assert set(seen(dn1, P1)) == {"alice", "jsmith", "mlee"}
+        rows = Store(cfg["db_path"]).bind_log(200, who=dn1)
+        assert any(r["reason"] == "Samba server disabled" for r in rows), rows[:5]
+        assert any(r["ok"] for r in rows)
+        # The deprecated config.yaml role samba still sees everyone.
+        assert "carol" in {str(e.uid) for e in [entry("carol", Connection(srv, f"cn=samba,{base}", smb_admin_pw,
+                                                                            auto_bind=True))] if e}
+        # The tab.
+        page = admin.get("/admin?tab=samba").data.decode()
+        labels = re.findall(r'<label for="tab-(\w+)">', page)
+        assert labels.index("samba") == labels.index("directory") - 1, labels
+        panel = page.split('id="panel-samba"')[1].split("</section>")[0]
+        assert dn1 in panel and "media box" in panel and "3 accounts" in panel, panel[:2000]
+        assert "pbkdf2_hmac" in panel and "smbpasswd -w" in panel, "the hash command"
+        assert "cn=samba,dc=contoso,dc=com" in panel and "deprecated" in panel, "the old bind account is listed"
+        stored = {sv["fqdn"]: sv["pw_hash"] for sv in Store(cfg["db_path"]).samba_servers()}
+        assert P1 not in panel and stored[F1].split("$")[3] not in page, "neither the password nor the hash is shown"
+        r = admin.post("/admin/samba/enable", data={"csrf": "nope", "fqdn": F2, "enabled": "0"})
+        assert r.status_code == 400
+        tok = csrf_of(page)
+        r = admin.post("/admin/samba/enable", data={"csrf": tok, "fqdn": F2, "enabled": "0"})
+        assert "media.contoso.com: disabled" in unquote_plus(r.headers["Location"])
+        r = admin.post("/admin/samba/member/add", data={"csrf": tok, "fqdn": F2, "uid": "bob"})
+        assert r.headers["Location"].endswith("#samba-members-media.contoso.com"), r.headers["Location"]
+        r = admin.post("/admin/samba/member/add", data={"csrf": tok, "fqdn": F2, "group": "tools"})
+        assert "added group tools" in unquote_plus(r.headers["Location"])
+        r = admin.post("/admin/samba/member/remove", data={"csrf": tok, "fqdn": F2, "group": "tools"})
+        r = admin.post("/admin/samba/hash", data={"csrf": tok, "fqdn": F2, "hash": "nonsense"})
+        assert "not a bind password hash" in r.data.decode()
+        r = admin.post("/admin/samba/add", data={"csrf": tok, "fqdn": "print.contoso.com", "hash": ""})
+        assert "Give it a bind password hash" in unquote_plus(r.headers["Location"])
+        r = admin.post("/admin/samba/remove", data={"csrf": tok, "fqdn": "print.contoso.com"})
+        assert "Removed Samba server print.contoso.com" in unquote_plus(r.headers["Location"])
+        r = admin.post("/admin/samba/enable", data={"csrf": tok, "fqdn": F2, "enabled": "1"})
+        assert wait_for(lambda: set(seen(dn2, P2)) == {"bob"})
+        s2 = Connection(srv, dn2, P2, auto_bind=True)
+        s2.search(f"ou=groups,{base}", "(cn=devs)", attributes=["memberUid", "gidNumber"])
+        assert s2.entries and not s2.entries[0].entry_attributes_as_dict.get("memberUid"), \
+            "devs is there, but none of its members are bob's"
+        audit = admin.get("/admin/audit?event=samba_server_member_added").data.decode()
+        assert "added to Samba server" in audit and "filesrv.contoso.com: group devs" in audit
+        assert "media.contoso.com: user bob" in admin.get("/admin/audit?uid=bob").data.decode()
+        for ev in ("samba_server_added", "samba_server_disabled", "samba_server_enabled", "samba_server_hash_set",
+                   "samba_server_removed", "samba_server_member_removed"):
+            assert "Samba server" in admin.get(f"/admin/audit?event={ev}").data.decode(), ev
+        # Removed: can't bind.
+        cli("samba-server", "rm", "--fqdn", F2)
+        assert wait_for(lambda: not Connection(srv, dn2, P2).bind())
+        assert "no Samba server" in run_cli_err(cfg_path, env, "samba-server", "enable", "--fqdn", F2)
 
         # --- Retired numbers are never reissued ---
         cli("group", "add", "--group", "tools", "--uid", "bob")

@@ -111,6 +111,17 @@ CREATE TABLE IF NOT EXISTS bind_log (
     host TEXT, ok INTEGER NOT NULL, reason TEXT
 );
 CREATE INDEX IF NOT EXISTS bind_log_who ON bind_log (who);
+-- Samba servers (the Samba servers tab): each binds as cn=<fqdn>,ou=samba,<base>
+-- with its own password, whose PBKDF2 hash it made itself, and sees only its
+-- members: the users listed, and the current members of the groups listed.
+CREATE TABLE IF NOT EXISTS samba_servers (
+    fqdn TEXT PRIMARY KEY, description TEXT, pw_hash TEXT, enabled INTEGER NOT NULL DEFAULT 1,
+    hash_set_at REAL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS samba_server_members (
+    fqdn TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('user', 'group')), name TEXT NOT NULL,
+    PRIMARY KEY (fqdn, kind, name)
+);
 -- Each account's last good and last failed bind, for the Directory tab.
 CREATE TABLE IF NOT EXISTS user_binds (
     uid TEXT PRIMARY KEY, ok_at REAL, ok_host TEXT, fail_at REAL, fail_host TEXT, fail_reason TEXT
@@ -134,6 +145,11 @@ CREATE TABLE IF NOT EXISTS sync_state (
 OWN_PASSWORD_VIA = ("pdbedit-import", "shadow-import")
 
 UID_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+# A Samba server's name: a fully qualified domain name, in lower case.
+FQDN_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+# A bind password hash, as passwords.hash_password makes it, with at least as many rounds.
+BIND_HASH_RE = re.compile(r"^pbkdf2_sha256\$(\d+)\$([0-9a-f]{32,})\$([0-9a-f]{64})$")
+MIN_BIND_HASH_ROUNDS = 600_000
 
 
 def norm_guid(value):
@@ -396,7 +412,14 @@ class Store:
     def _leave_groups(self, c, r, source):
         """A deleted (retired) account leaves every shared group it was in: a later
         account of the same name mustn't inherit its access. Each group's removal
-        is audited on the account, as group_members_removed."""
+        is audited on the account, as group_members_removed. It leaves every Samba
+        server's members too."""
+        for m in c.execute("SELECT fqdn FROM samba_server_members WHERE kind='user' AND name=?",
+                           (r["uid"],)).fetchall():
+            c.execute("DELETE FROM samba_server_members WHERE fqdn=? AND kind='user' AND name=?",
+                      (m["fqdn"], r["uid"]))
+            self._audit(c, r["tid"], r["oid"], r["uid"], "samba_server_member_removed", source,
+                        f"{m['fqdn']}: user {r['uid']} (account deleted)")
         left = []
         for g in c.execute("SELECT name, members FROM posix_groups").fetchall():
             members = json.loads(g["members"])
@@ -905,9 +928,148 @@ class Store:
                 raise ValueError(f"{name!r} is already called that")
             self._check_name_free(c, new)
             c.execute("UPDATE posix_groups SET name=? WHERE name=?", (new, name))
+            # Samba servers that list the group keep it under its new name.
+            c.execute("UPDATE samba_server_members SET name=? WHERE kind='group' AND name=?", (new, name))
             self._audit(c, None, None, None, "group_renamed", source, f"{name} -> {new} gid={g['gid_number']}")
             self._bump(c)
         return g["gid_number"]
+
+    # ---- Samba servers ------------------------------------------------------
+    @staticmethod
+    def check_bind_hash(pw_hash):
+        """The hash, stripped, if it's a PBKDF2 bind password hash strong enough; else ValueError."""
+        h = (pw_hash or "").strip()
+        m = BIND_HASH_RE.match(h)
+        if not m:
+            raise ValueError("not a bind password hash: expected pbkdf2_sha256$<rounds>$<salt>$<hash>, "
+                             "as the command on the Samba servers tab makes")
+        if int(m.group(1)) < MIN_BIND_HASH_ROUNDS:
+            raise ValueError(f"the hash has {int(m.group(1))} rounds; at least {MIN_BIND_HASH_ROUNDS} are needed")
+        return h
+
+    @staticmethod
+    def _fqdn(fqdn):
+        f = (fqdn or "").strip().rstrip(".").lower()
+        if not FQDN_RE.match(f):
+            raise ValueError(f"not a fully qualified domain name: {fqdn!r}")
+        return f
+
+    def _server(self, c, fqdn):
+        r = c.execute("SELECT * FROM samba_servers WHERE fqdn=?", (self._fqdn(fqdn),)).fetchone()
+        if not r:
+            raise ValueError(f"no Samba server {fqdn!r}")
+        return r
+
+    def samba_servers(self):
+        """Every Samba server with its members (users and groups, sorted)."""
+        with self._conn() as c:
+            servers = [dict(r) for r in c.execute("SELECT * FROM samba_servers ORDER BY fqdn")]
+            for s in servers:
+                rows = c.execute("SELECT kind, name FROM samba_server_members WHERE fqdn=?", (s["fqdn"],)).fetchall()
+                s["users"] = self._sorted_members(r["name"] for r in rows if r["kind"] == "user")
+                s["groups"] = self._sorted_members(r["name"] for r in rows if r["kind"] == "group")
+        return servers
+
+    def add_samba_server(self, fqdn, pw_hash=None, description=None, source=None):
+        """A new Samba server, enabled, with no members. With no hash it can't bind yet."""
+        f = self._fqdn(fqdn)
+        h = self.check_bind_hash(pw_hash) if pw_hash else None
+        now = time.time()
+        with self._conn() as c:
+            if c.execute("SELECT 1 FROM samba_servers WHERE fqdn=?", (f,)).fetchone():
+                raise ValueError(f"there's already a Samba server {f!r}")
+            c.execute("INSERT INTO samba_servers (fqdn, description, pw_hash, enabled, hash_set_at, created_at) "
+                      "VALUES (?,?,?,1,?,?)", (f, (description or "").strip() or None, h, now if h else None, now))
+            self._audit(c, None, None, None, "samba_server_added", source,
+                        f"{f}" + ("" if h else " (no bind password hash yet)"))
+            self._bump(c)
+        return f
+
+    def set_samba_server_hash(self, fqdn, pw_hash, source=None):
+        h = self.check_bind_hash(pw_hash)
+        with self._conn() as c:
+            s = self._server(c, fqdn)
+            c.execute("UPDATE samba_servers SET pw_hash=?, hash_set_at=? WHERE fqdn=?", (h, time.time(), s["fqdn"]))
+            self._audit(c, None, None, None, "samba_server_hash_set", source,
+                        s["fqdn"] + (" (replaced the old one)" if s["pw_hash"] else ""))
+            self._bump(c)
+
+    def set_samba_server_enabled(self, fqdn, enabled, source=None):
+        """Enable or disable a server; nothing else about it changes. Returns
+        False if it already was."""
+        with self._conn() as c:
+            s = self._server(c, fqdn)
+            if bool(s["enabled"]) == bool(enabled):
+                return False
+            c.execute("UPDATE samba_servers SET enabled=? WHERE fqdn=?", (1 if enabled else 0, s["fqdn"]))
+            self._audit(c, None, None, None, "samba_server_enabled" if enabled else "samba_server_disabled",
+                        source, s["fqdn"])
+            self._bump(c)
+        return True
+
+    def remove_samba_server(self, fqdn, source=None):
+        with self._conn() as c:
+            s = self._server(c, fqdn)
+            n = c.execute("DELETE FROM samba_server_members WHERE fqdn=?", (s["fqdn"],)).rowcount
+            c.execute("DELETE FROM samba_servers WHERE fqdn=?", (s["fqdn"],))
+            self._audit(c, None, None, None, "samba_server_removed", source, f"{s['fqdn']} ({n} members)")
+            self._bump(c)
+
+    def samba_server_add_members(self, fqdn, users=(), groups=(), source=None):
+        """Let a server see these accounts, and the members of these POSIX
+        groups. All or nothing: an unknown name raises ValueError. Returns
+        (users added, groups added), leaving out those already there."""
+        with self._conn() as c:
+            s = self._server(c, fqdn)
+            for u in users:
+                if not c.execute("SELECT 1 FROM accounts WHERE uid=?", (u,)).fetchone():
+                    raise ValueError(f"no account {u!r}")
+            for g in groups:
+                self._group(c, g)
+            done = ([], [])
+            for kind, names, out in (("user", users, done[0]), ("group", groups, done[1])):
+                for n in dict.fromkeys(names):
+                    if c.execute("INSERT OR IGNORE INTO samba_server_members VALUES (?,?,?)",
+                                 (s["fqdn"], kind, n)).rowcount:
+                        out.append(n)
+                        a = c.execute("SELECT tid, oid FROM accounts WHERE uid=?", (n,)).fetchone() \
+                            if kind == "user" else None
+                        self._audit(c, a["tid"] if a else None, a["oid"] if a else None,
+                                    n if kind == "user" else None, "samba_server_member_added", source,
+                                    f"{s['fqdn']}: {kind} {n}")
+            if done[0] or done[1]:
+                self._bump(c)
+        return done
+
+    def samba_server_remove_members(self, fqdn, users=(), groups=(), source=None):
+        """Returns (users removed, groups removed): those that were members."""
+        with self._conn() as c:
+            s = self._server(c, fqdn)
+            done = ([], [])
+            for kind, names, out in (("user", users, done[0]), ("group", groups, done[1])):
+                for n in dict.fromkeys(names):
+                    if c.execute("DELETE FROM samba_server_members WHERE fqdn=? AND kind=? AND name=?",
+                                 (s["fqdn"], kind, n)).rowcount:
+                        out.append(n)
+                        a = c.execute("SELECT tid, oid FROM accounts WHERE uid=?", (n,)).fetchone() \
+                            if kind == "user" else None
+                        self._audit(c, a["tid"] if a else None, a["oid"] if a else None,
+                                    n if kind == "user" else None, "samba_server_member_removed", source,
+                                    f"{s['fqdn']}: {kind} {n}")
+            if done[0] or done[1]:
+                self._bump(c)
+        return done
+
+    def last_binds(self, whos):
+        """{who: (ts, host)} of each one's last good bind in the bind log."""
+        out = {}
+        with self._conn() as c:
+            for w in whos:
+                r = c.execute("SELECT ts, host FROM bind_log WHERE who=? AND ok=1 ORDER BY ts DESC LIMIT 1",
+                              (w,)).fetchone()
+                if r:
+                    out[w] = (r["ts"], r["host"])
+        return out
 
     def group_add_members(self, name, uids, source=None):
         """Add accounts to a group. Each must be an account in the directory.

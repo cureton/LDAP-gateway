@@ -337,6 +337,7 @@ The `/admin` page has four tabs:
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
 | **POSIX users** | Each account's login shell and home directory (edit) | `user set` |
 | **POSIX groups** | Shared groups and their members (add, remove, create, rename), and user private groups | `group` |
+| **Samba servers** | Each Samba server, its bind DN and hash, its members (users and groups), enabled or disabled, its last bind; and any deprecated `role: samba` bind accounts | `samba-server` |
 | **Directory** | every POSIX account published, linked or not: the result | `map ls` |
 
 **Audit log**, at the top of `/admin`, shows the `audit` table, newest
@@ -397,7 +398,8 @@ password.
 
 | Bind | Sees | Can write |
 |---|---|---|
-| `role: samba` (Samba's `ldap admin dn`) | everything, including `sambaNTPassword` | `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`, the `sambaNext*Rid` counters |
+| a Samba server (`cn=<fqdn>,ou=samba,…`, from the Samba servers tab) | its members only (users listed, and members of groups listed), including `sambaNTPassword`; their private groups; shared groups listing only its members; the domain entry | its members' `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`; the `sambaNext*Rid` counters |
+| `role: samba` in config.yaml (deprecated) | everything, including `sambaNTPassword` | the same Samba attributes, for every account |
 | `role: reader` (SSSD etc.) | POSIX and Samba attributes, no hashes | nothing |
 | a user (`uid=alice,ou=people,…`) | same as reader | nothing |
 | anonymous | rootDSE only (unless `allow_anonymous`) | nothing |
@@ -420,7 +422,7 @@ gecos: Alice Angstrom,,,,tid=11111111-2222-3333-4444-555555555555 oid=aaaaaaaa-0
 mail: alice@contoso.com          userPrincipalName: alice@contoso.com   (linked accounts)
 sambaSID: S-1-5-21-…-3002        sambaPrimaryGroupSID: S-1-5-21-…-3003
 sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
-sambaNTPassword: 8846F7EA…       (role: samba only)
+sambaNTPassword: 8846F7EA…       (Samba servers, and role: samba, only)
 ```
 
 ### One SAM domain under any name
@@ -464,6 +466,8 @@ merged.
 - **Settings entra-ldap doesn't use** are listed as "not used by
   entra-ldap": a misspelt name, or one that has been retired, such as
   `samba.domain` or `posix.uid_range`.
+- **Deprecated settings** are listed too: each bind account with
+  `role: samba` (see [Samba file server](#samba-file-server)).
 
 It reads the files as they are now. The service read them when it last
 started, so after an edit, restart it (`systemctl restart entra-ldap`) for
@@ -906,6 +910,25 @@ portal has no port of its own.
 
 ## Samba file server
 
+Each Samba server is added on the **Samba servers** tab of `/admin` (or
+with `entra-ldap samba-server`), by its fully qualified domain name. It binds
+as `cn=<fqdn>,ou=samba,<base>` and sees only its **members**: the users
+listed, and whoever is in the POSIX groups listed at the time. A change to a
+group, or to a server's list, reaches it within about 2 seconds, as does a
+member's new password.
+
+1. **Its bind password.** On the Samba server, run the command the tab shows
+   (`entra-ldap samba-server hash-command` prints it too). It's plain
+   python3, needing nothing from entra-ldap: it asks for a new password
+   twice and prints its PBKDF2 hash. Paste the hash on the tab (**Set
+   hash…**) or `entra-ldap samba-server set-hash --fqdn F --hash -`. The
+   password stays on the server: give Samba the same one with
+   `smbpasswd -w`. Hashes must be `pbkdf2_sha256` with at least 600,000
+   rounds.
+2. **Its members.** **Members…** on the tab, or
+   `entra-ldap samba-server add-member --fqdn F --uid alice --group devs`.
+3. **Its smb.conf:**
+
 ```ini
 [global]
   netbios name = FILESRV          # any name: entra-ldap answers to it
@@ -915,10 +938,33 @@ portal has no port of its own.
   ldap suffix = dc=contoso,dc=com
   ldap user suffix = ou=people
   ldap group suffix = ou=groups
-  ldap admin dn = cn=samba,dc=contoso,dc=com
+  ldap admin dn = cn=filesrv.contoso.com,ou=samba,dc=contoso,dc=com
   ldap passwd sync = no
 ```
-Then run `smbpasswd -w <samba bind password>` once on that server.
+Then run `smbpasswd -w <its bind password>` once on that server.
+
+A server's writes (lockout counts, logon times, the lock bit) are accepted
+only for its members. **Disable** refuses its binds ("Samba server
+disabled" in the bind log) and keeps its hash and members, so **Enable**
+puts it back exactly as it was. **Remove** deletes it with its hash and
+members. Every change is in the audit log ("Samba server added", "added to
+Samba server" and so on), and each server's last bind is on the tab.
+
+```
+entra-ldap samba-server ls
+entra-ldap samba-server add --fqdn filesrv.contoso.com [--hash HASH] [--description TEXT]
+entra-ldap samba-server set-hash --fqdn filesrv.contoso.com --hash -     # read from standard input
+entra-ldap samba-server add-member|rm-member --fqdn F [--uid U]... [--group G]...
+entra-ldap samba-server disable|enable|rm --fqdn filesrv.contoso.com
+```
+
+**Moving from `role: samba`.** A config.yaml bind account with `role: samba`
+still works in this release, seeing every account, but it's deprecated and
+goes in a later release; the service log, `entra-ldap config` and the tab
+say so, and the tab lists each one with its last bind. For each server: add
+it on the tab with a hash and members, change its `ldap admin dn` and run
+`smbpasswd -w` with the new password, check its last bind on the tab, then
+remove its account from config.yaml.
 
 Samba also has to resolve `alice` as a Unix user. Point SSSD at the same LDAP
 with the `reader` account:

@@ -50,10 +50,11 @@ password_policy:                 # enforced by the portal and the passwd command
 access:
   allow_anonymous: false
   allow_user_binds: true         # uid=<u>,ou=people,<base> + portal password
-  # Accounts for SSSD and Samba. Make a hash with "entra-ldap hash-password",
+  # Accounts for SSSD and the like. Make a hash with "entra-ldap hash-password",
   # then list them, with your base DN, for example in config.d/60-binds.yaml:
   #   access:
   #     bind_accounts:
   #       - {dn: "cn=sssd,dc=contoso,dc=com", role: reader, password_hash: "pbkdf2_sha256$..."}
-  #       - {dn: "cn=samba,dc=contoso,dc=com", role: samba, password_hash: "pbkdf2_sha256$..."}
+  # Samba servers are added on the admin page's Samba servers tab, each with
+  # its own bind account. (role: samba here still works but is deprecated.)
   bind_accounts: []

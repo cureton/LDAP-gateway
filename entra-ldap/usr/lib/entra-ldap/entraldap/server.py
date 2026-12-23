@@ -5,7 +5,11 @@ answers to whatever name Samba asks for, with the one persistent domain SID.
 Users and groups are the same whichever Samba server reads them.
 
 Views (chosen per connection after bind):
-  role "samba"  - full tree incl. sambaNTPassword; may write Samba runtime attrs
+  Samba server  - cn=<fqdn>,ou=samba,<base>, from the Samba servers tab: only its
+                  members (users listed, and members of groups listed), with
+                  sambaNTPassword; may write their Samba runtime attrs
+  role "samba"  - (config.yaml, deprecated) full tree incl. sambaNTPassword; may
+                  write Samba runtime attrs
   role "reader" - posix + samba attrs, no password hashes
   user bind     - same as reader (uid=<u>,ou=people,<base> with portal password)
   anonymous     - rootDSE only, unless access.allow_anonymous
@@ -25,7 +29,7 @@ from pyasn1.error import PyAsn1Error
 from . import dn as dnlib
 from . import ldapasn1 as A
 from . import unixcrypt
-from .config import check_password, stale_after, vault
+from .config import SAMBA_ROLE_DEPRECATED, check_password, samba_server_dn, stale_after, vault
 from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
 from .store import Store
@@ -172,6 +176,9 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, grou
     return tree
 
 
+EMPTY_TREE = Directory()
+
+
 # --------------------------------------------------------------------------- #
 # Directory state, sync and Samba writes
 # --------------------------------------------------------------------------- #
@@ -190,6 +197,11 @@ class Gateway:
         self.domain_template = None  # domain_attrs(), once republish has the SID
         self.domain_names = set()    # names answered to so far (logged once each)
         self.bind_accounts = [(dnlib.parse(a["dn"]), a) for a in cfg["access"]["bind_accounts"]]
+        for a in cfg["access"]["bind_accounts"]:
+            if a.get("role") == "samba":
+                log.warning("%s: %s", a["dn"], SAMBA_ROLE_DEPRECATED)
+        self.samba_servers = {}   # bind DN (parsed) -> server, from the Samba servers tab
+        self.server_trees = {}    # fqdn -> what that server sees (enabled servers only)
         self.clients = {t["tenant_id"]: GraphClient(
             t["tenant_id"], t["client_id"], t["client_secret"],
             authority=t.get("authority", "https://login.microsoftonline.com"),
@@ -270,10 +282,34 @@ class Gateway:
         self.rows_by_uid = {r["uid"].casefold(): r for r in rows}
         self.active_by_uid = {r["uid"].casefold(): r for r in rows if r["active"]}
         self.tree, self.secret_tree = tree, secret_tree
+        self._publish_samba_servers(rows, sid, groups)
         summary = (len(rows), len(self.active_by_uid), len(groups))
         (log.info if summary != getattr(self, "_last_summary", None) else log.debug)(
             "published %d accounts (%d active), %d imported groups", *summary)
         self._last_summary = summary
+
+    def samba_server_dn(self, fqdn):
+        return samba_server_dn(self.cfg, fqdn)
+
+    def _publish_samba_servers(self, rows, sid, groups):
+        """What each enabled Samba server sees: its members' entries, with their NT
+        hashes, their private groups, and the shared groups with only those
+        members. Members are the users listed and the current members of the
+        groups listed, so a change to a group reaches its servers here too."""
+        by_name = {g["name"]: g for g in groups}
+        servers, trees = {}, {}
+        for srv in self.store.samba_servers():
+            servers[dnlib.parse(self.samba_server_dn(srv["fqdn"]))] = srv
+            if not srv["enabled"]:
+                continue
+            members = set(srv["users"])
+            for g in srv["groups"]:
+                members.update(by_name.get(g, {}).get("members", ()))
+            visible = [r for r in rows if r["uid"] in members]
+            names = {r["uid"] for r in visible}
+            seen = [{**g, "members": [m for m in g["members"] if m in names]} for g in groups]
+            trees[srv["fqdn"]] = build_tree(self.cfg, visible, sid, self.vault, include_secrets=True, groups=seen)
+        self.samba_servers, self.server_trees = servers, trees
 
     @staticmethod
     def _canon_domain_attr(a):
@@ -358,6 +394,7 @@ class Connection:
     def __init__(self, gw, reader, writer):
         self.gw, self.reader, self.writer = gw, reader, writer
         self.role = None  # None | "reader" | "samba" | "user"
+        self.server = None  # a Samba server's fqdn, when one bound (role "samba")
         self.bound_dn = None  # who bound, for "Who am I?"; None: anonymous
         self.peer = writer.get_extra_info("peername")
 
@@ -451,6 +488,8 @@ class Connection:
             raise LDAPError(A.INSUFFICIENT_ACCESS_RIGHTS, "bind required")
 
     def _tree(self):
+        if self.server:  # only its members; nothing once it's disabled or removed
+            return self.gw.server_trees.get(self.server) or EMPTY_TREE
         return self.gw.secret_tree if self.role == "samba" else self.gw.tree
 
     @staticmethod
@@ -464,7 +503,7 @@ class Connection:
     async def _bind(self, mid, req):
         """Every bind, good or failed, goes in the service log, bind.log and the
         bind_log table (see _note_bind), whoever it's by."""
-        self.role = self.bound_dn = None
+        self.role = self.bound_dn = self.server = None
         name = bytes(req["name"])
         who = _printable(name)
         if int(req["version"]) != 3:
@@ -494,6 +533,22 @@ class Connection:
 
         # PBKDF2 is deliberately slow: check in a worker thread so one bind
         # never stalls every other client.
+        srv = self.gw.samba_servers.get(dn)
+        if srv is not None:
+            sdn = self.gw.samba_server_dn(srv["fqdn"])
+            if not srv["enabled"]:
+                await self._note_bind(sdn, False, "Samba server disabled")
+                raise LDAPError(A.INVALID_CREDENTIALS)
+            if not srv["pw_hash"]:
+                await self._note_bind(sdn, False, "no bind password hash set for this Samba server")
+                raise LDAPError(A.INVALID_CREDENTIALS)
+            if not await asyncio.to_thread(check_password, pw, srv["pw_hash"]):
+                await self._note_bind(sdn, False, "wrong password", warn=True)
+                raise LDAPError(A.INVALID_CREDENTIALS)
+            self.role, self.server, self.bound_dn = "samba", srv["fqdn"], sdn
+            await self._note_bind(sdn, True, None)
+            await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
+            return
         for acct_dn, acct in self.gw.bind_accounts:
             if acct_dn == dn:
                 if not await asyncio.to_thread(check_password, pw, acct["password_hash"]):
@@ -605,6 +660,8 @@ class Connection:
         if self.role != "samba":
             raise LDAPError(A.UNWILLING_TO_PERFORM, "read-only; passwords are changed in the portal")
         dn = self._dn(req["object"])
+        if self.server and self.gw.domain_name_of(dn) is None and self._tree().get(dn) is None:
+            raise LDAPError(A.NO_SUCH_OBJECT, "no such entry")  # not one of its members
         changes = {}
         for ch in req["changes"]:
             name = A.text(ch["modification"]["type"])

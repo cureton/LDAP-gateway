@@ -10,6 +10,17 @@ entra-ldap (1.13.0) unstable; urgency=medium
     entra-ldap status shows (each tenant's sync, error and disconnected
     deadline) plus the directory's counts, the POSIX password lock and the
     work waiting on the other tabs.
+  * Samba servers tab, and entra-ldap samba-server: each Samba server binds
+    with its own account, cn=<fqdn>,ou=samba,<base>, and sees only its
+    members: the users listed and the current members of the POSIX groups
+    listed, with their Samba passwords; it can write only their lockout and
+    logon data. The server makes its own bind password and gives the
+    gateway only its PBKDF2 hash (the tab shows the command). A server can
+    be disabled and enabled again without losing its hash or members.
+    Changes reach LDAP within seconds and are audited.
+  * role: samba bind accounts in config.yaml still work, seeing every
+    account, but are deprecated and go in a later release: the service log,
+    entra-ldap config and the tab say so. Move each server to the tab.
 
  -- David Cureton <david.cureton@dcureton.com>  Wed, 23 Dec 2026 07:20:13 +1100
 

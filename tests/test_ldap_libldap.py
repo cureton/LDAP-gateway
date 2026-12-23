@@ -42,6 +42,7 @@ USERS = [
 ALICE_PW = "Correct-Horse-42"
 READER_PW = "reader-secret"
 SAMBA_PW = "samba-secret"
+SERVER, SERVER_PW = "filesrv.contoso.com", "server-secret"
 
 
 class FakeGraph(BaseHTTPRequestHandler):
@@ -514,6 +515,23 @@ def check(uri, port):
         {f"sambaDomainName=CURETONTRIXIE,{BASE}": {"sambaNextRid": ["4242"]}}
     assert s.modify(f"sambaDomainName=X,{BASE}", [("sambaSID", ["S-1-5-21-1-2-3"])]) == 53
     s.close()
+
+    # A Samba server on the tab: its own bind DN, only its members, their hashes.
+    v = Client(uri)
+    sdn = f"cn={SERVER},ou=samba,{BASE}"
+    assert v.bind(sdn, "wrong") == 49
+    assert v.bind(sdn, SERVER_PW) == 0
+    assert v.whoami() == (0, f"dn:{sdn}"), v.whoami()
+    rc, r = v.search(BASE, 2, "(objectClass=posixAccount)", ["uid", "sambaNTPassword"])
+    assert rc == 0 and r == {f"uid=alice,{PEOPLE}": {"uid": ["alice"], "sambaNTPassword": [nt_hash(ALICE_PW)]}}, r
+    assert v.search(f"uid=bob,{PEOPLE}", 0, "(objectClass=*)")[0] == 32, "not a member: no such object"
+    assert v.compare(f"uid=bob,{PEOPLE}", "uid", "bob") == 32
+    assert v.modify(f"uid=bob,{PEOPLE}", [("sambaBadPasswordCount", ["1"])]) == 32
+    assert v.modify(f"uid=alice,{PEOPLE}", [("sambaBadPasswordCount", ["1"])]) == 0
+    assert v.modify(f"uid=alice,{PEOPLE}", [("sambaBadPasswordCount", ["0"])]) == 0
+    assert list(v.search(BASE, 2, dom("FILESRV"), ["1.1"])[1]) == [f"sambaDomainName=FILESRV,{BASE}"]
+    v.close()
+
     r = Client(uri)
     assert r.bind(f"cn=sssd,{BASE}", READER_PW) == 0
     assert list(r.search(BASE, 2, dom("FILESRV"), ["1.1"])[1]) == [f"sambaDomainName=FILESRV,{BASE}"]
@@ -552,6 +570,8 @@ def main():
         for oid, uid in ((ALICE, "alice"), (BOB, "bob"), (CAROL, "carol")):
             store.allocate(TID, oid, uid, (1001, 59999), [], source="test")
         store.set_password("alice", Vault(private_key=key).seal(nt_hash(ALICE_PW)), hash_password(ALICE_PW), via="test")
+        store.add_samba_server(SERVER, hash_password(SERVER_PW), source="test")
+        store.samba_server_add_members(SERVER, ["alice"], source="test")
         proc, uri, port = start(tmp, env, graph_url, tls)
         try:
             check(uri, port)

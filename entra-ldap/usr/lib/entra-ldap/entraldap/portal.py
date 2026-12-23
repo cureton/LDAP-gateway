@@ -16,7 +16,7 @@ import urllib.parse
 from flask import Flask, abort, g, redirect, render_template_string, request, session, url_for
 
 from . import unixcrypt
-from .config import sealer, stale_after, sync_status
+from .config import SAMBA_HASH_COMMAND, samba_server_dn, sealer, stale_after, sync_status
 from .passwords import hash_password, nt_hash, policy_errors
 from .legacy import match
 from .proxyauth import CLAIMS_HEADER, SECRET_HEADER, parse_claims, proxy_trusted
@@ -120,16 +120,17 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .panel{display:none;border-top-left-radius:0}
  #tab-status:checked~.tabbar label[for=tab-status],
  #tab-link:checked~.tabbar label[for=tab-link],#tab-setup:checked~.tabbar label[for=tab-setup],
- #tab-users:checked~.tabbar label[for=tab-users],
+ #tab-users:checked~.tabbar label[for=tab-users],#tab-samba:checked~.tabbar label[for=tab-samba],
  #tab-directory:checked~.tabbar label[for=tab-directory],#tab-groups:checked~.tabbar label[for=tab-groups]{color:var(--fg);background:#fff;border-color:var(--line);border-bottom-color:#fff}
  #tab-status:checked~#panel-status,
  #tab-link:checked~#panel-link,#tab-setup:checked~#panel-setup,
- #tab-users:checked~#panel-users,
+ #tab-users:checked~#panel-users,#tab-samba:checked~#panel-samba,
  #tab-directory:checked~#panel-directory,#tab-groups:checked~#panel-groups{display:block}
  #tab-status:focus-visible~.tabbar label[for=tab-status],
  #tab-link:focus-visible~.tabbar label[for=tab-link],#tab-setup:focus-visible~.tabbar label[for=tab-setup],
  #tab-directory:focus-visible~.tabbar label[for=tab-directory],
  #tab-users:focus-visible~.tabbar label[for=tab-users],
+ #tab-samba:focus-visible~.tabbar label[for=tab-samba],
  #tab-groups:focus-visible~.tabbar label[for=tab-groups]{outline:2px solid var(--accent)}
  .filter{margin:0 0 12px;color:var(--muted)}.filter label{margin-left:12px;color:var(--accent);cursor:pointer}
  #who-all:checked~.filter label[for=who-all],#who-members:checked~.filter label[for=who-members],
@@ -148,6 +149,14 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
  .btn-secondary{display:inline-block;padding:6px 12px;border:1px solid #d2d2d7;border-radius:6px;color:var(--fg);background:#fff;font-weight:600;text-decoration:none}
  a.edit-open{color:var(--accent)}
+ .modal-box.wide{width:620px}
+ .modal-box code.cmd{display:block;white-space:pre-wrap;word-break:break-all;background:#f5f5f7;padding:8px;border-radius:6px;font-size:12px}
+ .modal-box textarea{width:100%;font:12px ui-monospace,monospace;margin-top:3px}
+ .modal-box form.member-row{display:inline-flex;align-items:center;gap:2px;margin:0 6px 4px 0}
+ .modal-box form.member-row button{padding:0 6px;background:none;color:var(--muted);font-weight:400}
+ .modal-box form.add-row{display:flex;gap:6px;margin:6px 0}
+ .pill.off{background:#f0f0f2;color:var(--muted)}
+ #samba-servers td.actions form{margin:0}#samba-servers button.link{font-size:inherit}
  details.undo form{margin:8px 0 4px}details.undo p{margin:0;font-size:12px}
  button.danger{background:var(--bad)}
  details.undo form{flex-wrap:wrap}
@@ -385,6 +394,113 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   {% else %}<p class="muted">No accounts yet.</p>{% endif %}
 </section>
 
+<section class="panel" id="panel-samba">
+  <h2>Samba servers</h2>
+  <p class="sub">Each Samba server binds with its own account and sees only its members: the users listed, and whoever is in the POSIX groups listed at the time. Their Samba passwords come with them. A server makes its own bind password: only the hash is given here. Changes reach LDAP within seconds and are written to the audit log.</p>
+  <p><a href="#samba-add" class="edit-open">Add a Samba server…</a></p>
+  {% if samba_servers %}
+  <table id="samba-servers"><tr><th>Server</th><th>Status</th><th>Bind DN</th><th>Bind password</th><th>Members</th><th>Last bind</th><th></th></tr>
+  {% for sv in samba_servers %}
+    <tr><td>{{ sv.fqdn }}{% if sv.description %}<br><span class="muted small">{{ sv.description }}</span>{% endif %}</td>
+      <td>{% if sv.enabled %}<span class="pill active">enabled</span>{% else %}<span class="pill off">disabled</span>{% endif %}</td>
+      <td><code class="small">{{ sv.dn }}</code></td>
+      <td>{% if sv.pw_hash %}hash set<br><span class="muted small">{{ sv.hash_set_fmt }}</span>{% else %}<span class="pill inactive">no hash: can't bind</span>{% endif %}</td>
+      <td>{{ sv.member_count }} account{{ '' if sv.member_count == 1 else 's' }}
+        {% if sv.users %}<br><span class="muted small">users: {{ sv.users|join(', ') }}</span>{% endif %}
+        {% if sv.groups %}<br><span class="muted small">groups: {{ sv.groups|join(', ') }}</span>{% endif %}</td>
+      <td>{% if sv.last_bind %}{{ sv.last_bind }}<br><span class="muted small">from {{ sv.last_host }}</span>{% else %}<span class="muted">never</span>{% endif %}</td>
+      <td class="actions">
+        <a href="#samba-members-{{ sv.fqdn }}" class="edit-open">Members…</a><br>
+        <a href="#samba-hash-{{ sv.fqdn }}" class="edit-open">Set hash…</a><br>
+        <form method="post" action="{{ url_for('admin_samba_enable') }}">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
+          <input type="hidden" name="enabled" value="{{ '0' if sv.enabled else '1' }}">
+          <button type="submit" class="link">{{ 'Disable' if sv.enabled else 'Enable' }}</button></form>
+        <a href="#samba-remove-{{ sv.fqdn }}" class="edit-open">Remove…</a></td></tr>
+  {% endfor %}</table>
+  {% else %}<p class="muted">No Samba servers yet.</p>{% endif %}
+  {% if samba_legacy %}
+  <h2 class="section">Bind accounts in config.yaml with role samba (deprecated)</h2>
+  <p class="sub">These still see every account and its Samba password. <code>role: samba</code> goes in a later release: add each server above, point it at its new bind DN, check its last bind here, then remove its account from config.yaml.</p>
+  <table id="samba-legacy"><tr><th>Bind DN</th><th>Last bind</th></tr>
+  {% for l in samba_legacy %}<tr><td><code class="small">{{ l.dn }}</code></td>
+    <td>{% if l.last_bind %}{{ l.last_bind }} <span class="muted small">from {{ l.last_host }}</span>{% else %}<span class="muted">never</span>{% endif %}</td></tr>{% endfor %}
+  </table>
+  {% endif %}
+
+  {% macro hash_help() -%}
+    <p class="muted small">On the Samba server, run this. It asks for a new bind password and prints its hash; paste the hash here. Then give Samba the same password with <code>smbpasswd -w</code>. The password stays on the server.</p>
+    <code class="cmd">{{ samba_hash_command }}</code>
+  {%- endmacro %}
+  <div class="modal" id="samba-add" role="dialog" aria-modal="true" aria-labelledby="samba-add-title">
+    <a href="#samba-servers" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+    <div class="modal-box wide">
+      <h3 id="samba-add-title">Add a Samba server</h3>
+      <form method="post" action="{{ url_for('admin_samba_add') }}" class="edit-user">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label>Fully qualified domain name<input name="fqdn" required placeholder="filesrv.{{ domain_hint }}" maxlength="253"></label>
+        <label>Description (optional)<input name="description" maxlength="200"></label>
+        {{ hash_help() }}
+        <label>Bind password hash (optional: it can't bind until it has one)<textarea name="hash" rows="2" spellcheck="false" autocomplete="off"></textarea></label>
+        <p class="muted small">It starts enabled, with no members. Its bind DN is <code>cn=&lt;name&gt;,ou=samba,{{ base_dn }}</code>.</p>
+        <div class="modal-actions"><a href="#samba-servers" class="btn-secondary">Cancel</a><button type="submit">Add</button></div>
+      </form>
+    </div>
+  </div>
+  {% for sv in samba_servers %}
+  <div class="modal" id="samba-hash-{{ sv.fqdn }}" role="dialog" aria-modal="true" aria-labelledby="samba-hash-{{ sv.fqdn }}-title">
+    <a href="#samba-servers" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+    <div class="modal-box wide">
+      <h3 id="samba-hash-{{ sv.fqdn }}-title">Bind password for {{ sv.fqdn }}</h3>
+      <p class="muted small">Bind DN: <code>{{ sv.dn }}</code>{% if sv.pw_hash %}. A new hash replaces the one set {{ sv.hash_set_fmt }}: the server's old password stops working.{% endif %}</p>
+      <form method="post" action="{{ url_for('admin_samba_hash') }}" class="edit-user">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
+        {{ hash_help() }}
+        <label>Bind password hash<textarea name="hash" rows="2" required spellcheck="false" autocomplete="off"></textarea></label>
+        <div class="modal-actions"><a href="#samba-servers" class="btn-secondary">Cancel</a><button type="submit">Save</button></div>
+      </form>
+    </div>
+  </div>
+  <div class="modal" id="samba-members-{{ sv.fqdn }}" role="dialog" aria-modal="true" aria-labelledby="samba-members-{{ sv.fqdn }}-title">
+    <a href="#samba-servers" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+    <div class="modal-box wide">
+      <h3 id="samba-members-{{ sv.fqdn }}-title">Members of {{ sv.fqdn }}</h3>
+      <p class="muted small">It sees {{ sv.member_count }} account{{ '' if sv.member_count == 1 else 's' }}{% if sv.visible %}: {{ sv.visible|join(', ') }}{% endif %}.</p>
+      <p><b>Users</b><br>{% for m in sv.users %}<form method="post" action="{{ url_for('admin_samba_member_remove') }}" class="member-row">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
+          <input type="hidden" name="uid" value="{{ m }}"><span>{{ m }}</span>
+          <button type="submit" title="remove {{ m }}" aria-label="remove user {{ m }} from {{ sv.fqdn }}">×</button></form>{% else %}<span class="muted">none</span>{% endfor %}</p>
+      <form method="post" action="{{ url_for('admin_samba_member_add') }}" class="add-row">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
+        <input name="uid" list="account-names" autocomplete="off" placeholder="username" required aria-label="user to add to {{ sv.fqdn }}">
+        <button type="submit">Add user</button></form>
+      <p><b>POSIX groups</b><br>{% for gname in sv.groups %}<form method="post" action="{{ url_for('admin_samba_member_remove') }}" class="member-row">
+          <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
+          <input type="hidden" name="group" value="{{ gname }}"><span>{{ gname }}</span>
+          <span class="muted small">({{ sv.group_members[gname]|join(', ') or 'no members' }})</span>
+          <button type="submit" title="remove {{ gname }}" aria-label="remove group {{ gname }} from {{ sv.fqdn }}">×</button></form>{% else %}<span class="muted">none</span>{% endfor %}</p>
+      <form method="post" action="{{ url_for('admin_samba_member_add') }}" class="add-row">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
+        <input name="group" list="group-names" autocomplete="off" placeholder="group" required aria-label="group to add to {{ sv.fqdn }}">
+        <button type="submit">Add group</button></form>
+      <div class="modal-actions"><a href="#samba-servers" class="btn-secondary">Close</a></div>
+    </div>
+  </div>
+  <div class="modal" id="samba-remove-{{ sv.fqdn }}" role="dialog" aria-modal="true" aria-labelledby="samba-remove-{{ sv.fqdn }}-title">
+    <a href="#samba-servers" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+    <div class="modal-box">
+      <h3 id="samba-remove-{{ sv.fqdn }}-title">Remove {{ sv.fqdn }}?</h3>
+      <p class="muted small">Its bind account, hash and member list are deleted, and it can no longer bind. To stop it for a while instead, Disable keeps all of that.</p>
+      <form method="post" action="{{ url_for('admin_samba_remove') }}" class="edit-user">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
+        <div class="modal-actions"><a href="#samba-servers" class="btn-secondary">Cancel</a><button type="submit" class="danger">Remove</button></div>
+      </form>
+    </div>
+  </div>
+  {% endfor %}
+  <datalist id="group-names">{% for gname in group_names %}<option value="{{ gname }}">{% endfor %}</datalist>
+</section>
+
 <section class="panel" id="panel-groups">
   {% macro members_cell(g) -%}
       <td class="members">{% for m in g.members %}<form method="post" action="{{ url_for('admin_group_remove') }}" class="member">
@@ -480,6 +596,10 @@ AUDIT_EVENTS = {
     "posix_passwords_locked": "all POSIX passwords locked", "posix_passwords_unlocked": "all POSIX passwords unlocked",
     "group_created": "group created", "group_renamed": "group renamed", "account_edited": "account edited", "group_members_added": "added to group",
     "group_members_removed": "removed from group",
+    "samba_server_added": "Samba server added", "samba_server_removed": "Samba server removed",
+    "samba_server_enabled": "Samba server enabled", "samba_server_disabled": "Samba server disabled",
+    "samba_server_hash_set": "Samba server bind password set",
+    "samba_server_member_added": "added to Samba server", "samba_server_member_removed": "removed from Samba server",
     "entra_sync": "Entra sync: changes", "entra_changed": "changed in Entra",
     "entra_sync_failed": "Entra sync failing", "entra_sync_stale": "Entra sync stale: accounts inactive",
     "entra_sync_recovered": "Entra sync working again",
@@ -789,9 +909,27 @@ def create_app(cfg, store=None, vlt=None):
             fmt = lambda ts: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "never"  # noqa: E731
             s["last_success_text"], s["last_attempt_text"] = fmt(s["last_success"]), fmt(s["last_attempt"])
             s["line"] = s["text"].format(deadline=fmt(s["deadline"]))
+        samba_servers = store.samba_servers()
+        by_group = {g["name"]: g["members"] for g in groups}
+        sdns = {sv["fqdn"]: samba_server_dn(cfg, sv["fqdn"]) for sv in samba_servers}
+        legacy = [a["dn"] for a in cfg["access"]["bind_accounts"] if a.get("role") == "samba"]
+        last = store.last_binds(list(sdns.values()) + legacy)
+        fmt_min = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))  # noqa: E731
+        for sv in samba_servers:
+            sv["dn"] = sdns[sv["fqdn"]]
+            sv["hash_set_fmt"] = fmt_min(sv["hash_set_at"]) if sv.get("hash_set_at") else ""
+            sv["group_members"] = {g: by_group.get(g, []) for g in sv["groups"]}
+            seen = set(sv["users"]).union(*sv["group_members"].values())
+            sv["visible"] = sorted((u for u in seen if u in by_uid), key=str.casefold)
+            sv["member_count"] = len(sv["visible"])
+            lb = last.get(sv["dn"])
+            sv["last_bind"], sv["last_host"] = (fmt_min(lb[0]), lb[1]) if lb else (None, None)
+        samba_legacy = [{"dn": dn, "last_bind": fmt_min(last[dn][0]) if dn in last else None,
+                         "last_host": last[dn][1] if dn in last else None} for dn in legacy]
         tabs = [("status", "Status", len(sync)), ("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
                 ("users", "POSIX users", len(accounts)),
-                ("groups", "POSIX groups", len(shared_groups) + len(user_groups)), ("directory", "Directory", len(accounts))]
+                ("groups", "POSIX groups", len(shared_groups) + len(user_groups)),
+                ("samba", "Samba servers", len(samba_servers)), ("directory", "Directory", len(accounts))]
         px = cfg["posix"]
         for a in accounts:
             a["home_default"] = px["home_template"].format(uid=a["uid"])
@@ -807,6 +945,10 @@ def create_app(cfg, store=None, vlt=None):
         return render_template_string(ADMIN_PAGE, accounts=accounts, unallocated=unalloc, imported=imported,
                                       shared_groups=shared_groups, user_groups=user_groups,
                                       account_names={a["uid"] for a in accounts},
+                                      samba_servers=samba_servers, samba_legacy=samba_legacy,
+                                      samba_hash_command=SAMBA_HASH_COMMAND, base_dn=cfg["base_dn"],
+                                      domain_hint=".".join(p.split("=", 1)[1] for p in cfg["base_dn"].split(",")),
+                                      group_names=sorted(by_group, key=str.casefold),
                                       posix_locked_all=store.posix_passwords_locked(),
                                       shadow_on=cfg["shadow"]["enabled"],
                                       tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,
@@ -981,6 +1123,74 @@ def create_app(cfg, store=None, vlt=None):
         except ValueError as err:
             return render_admin(error=f"Could not rename {name}: {err}", tab="groups")
         return redirect(url_for("admin", tab="groups", ok=f"Renamed group {name} to {new} (gid {gid})."))
+
+    # ---- Samba servers ----------------------------------------------------
+    def samba_form():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        return u, request.form.get("fqdn", "").strip()
+
+    def samba_done(msg):
+        return redirect(url_for("admin", tab="samba", ok=msg))
+
+    @app.post("/admin/samba/add")
+    def admin_samba_add():
+        u, fqdn = samba_form()
+        h = request.form.get("hash", "").strip()
+        try:
+            f = store.add_samba_server(fqdn, h or None, request.form.get("description"), source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not add {fqdn}: {err}", tab="samba")
+        return samba_done(f"Added Samba server {f}." + ("" if h else " Give it a bind password hash before it can bind."))
+
+    @app.post("/admin/samba/hash")
+    def admin_samba_hash():
+        u, fqdn = samba_form()
+        try:
+            store.set_samba_server_hash(fqdn, request.form.get("hash", ""), source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not set {fqdn}'s hash: {err}", tab="samba")
+        return samba_done(f"{fqdn}: bind password hash set.")
+
+    @app.post("/admin/samba/enable")
+    def admin_samba_enable():
+        u, fqdn = samba_form()
+        on = request.form.get("enabled") == "1"
+        try:
+            store.set_samba_server_enabled(fqdn, on, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=str(err), tab="samba")
+        return samba_done(f"{fqdn}: {'enabled' if on else 'disabled: its binds are refused; its hash and members are kept'}.")
+
+    @app.post("/admin/samba/remove")
+    def admin_samba_remove():
+        u, fqdn = samba_form()
+        try:
+            store.remove_samba_server(fqdn, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=str(err), tab="samba")
+        return samba_done(f"Removed Samba server {fqdn}.")
+
+    def samba_members(add):
+        u, fqdn = samba_form()
+        uid, group = request.form.get("uid", "").strip(), request.form.get("group", "").strip()
+        fn = store.samba_server_add_members if add else store.samba_server_remove_members
+        try:
+            users, groups = fn(fqdn, [uid] if uid else [], [group] if group else [], source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"{fqdn}: {err}", tab="samba")
+        what = ", ".join([f"user {x}" for x in users] + [f"group {x}" for x in groups])
+        return redirect(url_for("admin", tab="samba", ok=f"{fqdn}: {'added' if add else 'removed'} {what}."
+                                if what else f"{fqdn}: nothing changed.") + f"#samba-members-{fqdn}")
+
+    @app.post("/admin/samba/member/add")
+    def admin_samba_member_add():
+        return samba_members(True)
+
+    @app.post("/admin/samba/member/remove")
+    def admin_samba_member_remove():
+        return samba_members(False)
 
     @app.post("/admin/posix-lock")
     def admin_posix_lock():

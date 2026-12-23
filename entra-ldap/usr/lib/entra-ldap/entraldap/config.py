@@ -74,6 +74,25 @@ DEFAULTS = {
 }
 
 
+# A config.yaml bind account with role samba still works, but Samba servers now
+# belong on the portal's Samba servers tab, each with its own bind account.
+SAMBA_ROLE_DEPRECATED = ("role samba in config.yaml is deprecated and goes in a later release: "
+                         "add the server on the Samba servers tab")
+
+# Run on a Samba server to make its bind password's hash: plain python3, no
+# entra-ldap needed. The password stays there (smbpasswd -w); only the hash
+# is given to the gateway.
+SAMBA_HASH_COMMAND = (
+    "python3 -c 'import getpass,hashlib,os; p=getpass.getpass(\"Bind password: \"); "
+    "assert p==getpass.getpass(\"Again: \"), \"the passwords differ\"; s=os.urandom(16); "
+    "print(\"pbkdf2_sha256$600000$\"+s.hex()+\"$\"+hashlib.pbkdf2_hmac(\"sha256\",p.encode(),s,600000).hex())'")
+
+
+def samba_server_dn(cfg, fqdn):
+    """The DN a Samba server on the Samba servers tab binds as."""
+    from .dn import escape_value
+    return f"cn={escape_value(fqdn)},ou=samba,{cfg['base_dn']}"
+
 def _merge(base, over):
     out = dict(base)
     for k, v in (over or {}).items():

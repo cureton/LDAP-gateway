@@ -197,6 +197,7 @@ def _print_config(args):
         sys.exit(f"can't read {e.filename}: {e.strerror}")
     here = os.path.dirname(os.path.abspath(args.config))
     unused = config_mod.unused(cfg)
+    deprecated = [a.get("dn") for a in cfg["access"]["bind_accounts"] if a.get("role") == "samba"]
     for t in cfg["tenants"]:
         if "client_secret" in t:
             t["client_secret"] = "(set)" if t["client_secret"] else "(not set)"
@@ -210,6 +211,8 @@ def _print_config(args):
         print(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000), end="")
         for k in unused:
             print(f"# not used by entra-ldap: {k}")
+        for dn in deprecated:
+            print(f"# deprecated: {dn}: {config_mod.SAMBA_ROLE_DEPRECATED}")
         return 0
 
     def leaves(d, prefix=""):
@@ -231,6 +234,8 @@ def _print_config(args):
     width = max(len(f"{k}: {v}") for k, v, _ in rows)
     for k, v, o in rows:
         print(f"{k}: {v}".ljust(min(width, 70)) + f"  # {o}")
+    for dn in deprecated:
+        print(f"# deprecated: {dn}: {config_mod.SAMBA_ROLE_DEPRECATED}")
     return 0
 
 
@@ -350,6 +355,27 @@ def main(argv=None):
         ga = gp.add_parser(verb, help=what)
         ga.add_argument("--group", required=True)
         ga.add_argument("--uid", required=True, action="append", help="username; repeat for several")
+    sp = sub.add_parser("samba-server", help="Samba servers: each binds with its own account and sees "
+                        "only its members").add_subparsers(dest="scmd", required=True)
+    sp.add_parser("ls", help="list the Samba servers, their members and last binds")
+    sp.add_parser("hash-command", help="print the command to run on a Samba server to make its bind password's hash")
+    sa = sp.add_parser("add", help="add a Samba server, enabled, with no members")
+    sa.add_argument("--fqdn", required=True, help="the server's fully qualified domain name")
+    sa.add_argument("--hash", help="its bind password's hash (from hash-command); '-': read it from standard input")
+    sa.add_argument("--description")
+    sh = sp.add_parser("set-hash", help="give a Samba server a new bind password hash")
+    sh.add_argument("--fqdn", required=True)
+    sh.add_argument("--hash", required=True, help="the hash (from hash-command); '-': read it from standard input")
+    for verb, what in (("enable", "let a Samba server bind again, as it was"),
+                       ("disable", "refuse a Samba server's binds; its hash and members are kept"),
+                       ("rm", "remove a Samba server and its members")):
+        sp.add_parser(verb, help=what).add_argument("--fqdn", required=True)
+    for verb, what in (("add-member", "let a Samba server see accounts, or the members of POSIX groups"),
+                       ("rm-member", "stop a Samba server seeing accounts or groups")):
+        sm = sp.add_parser(verb, help=what)
+        sm.add_argument("--fqdn", required=True)
+        sm.add_argument("--uid", action="append", default=[], help="username; repeat for several")
+        sm.add_argument("--group", action="append", default=[], help="POSIX group; repeat for several")
     pp = sub.add_parser("posix-password", help="lock or unlock POSIX passwords (Linux and NIS password "
                         "logins; Samba is unaffected)").add_subparsers(dest="ppcmd", required=True)
     pp.add_parser("status", help="show whether all, or which, POSIX passwords are locked")
@@ -620,6 +646,59 @@ def main(argv=None):
             elif args.gcmd == "rm":
                 removed = store.group_remove_members(args.group, args.uid, source="cli")
                 print(f"{args.group}: removed {', '.join(removed)}" if removed else f"{args.group}: not members")
+        except ValueError as err:
+            sys.exit(str(err))
+
+    elif args.cmd == "samba-server":
+        def read_hash(h):
+            return sys.stdin.readline().strip() if h == "-" else h
+        try:
+            if args.scmd == "ls":
+                servers = store.samba_servers()
+                dns = {sv["fqdn"]: config_mod.samba_server_dn(cfg, sv["fqdn"]) for sv in servers}
+                last = store.last_binds(dns.values())
+                for sv in servers:
+                    lb = last.get(dns[sv["fqdn"]])
+                    print(f"{sv['fqdn']}  ({'enabled' if sv['enabled'] else 'DISABLED'})"
+                          + (f"  {sv['description']}" if sv["description"] else ""))
+                    print(f"  bind DN:  {dns[sv['fqdn']]}")
+                    print(f"  hash:     " + (f"set {datetime.datetime.fromtimestamp(sv['hash_set_at']):%Y-%m-%d %H:%M}"
+                                             if sv["pw_hash"] else "not set: it can't bind"))
+                    print(f"  users:    {', '.join(sv['users']) or '-'}")
+                    print(f"  groups:   {', '.join(sv['groups']) or '-'}")
+                    print(f"  last bind: " + (f"{datetime.datetime.fromtimestamp(lb[0]):%Y-%m-%d %H:%M} from {lb[1]}"
+                                              if lb else "never"))
+                old = [a["dn"] for a in cfg["access"]["bind_accounts"] if a.get("role") == "samba"]
+                for dn in old:
+                    lb = store.last_binds([dn]).get(dn)
+                    print(f"{dn}  (config.yaml role samba: deprecated)  last bind: "
+                          + (f"{datetime.datetime.fromtimestamp(lb[0]):%Y-%m-%d %H:%M} from {lb[1]}" if lb else "never"))
+                if not servers and not old:
+                    print("no Samba servers")
+            elif args.scmd == "hash-command":
+                print(config_mod.SAMBA_HASH_COMMAND)
+            elif args.scmd == "add":
+                f = store.add_samba_server(args.fqdn, read_hash(args.hash) if args.hash else None,
+                                           args.description, source="cli")
+                print(f"added Samba server {f}: it binds as {config_mod.samba_server_dn(cfg, f)}"
+                      + ("" if args.hash else "; give it a hash with set-hash before it can bind"))
+            elif args.scmd == "set-hash":
+                store.set_samba_server_hash(args.fqdn, read_hash(args.hash), source="cli")
+                print(f"{args.fqdn}: bind password hash set")
+            elif args.scmd in ("enable", "disable"):
+                changed = store.set_samba_server_enabled(args.fqdn, args.scmd == "enable", source="cli")
+                print(f"{args.fqdn}: {args.scmd}d" + ("" if changed else " (already)"))
+            elif args.scmd == "rm":
+                store.remove_samba_server(args.fqdn, source="cli")
+                print(f"removed Samba server {args.fqdn}")
+            elif args.scmd in ("add-member", "rm-member"):
+                if not args.uid and not args.group:
+                    sys.exit("give --uid or --group")
+                fn = store.samba_server_add_members if args.scmd == "add-member" else store.samba_server_remove_members
+                users, groups = fn(args.fqdn, args.uid, args.group, source="cli")
+                what = [f"user {u}" for u in users] + [f"group {g}" for g in groups]
+                verb = "added" if args.scmd == "add-member" else "removed"
+                print(f"{args.fqdn}: {verb} {', '.join(what)}" if what else f"{args.fqdn}: nothing to change")
         except ValueError as err:
             sys.exit(str(err))
 

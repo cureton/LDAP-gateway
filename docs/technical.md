@@ -985,12 +985,32 @@ puts it back exactly as it was. **Remove** deletes it with its hash and
 members. Every change is in the audit log ("Samba server added", "added to
 Samba server" and so on), and each server's last bind is on the tab.
 
+**Unix IDs: nobody, for a server whose uid numbers differ.** Some servers
+share only usernames with the directory: they have their own `/etc/passwd`
+(or another directory) with different uid and gid numbers. Set such a server's
+**Unix IDs…** to **Nobody (65534)** (or `samba-server set-unix-ids --fqdn F
+--ids nobody`) and every `uidNumber` and `gidNumber` in its view, users' and
+groups', is 65534, Debian's nobody and nogroup. Then nothing on that server
+can take a uid or gid from here. Samba's `ldapsam:trusted = yes`, for
+example, reads them from LDAP instead of asking NSS. The server has to get
+the real numbers from its own NSS by username. Everything else is the same: the SIDs still come
+from the directory's numbers, so an account's SID is the same on every
+server, and its Samba password, groups and lockout count are unchanged.
+Linux clients and other servers still see the real numbers. A search by
+number on that server matches what it's shown (65534). Don't point that
+server's own SSSD at its Samba bind DN, or every user there resolves to
+nobody. The default, **From the directory**, publishes the real numbers.
+Samba's default `ldapsam` setup looks the Unix user up by name in NSS, so it
+works either way. The setting matters when the server would otherwise take
+the numbers from LDAP.
+
 ```
 entra-ldap samba-server ls
 entra-ldap samba-server add --fqdn filesrv.contoso.com [--hash HASH] [--description TEXT]
 entra-ldap samba-server set-hash --fqdn filesrv.contoso.com --hash -     # read from standard input
 entra-ldap samba-server add-member|rm-member --fqdn F [--uid U]... [--group G]...
 entra-ldap samba-server disable|enable|rm --fqdn filesrv.contoso.com
+entra-ldap samba-server set-unix-ids --fqdn filesrv.contoso.com --ids nobody|directory
 ```
 
 **Moving from `role: samba`.** A config.yaml bind account with `role: samba`

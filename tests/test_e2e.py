@@ -1021,6 +1021,42 @@ def test_end_to_end():
         cli("group", "rename", "--group", "devs", "--to", "developers")
         assert "groups:   developers" in cli("samba-server", "ls")
         cli("group", "rename", "--group", "developers", "--to", "devs")
+        # Unix IDs: nobody. A server whose own uid numbers differ sees 65534 in every
+        # uidNumber and gidNumber, and takes the real ones from its NSS by name.
+        def ids(dn, pw, flt="(uid=alice)", attrs=("uidNumber", "gidNumber", "sambaSID", "sambaPrimaryGroupSID")):
+            c_ = Connection(srv, dn, pw, auto_bind=True)
+            c_.search(base, flt, attributes=list(attrs))
+            return [{k: (int(v[0]) if k.endswith("Number") else v[0]) for k, v in e.entry_attributes_as_dict.items() if v}
+                    for e in c_.entries]
+        real = ids(dn1, P1)[0]
+        assert real["uidNumber"] != 65534 and "unix ids: from the directory" in cli("samba-server", "ls")
+        assert "uid and gid numbers nobody (65534)" in cli("samba-server", "set-unix-ids", "--fqdn", F1, "--ids", "nobody")
+        assert "(already)" in cli("samba-server", "set-unix-ids", "--fqdn", F1, "--ids", "nobody")
+        assert "invalid choice" in run_cli_err(cfg_path, env, "samba-server", "set-unix-ids", "--fqdn", F1, "--ids", "root")
+        assert wait_for(lambda: ids(dn1, P1)[0]["uidNumber"] == 65534)
+        nob = ids(dn1, P1)[0]
+        assert nob["gidNumber"] == 65534 and (nob["sambaSID"], nob["sambaPrimaryGroupSID"]) == \
+            (real["sambaSID"], real["sambaPrimaryGroupSID"]), "SIDs don't change"
+        groups_seen = ids(dn1, P1, "(objectClass=posixGroup)", ("cn", "gidNumber"))
+        assert groups_seen and all(g["gidNumber"] == 65534 for g in groups_seen), groups_seen
+        assert ids(dn1, P1, "(uidNumber=65534)") and not ids(dn1, P1, f"(uidNumber={real['uidNumber']})"), \
+            "searches see what's published"
+        sssd_view = Connection(srv, f"cn=sssd,{base}", "s3cret", auto_bind=True)
+        sssd_view.search(base, "(uid=alice)", attributes=["uidNumber"])
+        assert int(sssd_view.entries[0].uidNumber.value) == real["uidNumber"], "Linux clients: the real numbers"
+        assert "unix ids: nobody (65534)" in cli("samba-server", "ls")
+        assert "nobody" in Store(cfg["db_path"]).audit_log(1, event="samba_server_unix_ids")[0]["detail"]
+        cli("samba-server", "set-unix-ids", "--fqdn", F1, "--ids", "directory")
+        # A database from before the setting gets it, as 'directory', when next opened.
+        old_db = os.path.join(tmp, "old.sqlite")
+        o_ = sqlite3.connect(old_db)
+        o_.execute("CREATE TABLE samba_servers (fqdn TEXT PRIMARY KEY, description TEXT, pw_hash TEXT, "
+                   "enabled INTEGER NOT NULL DEFAULT 1, hash_set_at REAL, created_at REAL NOT NULL)")
+        o_.execute("INSERT INTO samba_servers VALUES ('old.contoso.com', NULL, NULL, 1, NULL, 0)")
+        o_.commit(); o_.close()
+        assert [sv["unix_ids"] for sv in Store(old_db).samba_servers()] == ["directory"]
+        assert [sv["unix_ids"] for sv in Store(old_db).samba_servers()] == ["directory"], "and opens again"
+        assert wait_for(lambda: ids(dn1, P1)[0]["uidNumber"] == real["uidNumber"])
         # Disabled: binds refused, everything kept; enabled again: the same view.
         assert "disabled" in cli("samba-server", "disable", "--fqdn", F1)
         assert "(already)" in cli("samba-server", "disable", "--fqdn", F1)
@@ -1067,6 +1103,17 @@ def test_end_to_end():
         r = admin.post("/admin/samba/member/add", data={"csrf": tok, "fqdn": F2, "group": "tools"})
         assert "added group tools" in unquote_plus(r.headers["Location"])
         r = admin.post("/admin/samba/member/remove", data={"csrf": tok, "fqdn": F2, "group": "tools"})
+        assert f'<a href="#samba-ids-{F2}" class="edit-open">Unix IDs…</a>' in panel
+        ids_box = panel.split(f'id="samba-ids-{F2}"')[1].split('<div class="modal"')[0]
+        assert 'value="directory" checked' in ids_box and "Don't point the server's own SSSD" in ids_box
+        r = admin.post("/admin/samba/unix-ids", data={"csrf": tok, "fqdn": F2, "unix_ids": "nobody"})
+        assert "media.contoso.com: uid and gid numbers nobody (65534)" in unquote_plus(r.headers["Location"])
+        p2 = admin.get("/admin?tab=samba").data.decode().split('id="panel-samba"')[1]
+        assert 'value="nobody" checked' in p2.split(f'id="samba-ids-{F2}"')[1].split('<div class="modal"')[0]
+        assert "uid/gid: nobody" in p2.split(f"<tr><td>{F2}")[1].split("</tr>")[0]
+        assert "must be one of" in admin.post("/admin/samba/unix-ids", data={"csrf": tok, "fqdn": F2,
+                                                                           "unix_ids": "0"}).data.decode()
+        admin.post("/admin/samba/unix-ids", data={"csrf": tok, "fqdn": F2, "unix_ids": "directory"})
         r = admin.post("/admin/samba/hash", data={"csrf": tok, "fqdn": F2, "hash": "nonsense"})
         assert "not a bind password hash" in r.data.decode()
         r = admin.post("/admin/samba/add", data={"csrf": tok, "fqdn": "print.contoso.com", "hash": ""})

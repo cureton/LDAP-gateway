@@ -1,3 +1,16 @@
+entra-ldap (1.14.0) unstable; urgency=medium
+
+  * Samba servers: a Unix IDs setting per server (Unix IDs... on the tab, or
+    entra-ldap samba-server set-unix-ids --ids nobody|directory). With
+    nobody, every uidNumber and gidNumber the server sees, users' and
+    groups', is 65534, so it can't take them from LDAP and must get them from
+    its own NSS by username: for a server whose only common entry with the
+    directory is the username. SIDs, passwords and what other servers and
+    Linux clients see don't change. The default is the directory's numbers,
+    as before. A database from before gains the setting when next opened.
+
+ -- David Cureton <david.cureton@dcureton.com>  Thu, 24 Dec 2026 15:05:50 +1100
+
 entra-ldap (1.13.1) unstable; urgency=medium
 
   * Samba servers tab: Members... suggests, for each server, only the users

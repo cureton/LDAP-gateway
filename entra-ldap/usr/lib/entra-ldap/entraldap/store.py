@@ -125,7 +125,11 @@ CREATE INDEX IF NOT EXISTS failed_logins_uid ON failed_logins (uid);
 -- members: the users listed, and the current members of the groups listed.
 CREATE TABLE IF NOT EXISTS samba_servers (
     fqdn TEXT PRIMARY KEY, description TEXT, pw_hash TEXT, enabled INTEGER NOT NULL DEFAULT 1,
-    hash_set_at REAL, created_at REAL NOT NULL
+    hash_set_at REAL, created_at REAL NOT NULL,
+    -- 'directory': its view has the accounts' and groups' uid and gid numbers;
+    -- 'nobody': 65534 in each, for a server whose own numbers differ (NSS gives
+    -- it the real ones by username). Added in 1.14.0: see COLUMNS_ADDED.
+    unix_ids TEXT NOT NULL DEFAULT 'directory'
 );
 CREATE TABLE IF NOT EXISTS samba_server_members (
     fqdn TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('user', 'group')), name TEXT NOT NULL,
@@ -190,6 +194,11 @@ def suggest_username(upn, display_name=None):
     return base[:32]
 
 
+# Columns added to a table after its first release, as (table, column,
+# declaration): added to a database that doesn't have them yet.
+COLUMNS_ADDED = [("samba_servers", "unix_ids", "TEXT NOT NULL DEFAULT 'directory'")]
+UNIX_ID_MODES = ("directory", "nobody")
+
 class Store:
     def __init__(self, path):
         self.path = path
@@ -210,6 +219,9 @@ class Store:
                         raise
                     time.sleep(0.1)
             c.executescript(SCHEMA)
+            for table, column, decl in COLUMNS_ADDED:  # a database made before the column
+                if column not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
         finally:
             c.close()
         if new:
@@ -1002,6 +1014,22 @@ class Store:
             self._audit(c, None, None, None, "samba_server_hash_set", source,
                         s["fqdn"] + (" (replaced the old one)" if s["pw_hash"] else ""))
             self._bump(c)
+
+    def set_samba_server_unix_ids(self, fqdn, mode, source=None):
+        """What uid and gid numbers a server's view has: 'directory' (the
+        accounts' own) or 'nobody' (65534). Returns False if it already had it."""
+        if mode not in UNIX_ID_MODES:
+            raise ValueError(f"unix ids must be one of {', '.join(UNIX_ID_MODES)}, not {mode!r}")
+        with self._conn() as c:
+            s = self._server(c, fqdn)
+            if s["unix_ids"] == mode:
+                return False
+            c.execute("UPDATE samba_servers SET unix_ids=? WHERE fqdn=?", (mode, s["fqdn"]))
+            self._audit(c, None, None, None, "samba_server_unix_ids", source,
+                        f"{s['fqdn']}: uid and gid numbers " +
+                        ("nobody (65534)" if mode == "nobody" else "from the directory"))
+            self._bump(c)
+        return True
 
     def set_samba_server_enabled(self, fqdn, enabled, source=None):
         """Enable or disable a server; nothing else about it changes. Returns

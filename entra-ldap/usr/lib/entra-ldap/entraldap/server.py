@@ -88,8 +88,17 @@ def domain_attrs(cfg, domain_sid, domain_extra=None):
     return dom
 
 
-def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, groups=()):
+# The uid and gid a server with unix_ids 'nobody' sees: Debian's nobody and nogroup.
+NOBODY_ID = 65534
+
+
+def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, groups=(), nobody_ids=False):
+    """The directory as published. nobody_ids: every uidNumber and gidNumber is
+    NOBODY_ID (for a Samba server whose own numbers differ: it gets the real
+    ones from NSS by name). SIDs still come from the real numbers, so an
+    account's SID is the same on every server."""
     base_dn, posix, smb = cfg["base_dn"], cfg["posix"], cfg["samba"]
+    num = (lambda n: str(NOBODY_ID)) if nobody_ids else str
     esc = dnlib.escape_value
     tree = Directory()
     tree.add(base_dn, {"objectClass": ["top", "dcObject", "organization"], "o": ["entra-ldap"]})
@@ -121,7 +130,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, grou
             "objectClass": ["top", "inetOrgPerson", "posixAccount"],
             "uid": [uid], "cn": [display], "sn": [r["surname"] or uid],
             "displayName": [display],
-            "uidNumber": [str(r["uid_number"])], "gidNumber": [str(gid)],
+            "uidNumber": [num(r["uid_number"])], "gidNumber": [num(gid)],
             "homeDirectory": [r["home"] or posix["home_template"].format(uid=uid)],
             "loginShell": [(r["shell"] or posix["default_shell"]) if active else posix["inactive_shell"]],
             "gecos": [gecos],
@@ -153,7 +162,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, grou
 
         if upg:
             g = {"objectClass": ["top", "posixGroup"], "cn": [uid],
-                 "gidNumber": [str(gid)], "memberUid": [uid]}
+                 "gidNumber": [num(gid)], "memberUid": [uid]}
             if samba:
                 g["objectClass"].append("sambaGroupMapping")
                 g["sambaSID"] = [f"{domain_sid}-{gid * 2 + rid_base + 1}"]
@@ -163,7 +172,7 @@ def build_tree(cfg, rows, domain_sid=None, vlt=None, include_secrets=False, grou
 
     for grp in groups:  # imported from /etc/group
         g = {"objectClass": ["top", "posixGroup"], "cn": [grp["name"]],
-             "gidNumber": [str(grp["gid_number"])]}
+             "gidNumber": [num(grp["gid_number"])]}
         if grp["members"]:
             g["memberUid"] = sorted(grp["members"], key=lambda m: (m.casefold(), m))
         if samba:
@@ -312,7 +321,8 @@ class Gateway:
             visible = [r for r in rows if r["uid"] in members]
             names = {r["uid"] for r in visible}
             seen = [{**g, "members": [m for m in g["members"] if m in names]} for g in groups]
-            trees[srv["fqdn"]] = build_tree(self.cfg, visible, sid, self.vault, include_secrets=True, groups=seen)
+            trees[srv["fqdn"]] = build_tree(self.cfg, visible, sid, self.vault, include_secrets=True, groups=seen,
+                                            nobody_ids=srv.get("unix_ids") == "nobody")
         self.samba_servers, self.server_trees = servers, trees
 
     @staticmethod

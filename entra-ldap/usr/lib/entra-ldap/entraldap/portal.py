@@ -157,7 +157,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .modal-box form.member-row button{padding:0 6px;background:none;color:var(--muted);font-weight:400}
  .modal-box form.add-row{display:flex;gap:6px;margin:6px 0}
  .pill.off{background:#f0f0f2;color:var(--muted)}
- td.dn{white-space:normal;min-width:180px}td.logins{white-space:normal;min-width:150px;max-width:220px}.nw{white-space:nowrap}.modal-box{max-height:90vh;overflow-y:auto}
+ td.dn{white-space:normal;min-width:180px}form.edit-user label.choice{display:flex;gap:10px;align-items:flex-start;margin:0 0 14px;font-size:14px;color:var(--fg,inherit)}form.edit-user label.choice input{display:inline-block;width:auto;flex:none;margin:3px 0 0}td.logins{white-space:normal;min-width:150px;max-width:220px}.nw{white-space:nowrap}.modal-box{max-height:90vh;overflow-y:auto}
  a.sort{color:inherit;text-decoration:none}a.sort:hover{color:var(--accent);text-decoration:underline}
  #samba-servers td.actions form{margin:0}#samba-servers button.link{font-size:inherit}
  details.undo form{margin:8px 0 4px}details.undo p{margin:0;font-size:12px}
@@ -411,7 +411,8 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   <table id="samba-servers"><tr><th>Server</th><th>Status</th><th>Bind DN</th><th>Bind password</th><th>Members</th><th>Last bind</th><th></th></tr>
   {% for sv in samba_servers %}
     <tr><td>{{ sv.fqdn }}{% if sv.description %}<br><span class="muted small">{{ sv.description }}</span>{% endif %}</td>
-      <td>{% if sv.enabled %}<span class="pill active">enabled</span>{% else %}<span class="pill off">disabled</span>{% endif %}</td>
+      <td>{% if sv.enabled %}<span class="pill active">enabled</span>{% else %}<span class="pill off">disabled</span>{% endif %}
+        {% if sv.unix_ids == 'nobody' %}<br><span class="muted small" title="every uidNumber and gidNumber it sees is 65534">uid/gid: nobody</span>{% endif %}</td>
       <td class="dn"><code class="small">{{ sv.dn_html }}</code></td>
       <td>{% if sv.pw_hash %}hash set<br><span class="muted small">{{ sv.hash_set_fmt }}</span>{% else %}<span class="pill inactive">no hash: can't bind</span>{% endif %}</td>
       <td class="wrap">{{ sv.member_count }} account{{ '' if sv.member_count == 1 else 's' }}
@@ -421,6 +422,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
       <td class="actions">
         <a href="#samba-members-{{ sv.fqdn }}" class="edit-open">Members…</a><br>
         <a href="#samba-hash-{{ sv.fqdn }}" class="edit-open">Set hash…</a><br>
+        <a href="#samba-ids-{{ sv.fqdn }}" class="edit-open">Unix IDs…</a><br>
         <form method="post" action="{{ url_for('admin_samba_enable') }}">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
           <input type="hidden" name="enabled" value="{{ '0' if sv.enabled else '1' }}">
@@ -496,6 +498,20 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         <button type="submit">Add group</button></form>
       <datalist id="samba-groups-{{ sv.fqdn }}">{% for gname in sv.group_choices %}<option value="{{ gname }}">{% endfor %}</datalist>
       <div class="modal-actions"><a href="#samba-servers" class="btn-secondary">Close</a></div>
+    </div>
+  </div>
+  <div class="modal" id="samba-ids-{{ sv.fqdn }}" role="dialog" aria-modal="true" aria-labelledby="samba-ids-{{ sv.fqdn }}-title">
+    <a href="#samba-servers" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+    <div class="modal-box">
+      <h3 id="samba-ids-{{ sv.fqdn }}-title">Unix IDs for {{ sv.fqdn }}</h3>
+      <form method="post" action="{{ url_for('admin_samba_unix_ids') }}" class="edit-user">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
+        <label class="choice"><input type="radio" name="unix_ids" value="directory"{% if sv.unix_ids != 'nobody' %} checked{% endif %}>
+          <span><strong>From the directory</strong><br><span class="muted small">It sees each account's and group's own uid and gid numbers, as Linux clients do.</span></span></label>
+        <label class="choice"><input type="radio" name="unix_ids" value="nobody"{% if sv.unix_ids == 'nobody' %} checked{% endif %}>
+          <span><strong>Nobody (65534)</strong><br><span class="muted small">Every uidNumber and gidNumber it sees is 65534, so Samba can't take the numbers from here: it must get them from its own NSS by username (its /etc/passwd and /etc/group, or a directory of its own). For a server whose users share only their usernames with this directory. Don't point the server's own SSSD at this bind DN, or its users all become nobody. SIDs don't change.</span></span></label>
+        <div class="modal-actions"><a href="#samba-servers" class="btn-secondary">Cancel</a><button type="submit">Save</button></div>
+      </form>
     </div>
   </div>
   <div class="modal" id="samba-remove-{{ sv.fqdn }}" role="dialog" aria-modal="true" aria-labelledby="samba-remove-{{ sv.fqdn }}-title">
@@ -608,7 +624,7 @@ AUDIT_EVENTS = {
     "group_created": "group created", "group_renamed": "group renamed", "account_edited": "account edited", "group_members_added": "added to group",
     "group_members_removed": "removed from group",
     "samba_server_added": "Samba server added", "samba_server_removed": "Samba server removed",
-    "samba_server_enabled": "Samba server enabled", "samba_server_disabled": "Samba server disabled",
+    "samba_server_unix_ids": "Samba server Unix IDs", "samba_server_enabled": "Samba server enabled", "samba_server_disabled": "Samba server disabled",
     "samba_server_hash_set": "Samba server bind password set",
     "samba_server_member_added": "added to Samba server", "samba_server_member_removed": "removed from Samba server",
     "entra_sync": "Entra sync: changes", "entra_changed": "changed in Entra",
@@ -1283,6 +1299,17 @@ def create_app(cfg, store=None, vlt=None):
         except ValueError as err:
             return render_admin(error=str(err), tab="samba")
         return samba_done(f"{fqdn}: {'enabled' if on else 'disabled: its binds are refused; its hash and members are kept'}.")
+
+    @app.post("/admin/samba/unix-ids")
+    def admin_samba_unix_ids():
+        u, fqdn = samba_form()
+        mode = request.form.get("unix_ids")
+        try:
+            changed = store.set_samba_server_unix_ids(fqdn, mode, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=str(err), tab="samba")
+        what = "nobody (65534): it takes them from its own NSS" if mode == "nobody" else "from the directory"
+        return samba_done(f"{fqdn}: uid and gid numbers {what}" + ("." if changed else " (no change)."))
 
     @app.post("/admin/samba/remove")
     def admin_samba_remove():

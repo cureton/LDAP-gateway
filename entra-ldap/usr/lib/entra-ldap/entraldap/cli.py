@@ -366,6 +366,12 @@ def main(argv=None):
     sh = sp.add_parser("set-hash", help="give a Samba server a new bind password hash")
     sh.add_argument("--fqdn", required=True)
     sh.add_argument("--hash", required=True, help="the hash (from hash-command); '-': read it from standard input")
+    su = sp.add_parser("set-unix-ids", help="what uid and gid numbers a Samba server sees: the directory's, "
+                       "or nobody's (65534), for a server whose own numbers differ")
+    su.add_argument("--fqdn", required=True)
+    su.add_argument("--ids", required=True, choices=("directory", "nobody"),
+                    help="nobody: every uidNumber and gidNumber it sees is 65534; it must get the real "
+                         "ones from its own NSS (/etc/passwd, or a directory of its own), by username")
     for verb, what in (("enable", "let a Samba server bind again, as it was"),
                        ("disable", "refuse a Samba server's binds; its hash and members are kept"),
                        ("rm", "remove a Samba server and its members")):
@@ -664,6 +670,8 @@ def main(argv=None):
                     print(f"  bind DN:  {dns[sv['fqdn']]}")
                     print(f"  hash:     " + (f"set {datetime.datetime.fromtimestamp(sv['hash_set_at']):%Y-%m-%d %H:%M}"
                                              if sv["pw_hash"] else "not set: it can't bind"))
+                    print("  unix ids: " + ("nobody (65534): uid and gid numbers come from its own NSS"
+                                            if sv["unix_ids"] == "nobody" else "from the directory"))
                     print(f"  users:    {', '.join(sv['users']) or '-'}")
                     print(f"  groups:   {', '.join(sv['groups']) or '-'}")
                     print(f"  last bind: " + (f"{datetime.datetime.fromtimestamp(lb[0]):%Y-%m-%d %H:%M} from {lb[1]}"
@@ -685,6 +693,10 @@ def main(argv=None):
             elif args.scmd == "set-hash":
                 store.set_samba_server_hash(args.fqdn, read_hash(args.hash), source="cli")
                 print(f"{args.fqdn}: bind password hash set")
+            elif args.scmd == "set-unix-ids":
+                changed = store.set_samba_server_unix_ids(args.fqdn, args.ids, source="cli")
+                print(f"{args.fqdn}: uid and gid numbers " + ("nobody (65534)" if args.ids == "nobody" else
+                                                              "from the directory") + ("" if changed else " (already)"))
             elif args.scmd in ("enable", "disable"):
                 changed = store.set_samba_server_enabled(args.fqdn, args.scmd == "enable", source="cli")
                 print(f"{args.fqdn}: {args.scmd}d" + ("" if changed else " (already)"))

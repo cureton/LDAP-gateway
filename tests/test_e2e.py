@@ -1431,6 +1431,8 @@ carol:garbage$$:19000::::::
         jsmith_g = row_of(private, "jsmith")
         assert "John Smith" in jsmith_g and 'aria-label="username to add to jsmith"' in jsmith_g, "imported: editable"
         assert "<td>mlee</td>" not in private, "mlee's primary group is users (gid 100): no private group"
+        for st_ in ("locked by admin", "not in Entra", "disabled in Entra", "not linked to Entra", "Entra sync stale"):
+            assert st_ not in shared + private, f"accounts' status isn't on the groups tab: {st_}"
         # GID is the first column, and each table is in gid order.
         for tbl in (shared, private):
             assert tbl.split("<tr>")[1].startswith("<th>GID</th><th>Group</th>"), tbl[:120]

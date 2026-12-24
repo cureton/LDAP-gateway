@@ -570,7 +570,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   <table id="user-groups"><tr><th>GID</th><th>Group</th><th>User</th><th>Members</th><th>Add member</th></tr>
   {% for g in user_groups %}
     <tr><td class="num">{{ g.gid_number }}</td><td>{{ g.name }}</td>
-      <td>{{ g.user.display_name or '' }}{% if not g.user.active %}<br><span class="muted small">{{ g.user.status }}</span>{% endif %}</td>
+      <td>{{ g.user.display_name or '' }}</td>
       {% if g.imported %}{{ members_cell(g) }}
       {% else %}<td class="members"><span class="pill-member">{{ g.name }}</span></td><td class="muted small">made with the account</td>{% endif %}</tr>
   {% endfor %}</table>

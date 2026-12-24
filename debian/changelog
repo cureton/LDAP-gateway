@@ -1,3 +1,11 @@
+entra-ldap (1.14.2) unstable; urgency=medium
+
+  * POSIX groups tab: a user private group no longer shows its user's
+    account status (such as "locked by admin"), which read as if the group
+    were locked.
+
+ -- David Cureton <david.cureton@dcureton.com>  Fri, 25 Dec 2026 10:23:21 +1100
+
 entra-ldap (1.14.1) unstable; urgency=medium
 
   * Directory and POSIX users tabs keep their sort when you come back to

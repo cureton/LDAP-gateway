@@ -1,3 +1,16 @@
+entra-ldap (1.14.1) unstable; urgency=medium
+
+  * Directory and POSIX users tabs keep their sort when you come back to
+    them: after an action such as Lock... or Save, after another tab, or on
+    a reload. Choosing a column changes it; an unknown one resets it.
+  * Admin actions no longer put their message in the address: it is shown
+    once after the redirect (from the session), so the address is just the
+    tab, and a reload or bookmark doesn't show it again.
+  * Directory tab: a POSIX password that is the hash imported from
+    /etc/shadow is labelled "Imported shadow".
+
+ -- David Cureton <david.cureton@dcureton.com>  Fri, 25 Dec 2026 10:16:03 +1100
+
 entra-ldap (1.14.0) unstable; urgency=medium
 
   * Samba servers: a Unix IDs setting per server (Unix IDs... on the tab, or

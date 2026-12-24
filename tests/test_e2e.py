@@ -10,6 +10,7 @@ Run:  python tests/test_e2e.py      (Samba part is skipped if smbd is absent;
 """
 import json
 import getpass
+import html
 import os
 import re
 import shutil
@@ -332,6 +333,13 @@ def samba_check(tmp, ldap_port, smb_admin_pw):
         smbd.wait(timeout=5)
 
 
+def said(client, r):
+    """The message the admin page shows after an action: follow its redirect."""
+    assert r.status_code == 302 and "ok=" not in r.headers["Location"], r.headers.get("Location")
+    page = client.get(r.headers["Location"]).data.decode()
+    return html.unescape(page.split('class="msg okm">')[1].split("</div>")[0]) if 'class="msg okm">' in page else ""
+
+
 def test_end_to_end():
     graph = HTTPServer(("127.0.0.1", 0), FakeEntra)
     threading.Thread(target=graph.serve_forever, daemon=True).start()
@@ -524,18 +532,19 @@ def test_end_to_end():
         guests = admin.get("/admin?who=guests").data.decode()
         assert 'id="who-guests" checked' in guests and 'id="who-all" checked' not in guests, guests
         r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "mlee", "to": "mary.lee@contoso.com"})
-        assert r.status_code == 302 and "uid+1005" in r.headers["Location"], r.headers.get("Location")
-        assert "tab=link" in r.headers["Location"], "back to the tab the link was made on"
+        assert r.status_code == 302 and r.headers["Location"] == "/admin?tab=link", \
+            "back to the tab the link was made on; the message isn't in the address"
         page = admin.get(r.headers["Location"]).data.decode()
-        assert open_tab(page) == ["link"] and "Linked mlee" in page, page
+        assert open_tab(page) == ["link"] and "Linked mlee (uid 1005)" in page, page
+        assert "Linked mlee" not in admin.get(r.headers["Location"]).data.decode(), "shown once, not on a reload"
         assert (tab_count(page, "link"), tab_count(page, "setup")) == (1, 4), page
         assert 'value="alice"' in page
         r = admin.post("/admin/link", data={"csrf": csrf_of(page), "uid": "olduser", "to": "nobody@contoso.com"})
         assert "No Entra user" in r.data.decode() and open_tab(r.data.decode()) == ["link"]
         r = admin.post("/admin/allocate", data={"csrf": csrf_of(page), "tid": TID, "oid": ALICE, "uid": "alice"})
-        assert r.status_code == 302 and "uid+1001" in r.headers["Location"], r.headers.get("Location")
-        assert "tab=setup" in r.headers["Location"], "back to the tab the allocation was made on"
+        assert r.status_code == 302 and r.headers["Location"] == "/admin?tab=setup", r.headers.get("Location")
         page = admin.get(r.headers["Location"]).data.decode()
+        assert "uid 1001" in page.split('class="msg okm">')[1].split("</div>")[0]
         assert open_tab(page) == ["setup"] and tab_count(page, "setup") == 3, page
         r = admin.post("/admin/allocate", data={"csrf": csrf_of(page), "tid": TID, "oid": ALICE, "uid": "alice2"})
         assert "already allocated" in r.data.decode() and open_tab(r.data.decode()) == ["setup"]
@@ -703,6 +712,13 @@ def test_end_to_end():
         assert rev == by_name[::-1] and "Username ▼" in t
         assert set(dir_uids("&sort=status")[0]) == set(by_num) and set(dir_uids("&sort=login&desc=1")[0]) == set(by_num)
         assert dir_uids("&sort=bogus")[0] == by_num, "an unknown column: the default"
+        # The sort is kept when the tab comes back after an action (Lock... redirects
+        # to ?tab=directory&ok=...), or from another tab.
+        dir_uids("&sort=uid&desc=1")
+        assert dir_uids("&ok=Locked+someone")[0] == rev and "Username ▼" in dir_uids("&ok=x")[1]
+        admin.get("/admin?tab=groups")
+        assert dir_uids()[0] == rev, "and after visiting another tab"
+        assert dir_uids("&sort=bogus")[0] == by_num and dir_uids()[0] == by_num, "an unknown column resets it"
         row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
         assert "by the user" in row("alice") and time.strftime("%Y-%m-%d") in row("alice"), row("alice")
         assert "imported from Samba" in row("mlee"), row("mlee")
@@ -734,14 +750,13 @@ def test_end_to_end():
         r = admin.post("/admin/lock", data={"csrf": "nope", "uid": "mlee"})
         assert r.status_code == 400
         r = admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "mlee", "reason": "lost laptop"})
-        assert r.status_code == 302 and "Locked+mlee" in r.headers["Location"], r.headers.get("Location")
+        assert r.status_code == 302 and "Locked mlee" in said(admin, r), r.headers.get("Location")
         assert wait_for(lambda: not has_nt("mlee"))
         assert "lost laptop" in admin.get("/admin?tab=directory").data.decode()
         assert "cleared: admin lock" in cli("unlock", "--uid", "mlee")
         assert wait_for(lambda: has_nt("mlee"))
         assert "Could not lock" in admin.post("/admin/lock", data={"csrf": csrf_of(page), "uid": "nobody"}).data.decode()
 
-        from urllib.parse import unquote_plus
         # --- Active without Entra: an imported account kept working with no Entra identity ---
         # Its Samba password is imported like any other (the unlink above dropped the guest's).
         out = cli("import-smbpasswd", "--file", dump)
@@ -754,7 +769,7 @@ def test_end_to_end():
         r = admin.post("/admin/local", data={"csrf": "nope", "uids": "olduser", "local": "olduser"})
         assert r.status_code == 400
         r = admin.post("/admin/local", data={"csrf": csrf_of(page), "uids": ["olduser"], "local": ["olduser"]})
-        assert r.status_code == 302 and "active without Entra: olduser" in unquote_plus(r.headers["Location"]), r.headers["Location"]
+        assert r.status_code == 302 and "active without Entra: olduser" in said(admin, r), r.headers["Location"]
         o = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/bin/bash" else None)(entry("olduser")))
         assert "description" not in o and o.gecos.value == "Old Contractor,,,", "active, original GECOS"
         assert not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind(), "Samba only"
@@ -775,7 +790,7 @@ def test_end_to_end():
         assert "linked to Entra" in run_cli_err(cfg_path, env, "local", "--uid", "mlee")
         assert "local Old Contractor" in cli("imported")
         r = admin.post("/admin/local", data={"csrf": csrf_of(page), "uids": ["olduser"]})
-        assert "inactive until linked: olduser" in unquote_plus(r.headers["Location"]), r.headers["Location"]
+        assert "inactive until linked: olduser" in said(admin, r), r.headers["Location"]
         assert wait_for(lambda: not has_nt("olduser"))
         assert "active without Entra" in cli("local", "--uid", "olduser")
         assert "(already)" in cli("local", "--uid", "olduser")
@@ -802,7 +817,7 @@ def test_end_to_end():
         r = admin.post("/admin/delete", data={"csrf": "nope", "uid": ["svc1"]})
         assert r.status_code == 400
         r = admin.post("/admin/delete", data={"csrf": csrf_of(page), "uid": ["svc1"]})
-        assert r.status_code == 302 and "Deleted svc1" in unquote_plus(r.headers["Location"]), r.headers["Location"]
+        assert r.status_code == 302 and "Deleted svc1" in said(admin, r), r.headers["Location"]
         assert wait_for(lambda: not entry("svc1"))
         assert "nothing deleted" in run_cli_err(cfg_path, env, "delete", "--uid", "jsmith")
         assert "deleted svc2" in cli("delete", "--uid", "svc2")
@@ -1097,17 +1112,17 @@ def test_end_to_end():
         assert r.status_code == 400
         tok = csrf_of(page)
         r = admin.post("/admin/samba/enable", data={"csrf": tok, "fqdn": F2, "enabled": "0"})
-        assert "media.contoso.com: disabled" in unquote_plus(r.headers["Location"])
+        assert "media.contoso.com: disabled" in said(admin, r)
         r = admin.post("/admin/samba/member/add", data={"csrf": tok, "fqdn": F2, "uid": "bob"})
         assert r.headers["Location"].endswith("#samba-members-media.contoso.com"), r.headers["Location"]
         r = admin.post("/admin/samba/member/add", data={"csrf": tok, "fqdn": F2, "group": "tools"})
-        assert "added group tools" in unquote_plus(r.headers["Location"])
+        assert "added group tools" in said(admin, r)
         r = admin.post("/admin/samba/member/remove", data={"csrf": tok, "fqdn": F2, "group": "tools"})
         assert f'<a href="#samba-ids-{F2}" class="edit-open">Unix IDs…</a>' in panel
         ids_box = panel.split(f'id="samba-ids-{F2}"')[1].split('<div class="modal"')[0]
         assert 'value="directory" checked' in ids_box and "Don't point the server's own SSSD" in ids_box
         r = admin.post("/admin/samba/unix-ids", data={"csrf": tok, "fqdn": F2, "unix_ids": "nobody"})
-        assert "media.contoso.com: uid and gid numbers nobody (65534)" in unquote_plus(r.headers["Location"])
+        assert "media.contoso.com: uid and gid numbers nobody (65534)" in said(admin, r)
         p2 = admin.get("/admin?tab=samba").data.decode().split('id="panel-samba"')[1]
         assert 'value="nobody" checked' in p2.split(f'id="samba-ids-{F2}"')[1].split('<div class="modal"')[0]
         assert "uid/gid: nobody" in p2.split(f"<tr><td>{F2}")[1].split("</tr>")[0]
@@ -1117,9 +1132,9 @@ def test_end_to_end():
         r = admin.post("/admin/samba/hash", data={"csrf": tok, "fqdn": F2, "hash": "nonsense"})
         assert "not a bind password hash" in r.data.decode()
         r = admin.post("/admin/samba/add", data={"csrf": tok, "fqdn": "print.contoso.com", "hash": ""})
-        assert "Give it a bind password hash" in unquote_plus(r.headers["Location"])
+        assert "Give it a bind password hash" in said(admin, r)
         r = admin.post("/admin/samba/remove", data={"csrf": tok, "fqdn": "print.contoso.com"})
-        assert "Removed Samba server print.contoso.com" in unquote_plus(r.headers["Location"])
+        assert "Removed Samba server print.contoso.com" in said(admin, r)
         r = admin.post("/admin/samba/enable", data={"csrf": tok, "fqdn": F2, "enabled": "1"})
         assert wait_for(lambda: set(seen(dn2, P2)) == {"bob"})
         s2 = Connection(srv, dn2, P2, auto_bind=True)
@@ -1233,15 +1248,15 @@ carol:garbage$$:19000::::::
         assert db.execute("SELECT count(*) FROM passwords WHERE uid='jsmith'").fetchone()[0] == 0
         row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
-        assert "NIS hash" in row("jsmith") and "the /etc/shadow hash" in row("jsmith"), row("jsmith")
-        assert "the /etc/shadow hash" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
+        assert "NIS hash" in row("jsmith") and "Imported shadow</span>" in row("jsmith"), row("jsmith")
+        assert "Imported shadow</span>" in row("dave") and "NIS hash" not in row("mlee"), row("dave")
         # An account with both a Samba hash and a shadow hash: the shadow one is its POSIX
         # password, so only it logs in to Linux; Samba keeps its own.
         cli("import-smbpasswd", "--file", dump)  # olduser: Samba hash 'Contractor-Pw-1', no POSIX password yet
         cli("local", "--uid", "olduser")
         assert wait_for(lambda: (lambda e: e and e.loginShell.value == "/bin/bash")(entry("olduser")))
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
-        assert "the /etc/shadow hash" in row("olduser"), row("olduser")
+        assert "Imported shadow</span>" in row("olduser"), row("olduser")
         assert not Connection(srv, f"uid=olduser,ou=people,{base}", "Contractor-Pw-1").bind(), "not the Samba one"
         assert Connection(srv, f"uid=olduser,ou=people,{base}", "old-pw").bind()
         assert Connection(srv, f"uid=olduser,ou=people,{base}", "old-pw").bind(), "and again: nothing changed"
@@ -1249,7 +1264,7 @@ carol:garbage$$:19000::::::
         time.sleep(0.5)
         assert db.execute("SELECT pw_hash FROM passwords WHERE uid='olduser'").fetchone()[0] == ""
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
-        assert "the /etc/shadow hash" in row("olduser") and "imported from Samba" in row("olduser"), row("olduser")
+        assert "Imported shadow</span>" in row("olduser") and "imported from Samba" in row("olduser"), row("olduser")
         cli("local", "--uid", "olduser", "--off")
         # export-nis --shadow: the hashes of active accounts, "!" for inactive ones.
         sh_file, pw_file = os.path.join(tmp, "nis-shadow"), os.path.join(tmp, "nis-passwd-x")
@@ -1424,7 +1439,7 @@ carol:garbage$$:19000::::::
         r = admin.post("/admin/group/add", data={"csrf": "nope", "group": "ops", "uid": "jsmith"})
         assert r.status_code == 400
         r = admin.post("/admin/group/add", data={"csrf": csrf_of(page), "group": "ops", "uid": "jsmith"})
-        assert r.status_code == 302 and "Added jsmith to ops" in unquote_plus(r.headers["Location"])
+        assert r.status_code == 302 and "Added jsmith to ops" in said(admin, r)
         assert wait_for(lambda: members("ops") == ["_svc", "alice", "Bob", "jsmith", "mlee", "zoe"])
         assert "jsmith" in [x for x in cli("export-nis", "--group", "-").splitlines()
                             if x.startswith("ops:")][0].split(":")[3].split(",")
@@ -1433,10 +1448,10 @@ carol:garbage$$:19000::::::
         r = admin.post("/admin/group/add", data={"csrf": csrf_of(page), "group": "alice", "uid": "mlee"})
         assert "user private groups can" in r.data.decode()
         r = admin.post("/admin/group/remove", data={"csrf": csrf_of(page), "group": "ops", "uid": "zoe"})
-        assert "Removed zoe from ops" in unquote_plus(r.headers["Location"])
+        assert "Removed zoe from ops" in said(admin, r)
         assert wait_for(lambda: "zoe" not in members("ops"))
         r = admin.post("/admin/group/create", data={"csrf": csrf_of(page), "name": "web-team", "gid": ""})
-        assert r.status_code == 302 and "Created group web-team (gid" in unquote_plus(r.headers["Location"])
+        assert r.status_code == 302 and "Created group web-team (gid" in said(admin, r)
         assert wait_for(lambda: members("web-team") == [])
         r = admin.post("/admin/group/create", data={"csrf": csrf_of(page), "name": "dup", "gid": "1500"})
         assert "gid 1500 is already &#39;devs&#39;" in r.data.decode()
@@ -1468,7 +1483,7 @@ carol:garbage$$:19000::::::
         assert r.status_code == 400
         r = admin.post("/admin/group/rename", data={"csrf": csrf_of(page), "group": "web-team", "to": "webdev"})
         assert r.status_code == 302 and f"Renamed group web-team to webdev (gid {web_gid})" in \
-            unquote_plus(r.headers["Location"]), r.headers.get("Location")
+            said(admin, r), r.headers.get("Location")
         assert wait_for(lambda: gid_of("webdev") == web_gid and members("webdev") == ["alice"])
         assert gid_of("web-team") is None
         for to, msg in (("ops", "already used by an existing group"), ("jsmith", "already used by an existing user"),
@@ -1516,8 +1531,11 @@ carol:garbage$$:19000::::::
         shells, t = users_order("&sort=shell")
         assert "Login shell ▲" in t and len(shells) == len(rows)
         assert users_order("&sort=home&desc=1")[1].count("Home directory ▼") == 1
-        assert "UID / GID ▲" in admin.get("/admin?tab=directory&sort=shell").data.decode().split(
+        assert "Home directory ▼" in admin.get("/admin?tab=directory&sort=shell").data.decode().split(
             '<table id="posix-users">')[1].split("</tr>")[0], "another tab's sort doesn't apply here"
+        # Each tab keeps its sort when you come back to it, e.g. after Save.
+        assert "Home directory ▼" in users_order("&ok=Saved")[1], "kept"
+        assert "UID / GID ▲" in users_order("&sort=uid_number")[1]
         assert '<a href="#edit-jsmith" class="edit-open">Edit…</a>' in js_row, "opens the pop-out window"
         js_modal = users_tab.split('<div class="modal" id="edit-jsmith"')[1].split('<div class="modal" ')[0]
         assert 'role="dialog"' in js_modal and ">Edit jsmith</h3>" in js_modal
@@ -1531,20 +1549,20 @@ carol:garbage$$:19000::::::
         assert r.status_code == 400
         form = {"csrf": csrf_of(page), "uid": "jsmith", "home": "/home/jsmith", "shell": "/bin/sh"}
         r = admin.post("/admin/user/edit", data=form)
-        assert r.status_code == 302 and "Saved jsmith: login shell." in unquote_plus(r.headers["Location"]), \
+        assert r.status_code == 302 and "Saved jsmith: login shell." in said(admin, r), \
             r.headers.get("Location")
         e = wait_for(lambda: (lambda e: e if e and e.loginShell.value == "/bin/sh" else None)(entry("jsmith")))
         assert e.homeDirectory.value == "/home/jsmith", "home unchanged"
         gecos_before = e.gecos.value
         r = admin.post("/admin/user/edit", data=form)
-        assert "jsmith: nothing changed." in unquote_plus(r.headers["Location"])
+        assert "jsmith: nothing changed." in said(admin, r)
         r = admin.post("/admin/user/edit", data={**form, "room": "B12", "name": "X"})
         assert entry("jsmith").gecos.value == gecos_before, "GECOS fields sent anyway are ignored"
         for bad in ({"shell": "bin/zsh"}, {"shell": "/bin/a b"}, {"home": "/home/a:b"}, {"home": "srv"}):
             r = admin.post("/admin/user/edit", data={"csrf": csrf_of(page), "uid": "jsmith", **bad})
             assert "absolute path" in r.data.decode(), (bad, r.data.decode()[-400:])
         r = admin.post("/admin/user/edit", data={"csrf": csrf_of(page), "uid": "olduser", "home": "/srv/old"})
-        assert "Saved olduser: home directory." in unquote_plus(r.headers["Location"]), r.headers.get("Location")
+        assert "Saved olduser: home directory." in said(admin, r), r.headers.get("Location")
         assert wait_for(lambda: entry("olduser").homeDirectory.value == "/srv/old")
         assert ":/srv/old:" in [x for x in cli("export-nis", "--passwd", "-").splitlines() if x.startswith("olduser:")][0]
         # The CLI does the same; '' puts the default back.
@@ -1574,7 +1592,7 @@ carol:garbage$$:19000::::::
         r = admin.post("/admin/posix-lock", data={"csrf": "nope", "uid": "jsmith", "lock": "1"})
         assert r.status_code == 400
         r = admin.post("/admin/posix-lock", data={"csrf": csrf_of(page), "uid": "jsmith", "lock": "1"})
-        assert "jsmith's POSIX password locked" in unquote_plus(r.headers["Location"]), r.headers["Location"]
+        assert "jsmith's POSIX password locked" in said(admin, r), r.headers["Location"]
         assert wait_for(lambda: not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
         assert samba_view("jsmith").sambaNTPassword.value == nt_hash(JS_UNIX), "Samba keeps working"
         assert wait_for(lambda: Connection(srv, f"uid=dave,ou=people,{base}", DAVE_NEW).bind()), "others unaffected"
@@ -1585,7 +1603,7 @@ carol:garbage$$:19000::::::
         assert "locked one by one: jsmith" in cli("posix-password", "status")
         # Everyone, new accounts included.
         r = admin.post("/admin/posix-lock", data={"csrf": csrf_of(page), "lock": "1"})
-        assert "All POSIX passwords locked" in unquote_plus(r.headers["Location"])
+        assert "All POSIX passwords locked" in said(admin, r)
         assert wait_for(lambda: not Connection(srv, f"uid=dave,ou=people,{base}", DAVE_NEW).bind())
         assert has_nt("dave") and has_nt("mlee"), "Samba keeps working"
         page = admin.get("/admin?tab=directory").data.decode()

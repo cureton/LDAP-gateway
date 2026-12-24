@@ -793,8 +793,8 @@ binds through SSSD, and NIS check), with when each was set and how. Both are
 set together, in the portal or by an admin. Each column shows its own date
 and source. The two are kept apart: Samba checks only the Samba password,
 and Linux logins check only the POSIX password, never a Samba hash. An
-imported account's POSIX password is its `/etc/shadow` hash ("the
-/etc/shadow hash"); one with only a Samba hash has none ("not set") and
+imported account's POSIX password is its `/etc/shadow` hash ("Imported
+shadow"); one with only a Samba hash has none ("not set") and
 can't log in to Linux by password until the user sets one in the portal.
 Logins only check passwords: they never store or change one.
 

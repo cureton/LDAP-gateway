@@ -14,6 +14,7 @@ import time
 import urllib.parse
 
 from flask import Flask, abort, g, redirect, render_template_string, request, session, url_for
+from markupsafe import Markup, escape
 
 from . import unixcrypt
 from .config import SAMBA_HASH_COMMAND, samba_server_dn, sealer, stale_after, sync_status
@@ -152,10 +153,12 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .modal-box.wide{width:620px}
  .modal-box code.cmd{display:block;white-space:pre-wrap;word-break:break-all;background:#f5f5f7;padding:8px;border-radius:6px;font-size:12px}
  .modal-box textarea{width:100%;font:12px ui-monospace,monospace;margin-top:3px}
- .modal-box form.member-row{display:inline-flex;align-items:center;gap:2px;margin:0 6px 4px 0}
+ .modal-box form.member-row{display:inline-flex;flex-wrap:wrap;align-items:center;gap:2px;margin:0 6px 4px 0;max-width:100%}
  .modal-box form.member-row button{padding:0 6px;background:none;color:var(--muted);font-weight:400}
  .modal-box form.add-row{display:flex;gap:6px;margin:6px 0}
  .pill.off{background:#f0f0f2;color:var(--muted)}
+ td.dn{white-space:normal;min-width:180px}td.logins{white-space:normal;min-width:150px;max-width:220px}.nw{white-space:nowrap}.modal-box{max-height:90vh;overflow-y:auto}
+ a.sort{color:inherit;text-decoration:none}a.sort:hover{color:var(--accent);text-decoration:underline}
  #samba-servers td.actions form{margin:0}#samba-servers button.link{font-size:inherit}
  details.undo form{margin:8px 0 4px}details.undo p{margin:0;font-size:12px}
  button.danger{background:var(--bad)}
@@ -181,7 +184,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
  .create{margin:0 0 16px}.create input[name=gid]{width:120px}th.narrow{white-space:normal;width:90px}th.del{width:56px}.savebar{margin-top:12px;gap:12px}.savebar .small{max-width:560px}
  td.actions{white-space:normal;width:170px;min-width:170px}td.actions>form{margin-bottom:6px}
 </style></head><body><main>
-<header><h1>Directory admin</h1><span><a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('admin_binds') }}">LDAP bind log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<header><h1>Directory admin</h1><span><a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('admin_binds') }}">LDAP bind log</a> · <a href="{{ url_for('admin_failed') }}">Failed logins</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
 {% if error %}<div class="msg err">{{ error }}</div>{% endif %}
 {% if ok %}<div class="msg okm">{{ ok }}</div>{% endif %}
 
@@ -192,6 +195,10 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 {% for key, label, n in tabs %}<input type="radio" name="tab" class="tab" id="tab-{{ key }}"{% if key == tab %} checked{% endif %}>{% endfor %}
 <nav class="tabbar">{% for key, label, n in tabs %}<label for="tab-{{ key }}">{{ label }} <span class="count">{{ n }}</span></label>{% endfor %}</nav>
 
+{# Sorting without script: each header is a link that reloads the tab sorted by it; again reverses. #}
+{% macro sort_headers(tabkey, columns, cur, desc, anchor) -%}
+  {% for key, label in columns %}<th{% if key == cur %} aria-sort="{{ 'descending' if desc else 'ascending' }}"{% endif %}><a class="sort" href="{{ url_for('admin', tab=tabkey, sort=key, desc='0' if key == cur and desc else ('1' if key == cur else '0')) }}#{{ anchor }}" title="sort by {{ label|lower }}">{{ label }}{% if key == cur %} {{ '▼' if desc else '▲' }}{% endif %}</a></th>{% endfor %}
+{%- endmacro %}
 <section class="panel" id="panel-status">
   <h2>Status</h2>
   <p class="sub">The Entra sync and what the directory publishes now, as <code>entra-ldap status</code> shows it. When Entra can't be reached, a tenant's accounts keep their last synced state until its deadline, then go inactive until a sync works (<code>disconnected.max_duration</code>).</p>
@@ -310,8 +317,8 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   </details>
   {% endif %}
   {% if accounts %}
-  <table><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Status</th><th>Samba password</th><th>POSIX password</th><th>Last Linux login</th><th></th></tr>
-  {% for a in accounts %}
+  <table id="directory"><tr>{{ sort_headers('directory', dir_columns, dir_sort, dir_desc, 'directory') }}<th></th></tr>
+  {% for a in directory_accounts %}
     <tr><td>{{ a.uid }}</td><td class="num">{{ a.uid_number }} / {{ a.gid_number or a.uid_number }}</td>
       <td>{{ a.display_name or '' }}{% if a.upn and not a.imported %}<br><span class="muted">{{ a.upn }}</span>{% endif %}</td>
       <td class="st">{% if a.active %}<span class="pill active">active</span>{% if a.local %}<br><span class="muted small">local: no Entra identity</span>{% endif %}{% elif a.locked_at %}<span class="pill locked">locked by admin</span>{% else %}<span class="pill inactive">{{ a.status }}</span>{% endif %}
@@ -332,6 +339,8 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         {% if a.bind_fail %}<br><span class="pill locked" title="last failed: {{ a.bind_fail }} from {{ a.bind.fail_host }}">failed</span>
           <span class="muted small">{{ a.bind_fail }} from {{ a.bind.fail_host }}: {{ a.bind.fail_reason }}</span>{% endif %}
         {% if a.bind_ok or a.bind.fail_at %}<br><a href="{{ url_for('admin_binds', who=a.uid) }}" class="small">all binds</a>{% endif %}</td>
+      <td class="logins">{% if a.failed %}{{ a.failed_fmt }}<br><span class="muted small">{{ 'Samba on ' ~ a.failed.source if a.failed.service == 'samba' else 'Linux (LDAP)' }} from {{ a.failed.host or '?' }}</span>
+        <br><a href="{{ url_for('admin_failed', uid=a.uid) }}" class="small">{{ a.failed.count }} failed</a>{% else %}<span class="muted">none</span>{% endif %}</td>
       <td class="actions">{% if a.active or a.locked_at or a.samba.get('locked') == '1' %}
         {% if a.locked_at or a.samba.get('locked') == '1' %}
         <form method="post" action="{{ url_for('admin_unlock') }}">
@@ -363,9 +372,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   <h2>POSIX users</h2>
   <p class="sub">Each account's login shell and home directory. Nothing else can be changed here: the username, uid and gid are what files on disk are owned by, and the name and other GECOS fields come from Entra or the import. Changes reach LDAP and NIS within seconds and are written to the audit log.</p>
   {% if accounts %}
-  <table id="posix-users"><tr><th>Username</th><th>UID / GID</th><th>Name</th><th>Home directory</th><th>Login shell</th><th></th></tr>
-  {% for a in accounts %}
-    <tr><td>{{ a.uid }}</td><td class="num">{{ a.uid_number }} / {{ a.gid_number or a.uid_number }}</td>
+  <table id="posix-users"><tr>{{ sort_headers('users', users_columns, users_sort, users_desc, 'posix-users') }}<th></th></tr>
+  {% for a in users_accounts %}
+    <tr><td class="num">{{ a.uid_number }} / {{ a.gid_number or a.uid_number }}</td><td>{{ a.uid }}</td>
       <td>{{ a.display_name or '' }}{% if not a.imported %}<br><span class="muted small">from Entra</span>{% endif %}</td>
       <td>{{ a.home or a.home_default }}{% if not a.home %} <span class="muted small">default</span>{% endif %}</td>
       <td>{{ a.shell or shell_default }}{% if not a.shell %} <span class="muted small">default</span>{% endif %}
@@ -403,11 +412,11 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   {% for sv in samba_servers %}
     <tr><td>{{ sv.fqdn }}{% if sv.description %}<br><span class="muted small">{{ sv.description }}</span>{% endif %}</td>
       <td>{% if sv.enabled %}<span class="pill active">enabled</span>{% else %}<span class="pill off">disabled</span>{% endif %}</td>
-      <td><code class="small">{{ sv.dn }}</code></td>
+      <td class="dn"><code class="small">{{ sv.dn_html }}</code></td>
       <td>{% if sv.pw_hash %}hash set<br><span class="muted small">{{ sv.hash_set_fmt }}</span>{% else %}<span class="pill inactive">no hash: can't bind</span>{% endif %}</td>
-      <td>{{ sv.member_count }} account{{ '' if sv.member_count == 1 else 's' }}
-        {% if sv.users %}<br><span class="muted small">users: {{ sv.users|join(', ') }}</span>{% endif %}
-        {% if sv.groups %}<br><span class="muted small">groups: {{ sv.groups|join(', ') }}</span>{% endif %}</td>
+      <td class="wrap">{{ sv.member_count }} account{{ '' if sv.member_count == 1 else 's' }}
+        {% if sv.users %}<br><span class="muted small">users: {% for x in sv.users %}<span class="nw">{{ x }}</span>{{ ', ' if not loop.last }}{% endfor %}</span>{% endif %}
+        {% if sv.groups %}<br><span class="muted small">groups: {% for x in sv.groups %}<span class="nw">{{ x }}</span>{{ ', ' if not loop.last }}{% endfor %}</span>{% endif %}</td>
       <td>{% if sv.last_bind %}{{ sv.last_bind }}<br><span class="muted small">from {{ sv.last_host }}</span>{% else %}<span class="muted">never</span>{% endif %}</td>
       <td class="actions">
         <a href="#samba-members-{{ sv.fqdn }}" class="edit-open">Members…</a><br>
@@ -472,8 +481,10 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
           <button type="submit" title="remove {{ m }}" aria-label="remove user {{ m }} from {{ sv.fqdn }}">×</button></form>{% else %}<span class="muted">none</span>{% endfor %}</p>
       <form method="post" action="{{ url_for('admin_samba_member_add') }}" class="add-row">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
-        <input name="uid" list="account-names" autocomplete="off" placeholder="username" required aria-label="user to add to {{ sv.fqdn }}">
+        <input name="uid" list="samba-users-{{ sv.fqdn }}" autocomplete="off" placeholder="username" required aria-label="user to add to {{ sv.fqdn }}">
         <button type="submit">Add user</button></form>
+      {# Suggestions: accounts not yet listed on this server, sorted by name. #}
+      <datalist id="samba-users-{{ sv.fqdn }}">{% for a in sv.user_choices %}<option value="{{ a.uid }}">{{ a.display_name or '' }}</option>{% endfor %}</datalist>
       <p><b>POSIX groups</b><br>{% for gname in sv.groups %}<form method="post" action="{{ url_for('admin_samba_member_remove') }}" class="member-row">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
           <input type="hidden" name="group" value="{{ gname }}"><span>{{ gname }}</span>
@@ -481,8 +492,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
           <button type="submit" title="remove {{ gname }}" aria-label="remove group {{ gname }} from {{ sv.fqdn }}">×</button></form>{% else %}<span class="muted">none</span>{% endfor %}</p>
       <form method="post" action="{{ url_for('admin_samba_member_add') }}" class="add-row">
         <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="fqdn" value="{{ sv.fqdn }}">
-        <input name="group" list="group-names" autocomplete="off" placeholder="group" required aria-label="group to add to {{ sv.fqdn }}">
+        <input name="group" list="samba-groups-{{ sv.fqdn }}" autocomplete="off" placeholder="group" required aria-label="group to add to {{ sv.fqdn }}">
         <button type="submit">Add group</button></form>
+      <datalist id="samba-groups-{{ sv.fqdn }}">{% for gname in sv.group_choices %}<option value="{{ gname }}">{% endfor %}</datalist>
       <div class="modal-actions"><a href="#samba-servers" class="btn-secondary">Close</a></div>
     </div>
   </div>
@@ -498,7 +510,6 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
     </div>
   </div>
   {% endfor %}
-  <datalist id="group-names">{% for gname in group_names %}<option value="{{ gname }}">{% endfor %}</datalist>
 </section>
 
 <section class="panel" id="panel-groups">
@@ -523,9 +534,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
     <button type="submit">Create group</button>
   </form>
   {% if shared_groups %}
-  <table id="shared-groups"><tr><th>Group</th><th>GID</th><th>Members</th><th>Add member</th><th></th></tr>
+  <table id="shared-groups"><tr><th>GID</th><th>Group</th><th>Members</th><th>Add member</th><th></th></tr>
   {% for g in shared_groups %}
-    <tr><td>{{ g.name }}</td><td class="num">{{ g.gid_number }}</td>{{ members_cell(g) }}
+    <tr><td class="num">{{ g.gid_number }}</td><td>{{ g.name }}</td>{{ members_cell(g) }}
       <td class="actions"><details class="undo"><summary>Rename…</summary>
           <form method="post" action="{{ url_for('admin_group_rename') }}">
             <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="group" value="{{ g.name }}">
@@ -540,9 +551,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   <h2 class="section">User private groups</h2>
   <p class="sub">Each user's own group: named after the user, with the user's primary gid. A group made with the account holds just that user and can't be edited; one imported from /etc/group can.</p>
   {% if user_groups %}
-  <table id="user-groups"><tr><th>Group</th><th>GID</th><th>User</th><th>Members</th><th>Add member</th></tr>
+  <table id="user-groups"><tr><th>GID</th><th>Group</th><th>User</th><th>Members</th><th>Add member</th></tr>
   {% for g in user_groups %}
-    <tr><td>{{ g.name }}</td><td class="num">{{ g.gid_number }}</td>
+    <tr><td class="num">{{ g.gid_number }}</td><td>{{ g.name }}</td>
       <td>{{ g.user.display_name or '' }}{% if not g.user.active %}<br><span class="muted small">{{ g.user.status }}</span>{% endif %}</td>
       {% if g.imported %}{{ members_cell(g) }}
       {% else %}<td class="members"><span class="pill-member">{{ g.name }}</span></td><td class="muted small">made with the account</td>{% endif %}</tr>
@@ -557,7 +568,7 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 # The audit log page: the admin page's look, its own body.
 AUDIT_PAGE = ADMIN_PAGE[:ADMIN_PAGE.index("<body>")].replace("<title>Directory admin</title>", "<title>Audit log</title>") \
     + """<body><main>
-<header><h1>Audit log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('admin_binds') }}">LDAP bind log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<header><h1>Audit log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('admin_binds') }}">LDAP bind log</a> · <a href="{{ url_for('admin_failed') }}">Failed logins</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
 <section>
   <p class="sub">Every change to the directory, newest first: who it was about, who did it and from where. Kept in the database's <code>audit</code> table. LDAP binds (Linux logins) are in the <a href="{{ url_for('admin_binds') }}">LDAP bind log</a>.</p>
   <form method="get" action="{{ url_for('admin_audit') }}" class="create audit-filter">
@@ -609,7 +620,7 @@ AUDIT_EVENTS = {
 # The LDAP bind log page: binds to the directory (Linux logins), apart from the audit log's changes.
 BIND_LOG_PAGE = AUDIT_PAGE[:AUDIT_PAGE.index("<body>")].replace("<title>Audit log</title>", "<title>LDAP bind log</title>") \
     + """<body><main>
-<header><h1>LDAP bind log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<header><h1>LDAP bind log</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('admin_failed') }}">Failed logins</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
 <section>
   <p class="sub">Every LDAP bind, newest first, good or failed, with the host it came from: users (a Linux password login through SSSD), bind accounts such as SSSD's and Samba's (shown by their DN), anonymous binds, and names that aren't accounts. Changes to the directory are in the <a href="{{ url_for('admin_audit') }}">audit log</a>. Kept in the database's <code>bind_log</code> table.</p>
   <form method="get" action="{{ url_for('admin_binds') }}" class="create audit-filter">
@@ -631,6 +642,36 @@ BIND_LOG_PAGE = AUDIT_PAGE[:AUDIT_PAGE.index("<body>")].replace("<title>Audit lo
   {% endfor %}</table>
   {% if more %}<p><a href="{{ url_for('admin_binds', who=who or None, result=result or None, before=rows[-1].id) }}">Older entries →</a></p>{% endif %}
   {% else %}<p class="muted">No binds{% if who or result %} that match{% endif %}.</p>{% endif %}
+</section>
+</main></body></html>"""
+
+FAILED_PAGE = AUDIT_PAGE[:AUDIT_PAGE.index("<body>")].replace("<title>Audit log</title>", "<title>Failed logins</title>") \
+    + """<body><main>
+<header><h1>Failed logins</h1><span><a href="{{ url_for('admin') }}">Admin</a> · <a href="{{ url_for('admin_audit') }}">Audit log</a> · <a href="{{ url_for('admin_binds') }}">LDAP bind log</a> · <a href="{{ url_for('index') }}">My password</a> · <a href="{{ url_for('logout') }}">Sign out</a></span></header>
+<section>
+  <p class="sub">Every wrong password for an account, newest first, wherever it was tried: on a Samba server (seen when the server raises the account's bad-password count, which every server shares) or in a Linux password login (a failed LDAP bind, through SSSD). Kept in the database's <code>failed_logins</code> table{% if file %} and written to <code>{{ file }}</code>{% endif %}, for {{ keep }}.</p>
+  <form method="get" action="{{ url_for('admin_failed') }}" class="create audit-filter">
+    <input name="uid" value="{{ uid or '' }}" list="failed-accounts" autocomplete="off" placeholder="account" aria-label="only this account">
+    <select name="service" aria-label="only this kind of login"><option value="">Samba and Linux</option>
+      <option value="samba"{% if service == 'samba' %} selected{% endif %}>Samba</option>
+      <option value="ldap"{% if service == 'ldap' %} selected{% endif %}>Linux (LDAP)</option></select>
+    <select name="source" aria-label="only this Samba server"><option value="">every server</option>
+      {% for x in sources %}<option value="{{ x }}"{% if src == x %} selected{% endif %}>{{ x }}</option>{% endfor %}</select>
+    <button type="submit">Show</button>{% if uid or service or src %} <a href="{{ url_for('admin_failed') }}">clear</a>{% endif %}
+  </form>
+  <datalist id="failed-accounts">{% for a in accounts %}<option value="{{ a }}">{% endfor %}</datalist>
+  {% if rows %}
+  <table class="audit binds"><tr><th>When</th><th>Account</th><th>Where</th><th>From</th><th>Reason</th></tr>
+  {% for r in rows %}
+    <tr><td class="num">{{ r.when }}</td>
+      <td><a href="{{ url_for('admin_failed', uid=r.uid, service=service or None, source=src or None) }}">{{ r.uid }}</a>
+        {% if r.display_name %}<br><span class="muted small">{{ r.display_name }}</span>{% endif %}</td>
+      <td>{% if r.service == 'samba' %}Samba on <a href="{{ url_for('admin_failed', source=r.source, uid=uid or None) }}">{{ r.source }}</a>{% else %}Linux (LDAP){% endif %}</td>
+      <td>{{ r.host or '' }}</td>
+      <td class="detail">{{ r.reason or '' }}</td></tr>
+  {% endfor %}</table>
+  {% if more %}<p><a href="{{ url_for('admin_failed', uid=uid or None, service=service or None, source=src or None, before=rows[-1].id) }}">Older entries →</a></p>{% endif %}
+  {% else %}<p class="muted">No failed logins{% if uid or service or src %} that match{% endif %}.</p>{% endif %}
 </section>
 </main></body></html>"""
 
@@ -663,6 +704,40 @@ def password_rules(policy):
     rules += [f"required: {c}" for c in classes]
     rules.append("allowed: lower, upper, digit, special")
     return "; ".join(rules) + ";"
+
+
+# The Directory tab's columns, in order: sort key -> (header, the value to sort by;
+# None sorts last whichever way round).
+DIRECTORY_SORT = {
+    "uid": ("Username", lambda a: (a["uid"].casefold(), a["uid"])),
+    "uid_number": ("UID / GID", lambda a: a["uid_number"]),
+    "name": ("Name", lambda a: (a.get("display_name") or "").casefold() or None),
+    "status": ("Status", lambda a: (0, "") if a["active"] else (1, "") if a.get("locked_at")
+               else (2, (a.get("status") or "").casefold())),
+    "samba": ("Samba password", lambda a: a.get("pwd_last_set") if a.get("nt_hash_enc") else None),
+    "posix": ("POSIX password", lambda a: a.get("posix_set") if a.get("pw_hash") else None),
+    "login": ("Last Linux login", lambda a: (a.get("bind") or {}).get("ok_at")),
+    "failed": ("Last failed login", lambda a: (a.get("failed") or {}).get("ts")),
+}
+
+
+# The POSIX users tab's columns, UID first. Home and shell sort by what's published.
+USERS_SORT = {
+    "uid_number": ("UID / GID", lambda a: a["uid_number"]),
+    "uid": ("Username", lambda a: (a["uid"].casefold(), a["uid"])),
+    "name": ("Name", lambda a: (a.get("display_name") or "").casefold() or None),
+    "home": ("Home directory", lambda a: a.get("home") or a.get("home_default")),
+    "shell": ("Login shell", lambda a: a.get("shell") or a.get("shell_default")),
+}
+
+
+def sort_rows(accounts, columns, key, desc=False):
+    """The accounts sorted by one of a tab's columns; those with no value last, by username."""
+    value = columns[key][1]
+    have = [a for a in accounts if value(a) is not None]
+    rest = sorted((a for a in accounts if value(a) is None), key=lambda a: (a["uid"].casefold(), a["uid"]))
+    have.sort(key=lambda a: (value(a), a["uid"].casefold()), reverse=desc)
+    return have + rest
 
 
 def login_shells():
@@ -847,7 +922,11 @@ def create_app(cfg, store=None, vlt=None):
             session["csrf"] = secrets.token_urlsafe(32)
         accounts = store.directory_rows(list(tenants), stale_after(cfg), s["require_account_enabled"])
         binds = store.user_binds()
+        failed = store.last_failed_logins()
         for a in accounts:
+            # The latest failed login anywhere (Samba or Linux), and how many are kept.
+            a["failed"] = failed.get(a["uid"])
+            a["failed_fmt"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(a["failed"]["ts"])) if a["failed"] else None
             # The last LDAP bind as the account (a Linux password login through SSSD), and
             # the last failed one if it came after that.
             b = a["bind"] = binds.get(a["uid"], {})
@@ -899,7 +978,8 @@ def create_app(cfg, store=None, vlt=None):
         for a in accounts:  # private groups the gateway makes with each account
             if a.get("upg", 1) and cfg["posix"]["user_private_groups"] and a["uid"] not in imported_names:
                 user_groups.append({"name": a["uid"], "gid_number": gid_of(a), "user": a, "imported": False})
-        user_groups.sort(key=lambda g: g["gid_number"])
+        user_groups.sort(key=lambda g: (g["gid_number"], g["name"]))
+        shared_groups.sort(key=lambda g: (g["gid_number"], g["name"]))
         # The tab and the members/guests filter switch in the browser; these set how the
         # page opens: ?tab=status|link|setup|users|groups|directory, ?who=members|guests. Directory is last:
         # it is the result, what the directory publishes.
@@ -917,22 +997,37 @@ def create_app(cfg, store=None, vlt=None):
         fmt_min = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))  # noqa: E731
         for sv in samba_servers:
             sv["dn"] = sdns[sv["fqdn"]]
+            # Breakable after each comma, so a long DN wraps instead of widening the table.
+            sv["dn_html"] = Markup(",<wbr>").join(escape(part) for part in sv["dn"].split(","))
             sv["hash_set_fmt"] = fmt_min(sv["hash_set_at"]) if sv.get("hash_set_at") else ""
             sv["group_members"] = {g: by_group.get(g, []) for g in sv["groups"]}
             seen = set(sv["users"]).union(*sv["group_members"].values())
             sv["visible"] = sorted((u for u in seen if u in by_uid), key=str.casefold)
             sv["member_count"] = len(sv["visible"])
+            listed = set(sv["users"])
+            sv["user_choices"] = sorted((a for a in accounts if a["uid"] not in listed),
+                                        key=lambda a: (a["uid"].casefold(), a["uid"]))
+            sv["group_choices"] = sorted((g for g in by_group if g not in sv["groups"]), key=str.casefold)
             lb = last.get(sv["dn"])
             sv["last_bind"], sv["last_host"] = (fmt_min(lb[0]), lb[1]) if lb else (None, None)
         samba_legacy = [{"dn": dn, "last_bind": fmt_min(last[dn][0]) if dn in last else None,
                          "last_host": last[dn][1] if dn in last else None} for dn in legacy]
+        px = cfg["posix"]
+        for a in accounts:
+            a["home_default"] = px["home_template"].format(uid=a["uid"])
+            a["shell_default"] = px["default_shell"]
+        # Each sortable tab reads ?sort= and ?desc= only when it's the one asked for.
+        def sorted_for(tabkey, columns):
+            want = request.args.get("sort") if request.args.get("tab") == tabkey else None
+            key = want if want in columns else "uid_number"
+            desc = want is not None and request.args.get("desc") == "1"
+            return key, desc, sort_rows(accounts, columns, key, desc)
+        dir_sort, dir_desc, directory_accounts = sorted_for("directory", DIRECTORY_SORT)
+        users_sort, users_desc, users_accounts = sorted_for("users", USERS_SORT)
         tabs = [("status", "Status", len(sync)), ("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
                 ("users", "POSIX users", len(accounts)),
                 ("groups", "POSIX groups", len(shared_groups) + len(user_groups)),
                 ("samba", "Samba servers", len(samba_servers)), ("directory", "Directory", len(accounts))]
-        px = cfg["posix"]
-        for a in accounts:
-            a["home_default"] = px["home_template"].format(uid=a["uid"])
         tab = kw.pop("tab", None) or request.args.get("tab")
         tab = OLD_TAB_KEYS.get(tab, tab)
         if tab not in [t[0] for t in tabs]:
@@ -946,9 +1041,12 @@ def create_app(cfg, store=None, vlt=None):
                                       shared_groups=shared_groups, user_groups=user_groups,
                                       account_names={a["uid"] for a in accounts},
                                       samba_servers=samba_servers, samba_legacy=samba_legacy,
+                                      directory_accounts=directory_accounts, dir_sort=dir_sort, dir_desc=dir_desc,
+                                      dir_columns=[(k, v[0]) for k, v in DIRECTORY_SORT.items()],
+                                      users_accounts=users_accounts, users_sort=users_sort, users_desc=users_desc,
+                                      users_columns=[(k, v[0]) for k, v in USERS_SORT.items()],
                                       samba_hash_command=SAMBA_HASH_COMMAND, base_dn=cfg["base_dn"],
                                       domain_hint=".".join(p.split("=", 1)[1] for p in cfg["base_dn"].split(",")),
-                                      group_names=sorted(by_group, key=str.casefold),
                                       posix_locked_all=store.posix_passwords_locked(),
                                       shadow_on=cfg["shadow"]["enabled"],
                                       tabs=tabs, tab=tab, who=who, who_tabs=who_tabs,
@@ -1003,6 +1101,29 @@ def create_app(cfg, store=None, vlt=None):
                           key=str.casefold)
         return render_template_string(BIND_LOG_PAGE, rows=rows, more=more, who=who, result=result,
                                       accounts=accounts)
+
+    @app.get("/admin/failed")
+    def admin_failed():
+        require_admin()
+        page_size = 100
+        uid = (request.args.get("uid") or "").strip() or None
+        service = request.args.get("service") if request.args.get("service") in ("samba", "ldap") else None
+        source = (request.args.get("source") or "").strip() or None
+        before = request.args.get("before")
+        before = int(before) if before and before.isdigit() else None
+        rows = store.failed_logins(limit=page_size + 1, before=before, uid=uid, service=service, source=source)
+        more = len(rows) > page_size
+        rows = rows[:page_size]
+        for r in rows:
+            r["when"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"]))
+        accounts = sorted({a["uid"] for a in store.list_mappings()} | {a["uid"] for a in store.legacy_accounts()},
+                          key=str.casefold)
+        days = cfg["bind_log"]["keep_days"]
+        keep = "ever" if not days else f"{days} day{'' if days == 1 else 's'}"
+        sources = [x for x in store.failed_login_sources() if x and x != "LDAP bind"]
+        return render_template_string(FAILED_PAGE, rows=rows, more=more, uid=uid, service=service, src=source,
+                                      accounts=accounts, sources=sources, keep=keep,
+                                      file=cfg["failed_logins"]["file"])
 
     @app.post("/admin/allocate")
     def admin_allocate():

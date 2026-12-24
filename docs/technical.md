@@ -335,10 +335,10 @@ The `/admin` page has four tabs:
 | **Status** (first; opens by default) | each Entra tenant's last good sync, last attempt and error, and when its accounts would go inactive while disconnected; counts of accounts, groups and crypt hashes; the POSIX password lock; the work waiting on the other tabs | `status` |
 | **POSIX accounts to link** | accounts imported from `/etc/passwd` with no Entra identity: link, keep **Active without Entra**, or delete | `imported`, `local`, `delete` |
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
-| **POSIX users** | Each account's login shell and home directory (edit) | `user set` |
+| **POSIX users** | Each account's login shell and home directory (edit); click a header to sort by it, again to reverse | `user set` |
 | **POSIX groups** | Shared groups and their members (add, remove, create, rename), and user private groups | `group` |
 | **Samba servers** | Each Samba server, its bind DN and hash, its members (users and groups), enabled or disabled, its last bind; and any deprecated `role: samba` bind accounts | `samba-server` |
-| **Directory** | every POSIX account published, linked or not: the result | `map ls` |
+| **Directory** | every POSIX account published, linked or not: the result; click a header to sort by it, again to reverse | `map ls` |
 
 **Audit log**, at the top of `/admin`, shows the `audit` table, newest
 first, 100 at a time: what happened, to which account, and who did it (an
@@ -833,6 +833,41 @@ names that aren't accounts. A bind is recorded in these places:
   compressed (`/etc/logrotate.d/entra-ldap`). The service opens the file
   again after a rotation, so no restart is needed. Set `bind_log.file` to
   `null` to have no file. Purging the package removes the folder.
+
+**Failed logins, from every server.** Every wrong password for an account is
+recorded in one place, whichever server it was tried on:
+
+- **On a Samba server.** Samba checks the password itself, then writes the
+  account's new `sambaBadPasswordCount` and `sambaBadPasswordTime` back to
+  the directory. The count is the account's, shared by every server, so five
+  wrong passwords spread over three servers lock it out (see `samba.policy`).
+  When a server raises the count, or sets a later bad-password time with a
+  count above 0 (Samba starts again at 1 once its observation window has
+  passed), the gateway records a failed login for that server: its FQDN, or
+  for a config.yaml `role: samba` account its bind DN, and its address. A
+  write that locks the account says so. A count set back to 0 is a good
+  login and isn't recorded.
+- **In a Linux password login.** A failed LDAP bind as the account, through
+  SSSD, as in the bind log.
+
+Where to see them:
+
+- **Failed logins page** (`/admin/failed`, linked from the admin, audit log
+  and bind log pages): newest first, with the time, the account, where (Samba
+  on which server, or Linux), the address and the reason. You can filter by
+  account, kind and Samba server. It's the database's `failed_logins` table;
+  entries are deleted after `bind_log.keep_days`, like the bind log's.
+- **The Directory tab's Last failed login column**: each account's latest,
+  where it was, and how many are kept, linked to the page for that account.
+- **`/var/log/entra-ldap/failed-logins.log`** (`failed_logins.file`; `null`
+  for none), rotated like `bind.log`, one line each, for example
+  `2026-12-24T09:00:00+1100 samba alice on filesrv.ceos.com.au from 172.18.1.20: wrong password (bad password count 2)`
+  or `2026-12-24T09:01:00+1100 ldap alice from 172.18.1.41: wrong password`.
+  A tool such as fail2ban or a SIEM can read it.
+
+A Samba server reports a failure only by writing the account's new count, so
+a wrong password it has nothing to write for, such as a username that isn't an
+account, isn't recorded.
 
 **Checking a password with `ldapwhoami`.** The server supports the LDAP
 "Who am I?" operation (RFC 4532), which the root DSE lists under

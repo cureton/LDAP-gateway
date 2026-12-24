@@ -1,3 +1,30 @@
+entra-ldap (1.13.1) unstable; urgency=medium
+
+  * Samba servers tab: Members... suggests, for each server, only the users
+    and groups not already on it, sorted by name.
+  * POSIX groups tab: GID is the first column, and both tables are in gid
+    order.
+  * Directory tab: click a column's header to sort by it (username, UID,
+    name, status, Samba password, POSIX password, last Linux login); click
+    it again to reverse. Accounts with nothing in that column go last.
+  * POSIX users tab: UID / GID is the first column, and every column sorts
+    the same way (UID, username, name, home directory, login shell).
+  * Samba servers tab: a server's members wrap, in the table and in its
+    Members... window, and its bind DN breaks at commas, so a long list no
+    longer widens the page. A long window scrolls.
+  * Failed logins from every server, in one place. When a Samba server
+    raises an account's bad-password count (or Samba starts it again after
+    its observation window), the gateway records a failed login for that
+    server, with its FQDN and address, and says when it locked the account.
+    A failed Linux login (LDAP bind) as an account is recorded too. They're
+    on a new Failed logins page (/admin/failed, filter by account, Samba or
+    Linux, and server), in a Last failed login column on the Directory tab,
+    and one line each in /var/log/entra-ldap/failed-logins.log
+    (failed_logins.file), for fail2ban or a SIEM. Entries go after
+    bind_log.keep_days, like the bind log's.
+
+ -- David Cureton <david.cureton@dcureton.com>  Thu, 24 Dec 2026 09:11:22 +1100
+
 entra-ldap (1.13.0) unstable; urgency=medium
 
   * Disconnected operation is now set explicitly: disconnected.max_duration

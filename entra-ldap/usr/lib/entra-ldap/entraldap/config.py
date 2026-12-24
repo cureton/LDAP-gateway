@@ -16,6 +16,11 @@ DEFAULTS = {
     # file (null: none; rotated by logrotate), and rows in the database's
     # bind_log table, deleted after keep_days (0: kept for ever).
     "bind_log": {"file": "/var/log/entra-ldap/bind.log", "keep_days": 30},
+    # Failed logins, wherever they were: a Samba server raising an account's
+    # bad-password count, or a failed LDAP bind as a user (a Linux login). One
+    # line each in file (null: none), and rows in the failed_logins table,
+    # deleted after bind_log.keep_days.
+    "failed_logins": {"file": "/var/log/entra-ldap/failed-logins.log"},
     "sync": {"interval_seconds": 300, "require_account_enabled": True},
     # Disconnected operation: how long a tenant's accounts stay as last synced
     # when Entra can't be reached, counted from when a sync is overdue

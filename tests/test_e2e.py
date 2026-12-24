@@ -351,6 +351,7 @@ def test_end_to_end():
         "base_dn": "dc=contoso,dc=com",
         "db_path": os.path.join(tmp, "db.sqlite"),
         "bind_log": {"file": os.path.join(tmp, "bind.log"), "keep_days": 30},
+        "failed_logins": {"file": os.path.join(tmp, "failed-logins.log")},
         "sync": {"interval_seconds": 2}, "disconnected": {"max_duration": "10m"},
         "posix": {"reserved_ids": [1002]},
         "access": {"allow_anonymous": False, "bind_accounts": [
@@ -688,6 +689,20 @@ def test_end_to_end():
 
         # --- Allocated tab: when each password was set, and how ---
         allocated = admin.get("/admin?tab=directory").data.decode().split('id="panel-directory"')[1]
+        # Sorting the Directory: each header reloads the tab sorted by it; again reverses.
+        def dir_uids(q=""):
+            t = admin.get("/admin?tab=directory" + q).data.decode().split('<table id="directory">')[1].split("</table>")[0]
+            return re.findall(r"<tr><td>([^<]+)</td><td class=\"num\">", t), t
+        by_num, t = dir_uids()
+        assert 'aria-sort="ascending"' in t and "UID / GID ▲" in t, "by uid number by default"
+        assert 'href="/admin?tab=directory&amp;sort=uid&amp;desc=0#directory"' in t
+        assert 'href="/admin?tab=directory&amp;sort=uid_number&amp;desc=1#directory"' in t, "again: reversed"
+        by_name, t = dir_uids("&sort=uid")
+        assert by_name == sorted(by_num, key=lambda u: (u.casefold(), u)) and "Username ▲" in t, by_name
+        rev, t = dir_uids("&sort=uid&desc=1")
+        assert rev == by_name[::-1] and "Username ▼" in t
+        assert set(dir_uids("&sort=status")[0]) == set(by_num) and set(dir_uids("&sort=login&desc=1")[0]) == set(by_num)
+        assert dir_uids("&sort=bogus")[0] == by_num, "an unknown column: the default"
         row = lambda uid: allocated.split(f"<tr><td>{uid}</td>")[1].split("</tr>")[0]  # noqa: E731
         assert "by the user" in row("alice") and time.strftime("%Y-%m-%d") in row("alice"), row("alice")
         assert "imported from Samba" in row("mlee"), row("mlee")
@@ -947,6 +962,56 @@ def test_end_to_end():
         assert not s1.modify(f"uid=carol,ou=people,{base}", {"sambaBadPasswordCount": [("MODIFY_REPLACE", ["1"])]})
         assert s1.result["description"] == "noSuchObject", s1.result
         assert not s1.modify(f"uid=alice,ou=people,{base}", {"sambaNTPassword": [("MODIFY_REPLACE", ["00" * 16])]})
+        # Failed logins, from every server, in one place. Samba reports a wrong password by
+        # raising the account's shared bad-password count; a count back to 0 is a good login.
+        fails = lambda **k: Store(cfg["db_path"]).failed_logins(50, **k)  # noqa: E731
+        bad = lambda conn, n, t, **more: conn.modify(f"uid=alice,ou=people,{base}", {  # noqa: E731
+            "sambaBadPasswordCount": [("MODIFY_REPLACE", [str(n)])],
+            "sambaBadPasswordTime": [("MODIFY_REPLACE", [str(t)])], **more})
+        legacy = [f for f in fails(uid="alice", service="samba")]
+        assert [(f["source"], f["reason"]) for f in legacy] == \
+            [(f"cn=samba,{base}", "wrong password (bad password count 2)")], "the config.yaml account's write, earlier"
+        n0 = len(fails(service="samba"))
+        t0 = int(time.time())
+        assert bad(s1, 1, t0) and bad(s1, 1, t0), "a second write with nothing new"
+        assert bad(s1, 2, t0 + 5)
+        got = fails(service="samba")[:len(fails(service="samba")) - n0][::-1]
+        assert [(f["uid"], f["source"], f["host"], f["reason"]) for f in got] == [
+            ("alice", F1, "127.0.0.1", "wrong password (bad password count 1)"),
+            ("alice", F1, "127.0.0.1", "wrong password (bad password count 2)")], got
+        assert bad(s1, 1, t0 + 2000), "after the observation window Samba starts again at 1: still a failure"
+        assert fails(service="samba")[0]["reason"] == "wrong password (bad password count 1)"
+        assert bad(s1, 5, t0 + 2010, sambaAcctFlags=[("MODIFY_REPLACE", ["[UL         ]"])])
+        assert fails()[0]["reason"] == "wrong password (bad password count 5), locked out"
+        n1 = len(fails())
+        assert s1.modify(f"uid=alice,ou=people,{base}", {"sambaBadPasswordCount": [("MODIFY_REPLACE", ["0"])],
+                                                         "sambaAcctFlags": [("MODIFY_REPLACE", ["[U          ]"])]})
+        assert len(fails()) == n1, "a good login isn't one"
+        assert not Connection(srv, f"uid=alice,ou=people,{base}", "Wrong-Pass-9").bind()
+        f = fails()[0]
+        assert (f["uid"], f["service"], f["reason"], f["host"]) == ("alice", "ldap", "wrong password", "127.0.0.1"), f
+        assert all(f["uid"] != f"uid=nosuchuser,ou=people,{base}" for f in fails()), "accounts only"
+        assert Store(cfg["db_path"]).last_failed_logins()["alice"]["service"] == "ldap"
+        flog = open(cfg["failed_logins"]["file"]).read()
+        assert f"samba alice on {F1} from 127.0.0.1: wrong password (bad password count 5), locked out\n" in flog
+        assert f"samba alice on cn=samba,{base} from 127.0.0.1: wrong password (bad password count 2)" in flog
+        assert "ldap alice from 127.0.0.1: wrong password\n" in flog
+        assert "Wrong-Pass-9" not in flog and "bind " not in flog, "nothing else"
+        fpage = admin.get("/admin/failed").data.decode()
+        assert "<h1>Failed logins</h1>" in fpage and f'Samba on <a href="/admin/failed?source={F1}">{F1}</a>' in fpage
+        assert "Linux (LDAP)" in fpage and "locked out" in fpage and "for 30 days" in fpage
+        assert f'<option value="{F1}">' in fpage and '<option value="LDAP bind">' not in fpage, "servers to filter by"
+        only = admin.get("/admin/failed?service=ldap").data.decode()
+        assert "Linux (LDAP)" in only and "Samba on" not in only.split("<table")[1]
+        assert "bad password count 2" in admin.get(f"/admin/failed?source=cn=samba,{base}").data.decode()
+        assert "No failed logins that match" in admin.get("/admin/failed?uid=nobody-at-all").data.decode()
+        assert "Samba only" not in admin.get("/admin/failed?uid=mlee").data.decode() and "mlee" in admin.get("/admin/failed?uid=mlee").data.decode()
+        assert portal_login(cfg_path, ALICE).get("/admin/failed").status_code == 403, "admins only"
+        assert '<a href="/admin/failed">Failed logins</a>' in admin.get("/admin").data.decode()
+        dpage = admin.get("/admin?tab=directory&sort=failed&desc=1").data.decode()
+        arow = next(r for r in dpage.split('<table id="directory">')[1].split("<tr>") if "<td>alice</td>" in r)
+        assert "Linux (LDAP) from 127.0.0.1" in arow and 'href="/admin/failed?uid=alice"' in arow, arow
+        assert "Last failed login ▼" in dpage
         # A group's new member reaches the server within seconds, with no change to the server.
         cli("group", "add", "--group", "devs", "--uid", "carol")
         assert wait_for(lambda: "carol" in seen(dn1, P1)), "joined devs"
@@ -976,9 +1041,20 @@ def test_end_to_end():
         labels = re.findall(r'<label for="tab-(\w+)">', page)
         assert labels.index("samba") == labels.index("directory") - 1, labels
         panel = page.split('id="panel-samba"')[1].split("</section>")[0]
-        assert dn1 in panel and "media box" in panel and "3 accounts" in panel, panel[:2000]
+        assert dn1 in panel.replace("<wbr>", "") and "media box" in panel and "3 accounts" in panel, panel[:2000]
+        assert '<td class="wrap">3 accounts' in panel and '<span class="nw">devs</span>' in panel, "members wrap"
         assert "pbkdf2_hmac" in panel and "smbpasswd -w" in panel, "the hash command"
         assert "cn=samba,dc=contoso,dc=com" in panel and "deprecated" in panel, "the old bind account is listed"
+        # Each server's suggestions: sorted, without those already on it.
+        users_dl = panel.split(f'<datalist id="samba-users-{F1}">')[1].split("</datalist>")[0]
+        offered = re.findall(r'<option value="([^"]+)"', users_dl)
+        assert offered == sorted(offered, key=lambda u: (u.casefold(), u)) and "alice" not in offered, offered
+        assert "jsmith" in offered, "in devs, but not listed by name: it can still be added"
+        groups_dl = panel.split(f'<datalist id="samba-groups-{F1}">')[1].split("</datalist>")[0]
+        offered_g = re.findall(r'<option value="([^"]+)"', groups_dl)
+        assert "devs" not in offered_g and offered_g == sorted(offered_g, key=str.casefold), offered_g
+        users_dl2 = panel.split(f'<datalist id="samba-users-{F2}">')[1].split("</datalist>")[0]
+        assert 'value="alice"' in users_dl2, "the other server still offers alice"
         stored = {sv["fqdn"]: sv["pw_hash"] for sv in Store(cfg["db_path"]).samba_servers()}
         assert P1 not in panel and stored[F1].split("$")[3] not in page, "neither the password nor the hash is shown"
         r = admin.post("/admin/samba/enable", data={"csrf": "nope", "fqdn": F2, "enabled": "0"})
@@ -1287,11 +1363,17 @@ carol:garbage$$:19000::::::
         assert "<h2>Shared groups</h2>" in groups_tab and "User private groups</h2>" in groups_tab
         assert "<td>ops</td>" in shared and "<td>devs</td>" in shared
         assert "<td>alice</td>" not in shared and "<td>jsmith</td>" not in shared, "private groups apart"
-        alice_g = private.split("<tr><td>alice</td>")[1].split("</tr>")[0]
+        row_of = lambda tbl, name: next(r for r in tbl.split("<tr>") if f"<td>{name}</td>" in r)  # noqa: E731
+        alice_g = row_of(private, "alice")
         assert "made with the account" in alice_g and "remove alice" not in alice_g, "read-only"
-        jsmith_g = private.split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
+        jsmith_g = row_of(private, "jsmith")
         assert "John Smith" in jsmith_g and 'aria-label="username to add to jsmith"' in jsmith_g, "imported: editable"
         assert "<td>mlee</td>" not in private, "mlee's primary group is users (gid 100): no private group"
+        # GID is the first column, and each table is in gid order.
+        for tbl in (shared, private):
+            assert tbl.split("<tr>")[1].startswith("<th>GID</th><th>Group</th>"), tbl[:120]
+            gids = [int(x) for x in re.findall(r'<tr><td class="num">(\d+)</td>', tbl)]
+            assert gids and gids == sorted(gids), gids
         r = admin.post("/admin/group/add", data={"csrf": "nope", "group": "ops", "uid": "jsmith"})
         assert r.status_code == 400
         r = admin.post("/admin/group/add", data={"csrf": csrf_of(page), "group": "ops", "uid": "jsmith"})
@@ -1371,7 +1453,24 @@ carol:garbage$$:19000::::::
         labels = re.findall(r'<label for="tab-(\w+)">', page)
         assert labels.index("users") == labels.index("groups") - 1, ("just before POSIX groups", labels)
         users_tab = page.split('id="panel-users"')[1].split("</section>")[0]
-        js_row = users_tab.split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
+        js_row = next(r for r in users_tab.split("<tr>") if "<td>jsmith</td>" in r).split("</tr>")[0]
+        # UID first; every column sorts, by UID by default.
+        def users_order(q=""):
+            t = admin.get("/admin?tab=users" + q).data.decode().split('<table id="posix-users">')[1].split("</table>")[0]
+            return re.findall(r'<tr><td class="num">(\d+) / \d+</td><td>([^<]+)</td>', t), t
+        rows, t = users_order()
+        heads = re.findall(r'title="sort by [^"]+">([^<▲▼]+?)(?: [▲▼])?</a></th>', t)
+        assert heads == ["UID / GID", "Username", "Name", "Home directory", "Login shell"], heads
+        nums = [int(n_) for n_, _ in rows]
+        assert nums == sorted(nums) and "UID / GID ▲" in t
+        by_name = [u for _, u in users_order("&sort=uid")[0]]
+        assert by_name == sorted(by_name, key=lambda u: (u.casefold(), u)), by_name
+        assert [u for _, u in users_order("&sort=uid&desc=1")[0]] == by_name[::-1]
+        shells, t = users_order("&sort=shell")
+        assert "Login shell ▲" in t and len(shells) == len(rows)
+        assert users_order("&sort=home&desc=1")[1].count("Home directory ▼") == 1
+        assert "UID / GID ▲" in admin.get("/admin?tab=directory&sort=shell").data.decode().split(
+            '<table id="posix-users">')[1].split("</tr>")[0], "another tab's sort doesn't apply here"
         assert '<a href="#edit-jsmith" class="edit-open">Edit…</a>' in js_row, "opens the pop-out window"
         js_modal = users_tab.split('<div class="modal" id="edit-jsmith"')[1].split('<div class="modal" ')[0]
         assert 'role="dialog"' in js_modal and ">Edit jsmith</h3>" in js_modal
@@ -1420,7 +1519,8 @@ carol:garbage$$:19000::::::
         assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
         page = admin.get("/admin?tab=directory").data.decode()
         directory = page.split('id="panel-directory"')[1].split("</section>")[0]
-        assert "<th>Samba password</th><th>POSIX password</th>" in directory
+        heads = re.findall(r'title="sort by [^"]+">([^<▲▼]+?)(?: [▲▼])?</a></th>', directory)
+        assert heads[4:6] == ["Samba password", "POSIX password"], heads
         js_row = directory.split("<tr><td>jsmith</td>")[1].split("</tr>")[0]
         assert "Lock POSIX password" in js_row and "Lock all POSIX passwords" in directory
         # One account.

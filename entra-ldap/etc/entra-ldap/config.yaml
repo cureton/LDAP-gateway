@@ -18,7 +18,10 @@ db_path: /var/lib/entra-ldap/entraldap.db
 
 bind_log:                        # every bind as an account (Linux logins), good and failed
   file: /var/log/entra-ldap/bind.log   # one line each; logrotate keeps 30 days
-  keep_days: 30                  # the bind log page's entries (database) are deleted after this
+  keep_days: 30                  # the bind log page's entries (database) are deleted after this,
+                                 # and the failed logins page's
+failed_logins:                   # every wrong password: on a Samba server, or in a Linux login
+  file: /var/log/entra-ldap/failed-logins.log   # one line each; logrotate keeps 30 days
 
 sync:
   interval_seconds: 300          # how often to pull users from Entra

@@ -111,6 +111,15 @@ CREATE TABLE IF NOT EXISTS bind_log (
     host TEXT, ok INTEGER NOT NULL, reason TEXT
 );
 CREATE INDEX IF NOT EXISTS bind_log_who ON bind_log (who);
+-- Every failed login, in one place: service is 'samba' (a Samba server raised the
+-- account's bad-password count; source is the server's FQDN, or its bind DN for
+-- a config.yaml role samba account) or 'ldap' (a failed bind as the account).
+-- host is the address it came from: the Samba server, or the Linux client.
+CREATE TABLE IF NOT EXISTS failed_logins (
+    ts REAL NOT NULL, uid TEXT NOT NULL, tid TEXT, oid TEXT, service TEXT NOT NULL,
+    source TEXT, host TEXT, reason TEXT
+);
+CREATE INDEX IF NOT EXISTS failed_logins_uid ON failed_logins (uid);
 -- Samba servers (the Samba servers tab): each binds as cn=<fqdn>,ou=samba,<base>
 -- with its own password, whose PBKDF2 hash it made itself, and sees only its
 -- members: the users listed, and the current members of the groups listed.
@@ -1328,8 +1337,11 @@ class Store:
             return n
 
     def set_samba_attrs(self, uid, changes):
-        """changes: {attr: value-or-None}. None deletes."""
+        """changes: {attr: value-or-None}. None deletes. Returns the values the
+        changed attributes had before."""
         with self._conn() as c:
+            before = {r["attr"]: r["value"] for r in c.execute(
+                "SELECT attr, value FROM samba_attrs WHERE uid=?", (uid,)) if r["attr"] in changes}
             for attr, val in changes.items():
                 if val is None:
                     c.execute("DELETE FROM samba_attrs WHERE uid=? AND attr=?", (uid, attr))
@@ -1338,6 +1350,7 @@ class Store:
                                  ON CONFLICT(uid,attr) DO UPDATE SET value=excluded.value""",
                               (uid, attr, str(val)))
             self._bump(c)
+        return before
 
     # ---- audit --------------------------------------------------------------
     @staticmethod
@@ -1386,6 +1399,10 @@ class Store:
                        1 if ok else 0, reason))
             if not account:
                 return
+            if not ok:
+                c.execute("INSERT INTO failed_logins VALUES (?,?,?,?,?,?,?,?)",
+                          (now, who, a["tid"] if a else None, a["oid"] if a else None, "ldap",
+                           "LDAP bind", host, reason))
             if ok:
                 c.execute("""INSERT INTO user_binds (uid, ok_at, ok_host) VALUES (?,?,?)
                              ON CONFLICT(uid) DO UPDATE SET ok_at=excluded.ok_at, ok_host=excluded.ok_host""",
@@ -1414,10 +1431,49 @@ class Store:
             return [dict(r) for r in c.execute(sql, (*args, int(limit)))]
 
     def expunge_bind_log(self, keep_days):
-        """Delete bind log entries older than keep_days; how many went."""
+        """Delete bind log and failed login entries older than keep_days; how many went."""
+        cut = time.time() - float(keep_days) * 86400
         with self._conn() as c:
-            return c.execute("DELETE FROM bind_log WHERE ts < ?",
-                             (time.time() - float(keep_days) * 86400,)).rowcount
+            n = c.execute("DELETE FROM bind_log WHERE ts < ?", (cut,)).rowcount
+            return n + c.execute("DELETE FROM failed_logins WHERE ts < ?", (cut,)).rowcount
+
+    def record_failed_login(self, uid, service, source, host, reason):
+        """Note a failed login that wasn't an LDAP bind (record_bind notes those):
+        a Samba server raising the account's bad-password count."""
+        with self._conn() as c:
+            a = c.execute("SELECT tid, oid FROM accounts WHERE uid=?", (uid,)).fetchone()
+            c.execute("INSERT INTO failed_logins VALUES (?,?,?,?,?,?,?,?)",
+                      (time.time(), uid, a["tid"] if a else None, a["oid"] if a else None, service,
+                       source, host, reason))
+
+    def failed_logins(self, limit=100, before=None, uid=None, service=None, source=None):
+        """Failed logins, newest first: up to limit, older than rowid before, for one
+        account, one service (samba or ldap) and/or one source (a Samba server)."""
+        where, args = [], []
+        for col, val in (("f.uid", uid), ("f.service", service), ("f.source", source)):
+            if val:
+                where.append(f"{col} = ?"); args.append(val)
+        if before:
+            where.append("f.rowid < ?"); args.append(int(before))
+        sql = f"""SELECT f.rowid AS id, f.*, e.display_name AS display_name, e.upn AS upn
+                  FROM failed_logins f LEFT JOIN entra_users e ON e.tid = f.tid AND e.oid = f.oid
+                  {"WHERE " + " AND ".join(where) if where else ""}
+                  ORDER BY f.rowid DESC LIMIT ?"""
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(sql, (*args, int(limit)))]
+
+    def last_failed_logins(self):
+        """{uid: its latest failed login, any service}, with how many it has had."""
+        with self._conn() as c:
+            rows = c.execute("""SELECT f.*, n.count FROM failed_logins f
+                                JOIN (SELECT uid, max(rowid) AS last, count(*) AS count
+                                      FROM failed_logins GROUP BY uid) n ON f.rowid = n.last""").fetchall()
+            return {r["uid"]: dict(r) for r in rows}
+
+    def failed_login_sources(self):
+        """The sources failed logins have come from, for the page's filter."""
+        with self._conn() as c:
+            return [r[0] for r in c.execute("SELECT DISTINCT source FROM failed_logins ORDER BY source")]
 
     def user_binds(self):
         """{uid: its last good and failed bind}."""

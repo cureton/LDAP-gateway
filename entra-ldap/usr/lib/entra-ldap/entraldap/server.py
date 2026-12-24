@@ -39,6 +39,10 @@ log = logging.getLogger("entraldap")
 bindlog = logging.getLogger("entraldap.binds")
 bindlog.propagate = False
 bindlog.setLevel(logging.INFO)
+# failed_logins.file: one line per failed login, Samba's and LDAP's together.
+failedlog = logging.getLogger("entraldap.failed")
+failedlog.propagate = False
+failedlog.setLevel(logging.INFO)
 
 SECRET_ATTRS = {"sambantpassword", "sambalmpassword", "userpassword"}
 # Attributes Samba (role "samba") may write. Everything else stays read-only.
@@ -323,7 +327,8 @@ class Gateway:
     # ---- Samba writes (blocking: run in a worker thread) -----------------
     def apply_samba_modify(self, dn, changes):
         """Store Samba's writes. `changes` maps lower-case attribute to
-        (operation, name, values). Raises LDAPError if any isn't allowed."""
+        (operation, name, values). Raises LDAPError if any isn't allowed.
+        Returns (uid, reason) if the write records a failed login, else None."""
         if self.domain_name_of(dn) is not None:  # every name shares the one domain
             bad = set(changes) - SAMBA_DOMAIN_WRITABLE
             if bad:
@@ -346,10 +351,12 @@ class Gateway:
                     upd["locked"] = "1" if "L" in vals[0] else None
                 continue
             upd[SAMBA_USER_WRITABLE[a]] = None if (op == 1 or not vals) else vals[0]
-        self.store.set_samba_attrs(row["uid"], upd)
+        before = self.store.set_samba_attrs(row["uid"], upd)
         if "locked" in upd:
             self.store.audit("account_locked" if upd["locked"] else "account_unlocked",
                              row["tid"], row["oid"], row["uid"], "samba")
+        reason = samba_failure(before, upd)
+        return (row["uid"], reason) if reason else None
 
     # ---- binds (blocking: PBKDF2 is slow on purpose) ----------------------
     def check_user_bind(self, row, pw):
@@ -580,10 +587,24 @@ class Connection:
         host = self.peer[0] if isinstance(self.peer, tuple) else str(self.peer)
         (log.warning if warn else log.info)("bind %s from %s: %s", who, host, "ok" if ok else reason)
         bindlog.info("bind %s from %s: %s", who, host, "ok" if ok else reason)
+        if account and not ok:  # a failed Linux login, in the failed login log too
+            failedlog.info("ldap %s from %s: %s", who, host, reason)
         try:
             await asyncio.to_thread(self.gw.store.record_bind, who, ok, host, reason, account)
         except Exception as e:  # noting it mustn't decide the bind
             log.warning("couldn't record %s's bind in the LDAP bind log: %s", who, e)
+
+    async def _note_samba_failure(self, uid, reason):
+        """A Samba server raised an account's bad-password count: a failed Samba
+        login, logged with the server (its FQDN, or a config.yaml bind DN)."""
+        host = self.peer[0] if isinstance(self.peer, tuple) else str(self.peer)
+        source = self.server or self.bound_dn
+        log.info("Samba login failed: %s on %s (%s): %s", uid, source, host, reason)
+        failedlog.info("samba %s on %s from %s: %s", uid, source, host, reason)
+        try:
+            await asyncio.to_thread(self.gw.store.record_failed_login, uid, "samba", source, host, reason)
+        except Exception as e:  # noting it mustn't stop Samba's write
+            log.warning("couldn't record %s's failed Samba login: %s", uid, e)
 
     # ---- extended operations ---------------------------------------------
     async def _extended(self, mid, req):
@@ -667,7 +688,9 @@ class Connection:
             name = A.text(ch["modification"]["type"])
             vals = [A.text(v) for v in ch["modification"]["vals"]]
             changes[name.lower()] = (int(ch["operation"]), name, vals)
-        await asyncio.to_thread(self.gw.apply_samba_modify, dn, changes)
+        failed = await asyncio.to_thread(self.gw.apply_samba_modify, dn, changes)
+        if failed:
+            await self._note_samba_failure(*failed)
         self.gw.republish()
         await self._send(A.encode_result(mid, "modifyResponse", A.SUCCESS))
 
@@ -675,6 +698,31 @@ class Connection:
 # --------------------------------------------------------------------------- #
 # Service
 # --------------------------------------------------------------------------- #
+def samba_failure(before, after):
+    """If Samba's write to an account records a failed login, why, else None.
+    before and after map stored attribute names (sambaBadPasswordCount, and
+    locked for the L flag) to values; after holds only what Samba changed, None
+    for removed. Samba raises sambaBadPasswordCount and sets sambaBadPasswordTime
+    to now on each wrong password; once its observation window has passed it
+    starts again at 1, so a later time with a count above 0 is one too. A count
+    set to 0 is a good login."""
+    def num(d, k):
+        try:
+            return int(d.get(k) or 0)
+        except ValueError:
+            return 0
+    if "sambaBadPasswordCount" not in after and "sambaBadPasswordTime" not in after:
+        return None
+    count = num(after, "sambaBadPasswordCount") if "sambaBadPasswordCount" in after \
+        else num(before, "sambaBadPasswordCount")
+    if count <= 0:
+        return None
+    if count > num(before, "sambaBadPasswordCount") or \
+            num(after, "sambaBadPasswordTime") > num(before, "sambaBadPasswordTime"):
+        return f"wrong password (bad password count {count})" + (", locked out" if after.get("locked") else "")
+    return None
+
+
 def _printable(raw):
     """A client-sent name, safe to log: decoded, control characters escaped, cut short."""
     text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
@@ -705,27 +753,28 @@ async def _every(seconds, fn, now):
             log.exception("periodic task failed")
 
 
-def open_bind_log(path):
-    """Write bind lines to path as well. WatchedFileHandler opens the file again
-    once logrotate has moved it."""
-    for h in list(bindlog.handlers):
-        bindlog.removeHandler(h)
+def open_bind_log(path, logger=bindlog, what="bind log", lines="binds"):
+    """Write a log's lines to path as well. WatchedFileHandler opens the file
+    again once logrotate has moved it."""
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
         h.close()
     if not path:
         return
     try:
         h = logging.handlers.WatchedFileHandler(path, encoding="utf-8")
     except OSError as e:
-        log.warning("can't write the bind log %s: %s; binds go to the service log and the "
-                    "database only", path, e)
+        log.warning("can't write the %s %s: %s; %s go to the service log and the "
+                    "database only", what, path, e, lines)
         return
     h.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%Y-%m-%dT%H:%M:%S%z"))
-    bindlog.addHandler(h)
+    logger.addHandler(h)
 
 
 async def _main(cfg):
     store = Store(cfg["db_path"])
     open_bind_log(cfg["bind_log"]["file"])
+    open_bind_log(cfg["failed_logins"]["file"], failedlog, "failed login log", "failed logins")
     gw = Gateway(cfg, store, vault(cfg, required=cfg["samba"]["enabled"]))
     gw.republish()  # serve last-known (non-stale) state immediately on restart
 

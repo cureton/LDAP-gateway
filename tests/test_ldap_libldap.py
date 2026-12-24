@@ -126,7 +126,7 @@ LDAP_OPT_PROTOCOL_VERSION = 0x0011
 LDAP_OPT_REFERRALS = 0x0008
 LDAP_OPT_X_TLS_REQUIRE_CERT = 0x6006
 LDAP_OPT_X_TLS_NEVER = 0
-LDAP_MOD_REPLACE = 2
+LDAP_MOD_ADD, LDAP_MOD_DELETE, LDAP_MOD_REPLACE = 0, 1, 2
 
 # The test certificate is self-signed: don't verify it (global option, set
 # before any connection is made).
@@ -202,9 +202,10 @@ class Client:
     def _mods(self, changes):
         keep = []
         mods = (ctypes.POINTER(LDAPMod) * (len(changes) + 1))()
-        for i, (attr, vals) in enumerate(changes):
+        for i, change in enumerate(changes):  # (attr, vals): a replace; or (op, attr, vals)
+            op, attr, vals = change if len(change) == 3 else (LDAP_MOD_REPLACE, *change)
             arr = (ctypes.c_char_p * (len(vals) + 1))(*[v.encode() for v in vals], None)
-            m = LDAPMod(LDAP_MOD_REPLACE, attr.encode(), arr)
+            m = LDAPMod(op, attr.encode(), arr)
             keep += [arr, m]
             mods[i] = ctypes.pointer(m)
         return mods, keep
@@ -401,7 +402,7 @@ def start(tmp, env, graph_url, tls):
     raise SystemExit(open(log.name).read())
 
 
-def check(uri, port):
+def check(uri, port, store):
     c = Client(uri)
 
     # Root DSE without binding; everything else needs a bind.
@@ -484,6 +485,20 @@ def check(uri, port):
         {"sambaBadPasswordCount": ["2"]}
     assert s.modify(f"uid=alice,{PEOPLE}", [("uidNumber", ["0"])]) == 53, "only lockout data is writable"
     assert s.modify(f"uid=alice,{PEOPLE}", [("sambaBadPasswordCount", ["0"])]) == 0
+    # A wrong password, written as Samba writes it: each changed value deleted, then
+    # the new one added. It's a failed login, from the server that wrote it.
+    t = str(int(time.time()))
+    assert s.modify(f"uid=alice,{PEOPLE}", [
+        (LDAP_MOD_DELETE, "sambaBadPasswordCount", ["0"]), (LDAP_MOD_ADD, "sambaBadPasswordCount", ["1"]),
+        (LDAP_MOD_ADD, "sambaBadPasswordTime", [t])]) == 0
+    f = store.failed_logins(1)[0]
+    assert (f["uid"], f["service"], f["source"], f["reason"]) == \
+        ("alice", "samba", f"cn=samba,{BASE}", "wrong password (bad password count 1)"), f
+    n = len(store.failed_logins(500))
+    assert s.modify(f"uid=alice,{PEOPLE}", [
+        (LDAP_MOD_DELETE, "sambaBadPasswordCount", ["1"]), (LDAP_MOD_ADD, "sambaBadPasswordCount", ["0"]),
+        (LDAP_MOD_DELETE, "sambaBadPasswordTime", [t]), (LDAP_MOD_ADD, "sambaBadPasswordTime", ["0"])]) == 0
+    assert len(store.failed_logins(500)) == n, "reset after a good login: not a failure"
     assert "sambaDomainName" not in s.search(BASE, 2, "(uid=alice)")[1][f"uid=alice,{PEOPLE}"]
 
     # One SAM domain, answering to whatever name Samba asks for.
@@ -574,11 +589,11 @@ def main():
         store.samba_server_add_members(SERVER, ["alice"], source="test")
         proc, uri, port = start(tmp, env, graph_url, tls)
         try:
-            check(uri, port)
+            check(uri, port, store)
             if not tls:
                 check_export(uri, tmp, env)
             garbage(port, tls)
-            check(uri, port)  # still serving
+            check(uri, port, store)  # still serving
             assert proc.poll() is None, "server exited"
             print(f"{uri.split(':')[0]}: OK")
         finally:

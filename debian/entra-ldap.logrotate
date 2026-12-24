@@ -1,5 +1,6 @@
-# bind.log: one line per LDAP bind as an account. The service opens the file
-# again once it has been moved, so no restart is needed.
+# bind.log: one line per LDAP bind as an account; failed-logins.log: one line
+# per wrong password, on a Samba server or in a Linux login. The service opens
+# each file again once it has been moved, so no restart is needed.
 /var/log/entra-ldap/*.log {
 	su entra-ldap entra-ldap
 	daily

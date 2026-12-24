@@ -572,7 +572,7 @@ def test_end_to_end():
 
         b = wait_for(lambda: entry("bob"))
         assert b.loginShell.value == "/usr/sbin/nologin" and "disabled in Entra" in b.description.value
-        cr = entry("carol")
+        cr = wait_for(lambda: entry("carol"))
         assert int(cr.uidNumber.value) == 5000 and int(cr.gidNumber.value) == 100
         assert "not in Entra" in cr.description.value
         c.search(f"ou=groups,{base}", "(cn=carol)")

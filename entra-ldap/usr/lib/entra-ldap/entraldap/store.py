@@ -1364,6 +1364,21 @@ class Store:
             self._bump(c)
             return n
 
+    def clear_posix_password(self, uid, source=None):
+        """Clear an account's POSIX password hash, wherever it came from (set in the
+        portal or by an admin, or imported, which NIS uses too). Linux and NIS
+        password logins stop until a new password is set; the Samba password stays.
+        Returns False if it had none."""
+        with self._conn() as c:
+            a = self._account(c, uid)
+            n = c.execute("UPDATE passwords SET pw_hash='', posix_set=NULL, posix_via=NULL "
+                          "WHERE uid=? AND pw_hash != ''", (a["uid"],)).rowcount
+            n += c.execute("DELETE FROM unix_hashes WHERE uid=?", (a["uid"],)).rowcount
+            if n:
+                self._audit(c, a["tid"], a["oid"], a["uid"], "posix_password_cleared", source, None)
+                self._bump(c)
+            return bool(n)
+
     def set_samba_attrs(self, uid, changes):
         """changes: {attr: value-or-None}. None deletes. Returns the values the
         changed attributes had before."""

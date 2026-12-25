@@ -904,6 +904,13 @@ undoes it; unlocking everyone leaves accounts locked one by one as they are
 (`entra-ldap posix-password status` lists them). The user's own portal page
 says when Linux password logins are off. Every change is in the audit log.
 
+**Clearing a POSIX password hash.** **Clear POSIX password hash…** on the
+Directory tab (or `entra-ldap posix-password clear --uid alice`) deletes
+the account's POSIX password hash. Linux and NIS password logins stop
+until the user sets a new password in the portal; the Samba password and
+SSH keys keep working, and the account stays active. Unlike a lock, it
+can't be undone. It's in the audit log as "POSIX password hash cleared".
+
 ## Signing in to the portal
 
 The portal doesn't talk to Entra itself. Apache's

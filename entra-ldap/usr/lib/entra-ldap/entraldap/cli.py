@@ -385,6 +385,9 @@ def main(argv=None):
     pp = sub.add_parser("posix-password", help="lock or unlock POSIX passwords (Linux and NIS password "
                         "logins; Samba is unaffected)").add_subparsers(dest="ppcmd", required=True)
     pp.add_parser("status", help="show whether all, or which, POSIX passwords are locked")
+    pp.add_parser("clear", help="clear an account's POSIX password hash: Linux and NIS password logins "
+                  "stop until a new password is set; the Samba password stays").add_argument(
+        "--uid", required=True, help="username")
     for verb in ("lock", "unlock"):
         pl = pp.add_parser(verb, help=f"{verb} one account's POSIX password, or every account's")
         who = pl.add_mutually_exclusive_group(required=True)
@@ -721,6 +724,16 @@ def main(argv=None):
             print("all POSIX passwords are locked" if store.posix_passwords_locked()
                   else "POSIX passwords are not locked for everyone")
             print(f"locked one by one: {', '.join(locked)}" if locked else "none locked one by one")
+        elif args.ppcmd == "clear":
+            try:
+                gone = store.clear_posix_password(args.uid, source="cli")
+            except ValueError as err:
+                sys.exit(str(err))
+            if not gone:
+                print(f"{args.uid}: no POSIX password hash to clear")
+            else:
+                print(f"{args.uid}: POSIX password hash cleared")
+                print("Linux and NIS password logins stop until a new password is set; Samba keeps working")
         else:
             lock = args.ppcmd == "lock"
             try:

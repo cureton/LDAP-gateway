@@ -334,7 +334,19 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         {% if not a.posix_locked_all %}<form method="post" action="{{ url_for('admin_posix_lock') }}" class="posix-toggle">
           <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
           <input type="hidden" name="lock" value="{{ '0' if a.posix_pw_locked else '1' }}">
-          <button type="submit" class="link">{{ 'Unlock' if a.posix_pw_locked else 'Lock' }} POSIX password</button></form>{% endif %}</td>
+          <button type="submit" class="link">{{ 'Unlock' if a.posix_pw_locked else 'Lock' }} POSIX password</button></form>{% endif %}
+        {% if a.pw_hash or a.unix_hash_enc %}<a href="#clear-posix-{{ a.uid }}" class="edit-open small">Clear POSIX password hash…</a>
+        <div class="modal" id="clear-posix-{{ a.uid }}" role="dialog" aria-modal="true" aria-labelledby="clear-posix-{{ a.uid }}-title">
+          <a href="#directory" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+          <div class="modal-box">
+            <h3 id="clear-posix-{{ a.uid }}-title">Clear {{ a.uid }}'s POSIX password hash?</h3>
+            <p class="muted small">Linux and NIS password logins stop until {{ a.uid }} sets a new password in the portal. The Samba password and SSH keys keep working. This can't be undone.</p>
+            <form method="post" action="{{ url_for('admin_posix_clear') }}" class="edit-user">
+              <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="uid" value="{{ a.uid }}">
+              <div class="modal-actions"><a href="#directory" class="btn-secondary">Cancel</a><button type="submit" class="danger">Clear</button></div>
+            </form>
+          </div>
+        </div>{% endif %}</td>
       <td class="logins">{% if a.bind_ok %}{{ a.bind_ok }}<br><span class="muted small">from {{ a.bind.ok_host }}</span>{% else %}<span class="muted">never</span>{% endif %}
         {% if a.bind_fail %}<br><span class="pill locked" title="last failed: {{ a.bind_fail }} from {{ a.bind.fail_host }}">failed</span>
           <span class="muted small">{{ a.bind_fail }} from {{ a.bind.fail_host }}: {{ a.bind.fail_reason }}</span>{% endif %}
@@ -615,7 +627,7 @@ AUDIT_EVENTS = {
     "added_local": "account added without Entra", "made_local": "made active without Entra",
     "local_ended": "no longer active without Entra",
     "deleted": "imported account deleted", "unretired": "number freed for reuse",
-    "admin_locked": "locked by an admin", "admin_unlocked": "unlocked by an admin",
+    "posix_password_cleared": "POSIX password hash cleared", "admin_locked": "locked by an admin", "admin_unlocked": "unlocked by an admin",
     "account_locked": "locked out (failed logins)", "account_unlocked": "lockout cleared", "locked": "locked out",
     "password_set": "password set", "password_cleared": "password cleared", "password_imported": "password imported",
     "portal_login": "signed in to the portal",  "unix_hashes_purged": "Unix (crypt) hashes purged",
@@ -1169,7 +1181,7 @@ def create_app(cfg, store=None, vlt=None):
                                source=f"portal:{u['oid']}")
         except (ValueError, KeyError) as e:
             return render_admin(error=f"Could not allocate: {e}", tab="setup")
-        return redirect(admin_url( tab="setup",
+        return redirect(admin_url(tab="setup",
                                 ok=f"Allocated {r['uid']}: uid {r['uid_number']}, gid {r['gid_number']}"))
 
     @app.post("/admin/link")
@@ -1185,7 +1197,7 @@ def create_app(cfg, store=None, vlt=None):
             r = store.link(request.form.get("uid", ""), e["tid"], e["oid"], source=f"portal:{u['oid']}")
         except ValueError as err:
             return render_admin(error=f"Could not link: {err}", tab="link")
-        return redirect(admin_url( tab="link",
+        return redirect(admin_url(tab="link",
                                 ok=f"Linked {r['uid']} (uid {r['uid_number']}) to {r['upn']}"))
 
     @app.post("/admin/local")
@@ -1203,7 +1215,7 @@ def create_app(cfg, store=None, vlt=None):
             return render_admin(error=f"Could not save: {err}", tab="link")
         done = "; ".join(x for x in (on and f"active without Entra: {', '.join(on)}",
                                      off and f"inactive until linked: {', '.join(off)}") if x)
-        return redirect(admin_url( tab="link", ok=f"Saved. {done}." if done else "Nothing changed."))
+        return redirect(admin_url(tab="link", ok=f"Saved. {done}." if done else "Nothing changed."))
 
     @app.post("/admin/delete")
     def admin_delete():
@@ -1217,7 +1229,7 @@ def create_app(cfg, store=None, vlt=None):
             gone = store.delete_unlinked(uids, source=f"portal:{u['oid']}")
         except ValueError as err:
             return render_admin(error=f"Nothing deleted: {err}", tab="link")
-        return redirect(admin_url( tab="link",
+        return redirect(admin_url(tab="link",
                                 ok=f"Deleted {', '.join(gone)}. Their uid numbers are retired."))
 
     def group_action(fn, ok):
@@ -1229,7 +1241,7 @@ def create_app(cfg, store=None, vlt=None):
             done = fn(group, [uid], source=f"portal:{u['oid']}")
         except ValueError as err:
             return render_admin(error=f"Could not change {group}: {err}", tab="groups")
-        return redirect(admin_url( tab="groups", ok=ok(group, uid) if done else "Nothing changed."))
+        return redirect(admin_url(tab="groups", ok=ok(group, uid) if done else "Nothing changed."))
 
     @app.post("/admin/group/add")
     def admin_group_add():
@@ -1250,7 +1262,7 @@ def create_app(cfg, store=None, vlt=None):
                                    cfg["posix"]["reserved_ids"], source=f"portal:{u['oid']}")
         except ValueError as err:
             return render_admin(error=f"Could not create {name}: {err}", tab="groups")
-        return redirect(admin_url( tab="groups", ok=f"Created group {name} (gid {n})."))
+        return redirect(admin_url(tab="groups", ok=f"Created group {name} (gid {n})."))
 
     @app.post("/admin/user/edit")
     def admin_user_edit():
@@ -1264,7 +1276,7 @@ def create_app(cfg, store=None, vlt=None):
         except ValueError as err:
             return render_admin(error=f"Could not save {uid}: {err}", tab="users")
         what = ", ".join({"shell": "login shell", "home": "home directory"}[f] for f in done)
-        return redirect(admin_url( tab="users", ok=f"Saved {uid}: {what}." if done else f"{uid}: nothing changed."))
+        return redirect(admin_url(tab="users", ok=f"Saved {uid}: {what}." if done else f"{uid}: nothing changed."))
 
     @app.post("/admin/group/rename")
     def admin_group_rename():
@@ -1276,7 +1288,7 @@ def create_app(cfg, store=None, vlt=None):
             gid = store.rename_group(name, new, source=f"portal:{u['oid']}")
         except ValueError as err:
             return render_admin(error=f"Could not rename {name}: {err}", tab="groups")
-        return redirect(admin_url( tab="groups", ok=f"Renamed group {name} to {new} (gid {gid})."))
+        return redirect(admin_url(tab="groups", ok=f"Renamed group {name} to {new} (gid {gid})."))
 
     # ---- Samba servers ----------------------------------------------------
     def samba_form():
@@ -1286,7 +1298,7 @@ def create_app(cfg, store=None, vlt=None):
         return u, request.form.get("fqdn", "").strip()
 
     def samba_done(msg):
-        return redirect(admin_url( tab="samba", ok=msg))
+        return redirect(admin_url(tab="samba", ok=msg))
 
     @app.post("/admin/samba/add")
     def admin_samba_add():
@@ -1346,7 +1358,7 @@ def create_app(cfg, store=None, vlt=None):
         except ValueError as err:
             return render_admin(error=f"{fqdn}: {err}", tab="samba")
         what = ", ".join([f"user {x}" for x in users] + [f"group {x}" for x in groups])
-        return redirect(admin_url( tab="samba", ok=f"{fqdn}: {'added' if add else 'removed'} {what}."
+        return redirect(admin_url(tab="samba", ok=f"{fqdn}: {'added' if add else 'removed'} {what}."
                                 if what else f"{fqdn}: nothing changed.") + f"#samba-members-{fqdn}")
 
     @app.post("/admin/samba/member/add")
@@ -1368,8 +1380,23 @@ def create_app(cfg, store=None, vlt=None):
         except ValueError as err:
             return render_admin(error=f"Could not change: {err}", tab="directory")
         who = f"{uid}'s POSIX password" if uid else "All POSIX passwords"
-        return redirect(admin_url( tab="directory", ok=f"{who} {'locked' if lock else 'unlocked'}."
+        return redirect(admin_url(tab="directory", ok=f"{who} {'locked' if lock else 'unlocked'}."
                                 + (" Samba passwords keep working." if lock else "")))
+
+    @app.post("/admin/posix-clear")
+    def admin_posix_clear():
+        u = require_admin()
+        if not secrets.compare_digest(request.form.get("csrf", ""), session.get("csrf", "")):
+            abort(400)
+        uid = request.form.get("uid", "")
+        try:
+            gone = store.clear_posix_password(uid, source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not clear: {err}", tab="directory")
+        if not gone:
+            return redirect(admin_url(tab="directory", ok=f"{uid} has no POSIX password hash to clear."))
+        return redirect(admin_url(tab="directory", ok=f"Cleared {uid}'s POSIX password hash. Linux and NIS "
+                                  "password logins stop until a new password is set; Samba keeps working."))
 
     @app.post("/admin/lock")
     def admin_lock():
@@ -1381,7 +1408,7 @@ def create_app(cfg, store=None, vlt=None):
             store.lock(uid, request.form.get("reason"), source=f"portal:{u['oid']}")
         except ValueError as err:
             return render_admin(error=f"Could not lock: {err}", tab="directory")
-        return redirect(admin_url( tab="directory",
+        return redirect(admin_url(tab="directory",
                                 ok=f"Locked {uid}: no login, LDAP bind or Samba until it is unlocked."))
 
     @app.post("/admin/unlock")
@@ -1394,7 +1421,7 @@ def create_app(cfg, store=None, vlt=None):
             cleared = store.unlock(uid, source=f"portal:{u['oid']}")
         except ValueError as err:
             return render_admin(error=f"Could not unlock: {err}", tab="directory")
-        return redirect(admin_url( tab="directory", ok=f"Unlocked {uid} (cleared: {', '.join(cleared)})."))
+        return redirect(admin_url(tab="directory", ok=f"Unlocked {uid} (cleared: {', '.join(cleared)})."))
 
     @app.post("/admin/unlink")
     def admin_unlink():
@@ -1407,7 +1434,7 @@ def create_app(cfg, store=None, vlt=None):
             return render_admin(error=f"Could not unlink: {err}", tab="directory")
         note = {"held": " Its imported password stays with it.",
                 "dropped": " The password set since the link was removed."}.get(r["password"], "")
-        return redirect(admin_url( tab="link",
+        return redirect(admin_url(tab="link",
                                 ok=f"Unlinked {r['uid']} (uid {r['uid_number']}) from {r['upn']}.{note}"))
 
     @app.get("/logout")

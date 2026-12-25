@@ -333,6 +333,12 @@ def samba_check(tmp, ldap_port, smb_admin_pw):
         smbd.wait(timeout=5)
 
 
+def row_in(page, uid):
+    """An account's row in the Directory table."""
+    t = page.split('<table id="directory">')[1].split("</table>")[0]
+    return next(r for r in t.split("<tr>") if r.startswith(f"<td>{uid}</td>"))
+
+
 def said(client, r):
     """The message the admin page shows after an action: follow its redirect."""
     assert r.status_code == 302 and "ok=" not in r.headers["Location"], r.headers.get("Location")
@@ -1283,6 +1289,37 @@ carol:garbage$$:19000::::::
         assert shadow["mlee"][1] == "*" and shadow["carol"][1] == "!"
         assert all(line.split(":")[1] == "x" for line in open(pw_file).read().splitlines()), "x with --shadow"
         assert "needs a file" in run_cli_err(cfg_path, env, "export-nis", "--shadow", "-")
+        # Clearing a POSIX password: the imported shadow hash (NIS's too) goes; Samba's stays.
+        cli("local", "--uid", "olduser")
+        assert wait_for(lambda: Connection(srv, f"uid=olduser,ou=people,{base}", "old-pw").bind())
+        page = admin.get("/admin?tab=directory").data.decode()
+        ou_row = row_in(page, "olduser")
+        assert 'href="#clear-posix-olduser" class="edit-open small">Clear POSIX password hash…</a>' in ou_row
+        assert "/etc/shadow" not in ou_row.split('id="clear-posix-olduser"')[1], "no reference to its source"
+        assert admin.post("/admin/posix-clear", data={"csrf": "nope", "uid": "olduser"}).status_code == 400
+        r = admin.post("/admin/posix-clear", data={"csrf": csrf_of(page), "uid": "olduser"})
+        assert "Cleared olduser's POSIX password hash." in said(admin, r)
+        assert wait_for(lambda: not Connection(srv, f"uid=olduser,ou=people,{base}", "old-pw").bind())
+        assert samba_view("olduser").sambaNTPassword.value == nt_hash("Contractor-Pw-1"), "Samba keeps its own"
+        assert db.execute("SELECT count(*) FROM unix_hashes WHERE uid='olduser'").fetchone()[0] == 0, "NIS's too"
+        ou_row = row_in(admin.get("/admin?tab=directory").data.decode(), "olduser")
+        assert "not set" in ou_row.split('class="posix"')[1] and "clear-posix-olduser" not in ou_row, ou_row
+        assert "has no POSIX password hash to clear" in said(admin, admin.post(
+            "/admin/posix-clear", data={"csrf": csrf_of(page), "uid": "olduser"}))
+        assert "olduser: no POSIX password hash to clear" in cli("posix-password", "clear", "--uid", "olduser")
+        ev = Store(cfg["db_path"]).audit_log(1, event="posix_password_cleared")[0]
+        assert ev["uid"] == "olduser", ev
+        assert "POSIX password hash cleared" in admin.get("/admin/audit?uid=olduser").data.decode()
+        # One set in the portal, with the shadow hash beside it: both go (CLI).
+        assert "Password updated" in portal_set_password(cfg_path, JOHN, JS_UNIX)
+        assert wait_for(lambda: Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
+        out = cli("posix-password", "clear", "--uid", "jsmith")
+        assert "jsmith: POSIX password hash cleared" in out and "Samba keeps working" in out, out
+        assert "clear an account's POSIX password hash" in " ".join(cli("posix-password", "--help").split())
+        assert wait_for(lambda: not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind())
+        assert samba_view("jsmith").sambaNTPassword.value == nt_hash(JS_UNIX)
+        assert "no account" in run_cli_err(cfg_path, env, "posix-password", "clear", "--uid", "nobody-here")
+        cli("local", "--uid", "olduser", "--off")
         # A password set in the portal gets a fresh crypt hash: NIS follows it, the old one stops.
         assert "Password updated" in portal_set_password(cfg_path, DAVE, DAVE_NEW)
         run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
@@ -1302,7 +1339,9 @@ carol:garbage$$:19000::::::
         cli("unlock", "--uid", "dave")
         # The end of the move: purge-shadow deletes every crypt hash.
         assert "--yes" in run_cli_err(cfg_path, env, "purge-shadow")
-        assert "deleted 3 crypt hashes" in cli("purge-shadow", "--yes")
+        n_hashes = db.execute("SELECT count(*) FROM unix_hashes").fetchone()[0]
+        assert n_hashes >= 1 and f"deleted {n_hashes} crypt hashes" in cli("purge-shadow", "--yes")
+        assert db.execute("SELECT count(*) FROM unix_hashes").fetchone()[0] == 0
         run_cli_err(cfg_path, env, "export-nis", "--shadow", sh_file)
         assert "jsmith:*:" in open(sh_file).read() and "$" not in open(sh_file).read()
         assert wait_for(lambda: not Connection(srv, f"uid=jsmith,ou=people,{base}", JS_UNIX).bind()), "nothing learned"

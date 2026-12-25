@@ -43,6 +43,9 @@ ALICE_PW = "Correct-Horse-42"
 READER_PW = "reader-secret"
 SAMBA_PW = "samba-secret"
 SERVER, SERVER_PW = "filesrv.contoso.com", "server-secret"
+# A Samba server with every account as a member: what it's served is what
+# export-ldif --with-secrets writes.
+ALL, ALL_PW = "all.contoso.com", "all-secret"
 
 
 class FakeGraph(BaseHTTPRequestHandler):
@@ -312,7 +315,8 @@ def check_export(uri, tmp, env):
         assert (r.returncode == 0) == ok, (a, r.stdout, r.stderr)
         return r
 
-    for who, pw, secrets in (("sssd", READER_PW, False), ("samba", SAMBA_PW, True)):
+    for who, bind_dn, pw, secrets in (("sssd", f"cn=sssd,{BASE}", READER_PW, False),
+                                      ("samba", f"cn={ALL},ou=samba,{BASE}", ALL_PW, True)):
         path = os.path.join(tmp, f"export-{who}.ldif")
         if os.path.exists(path):
             os.unlink(path)
@@ -324,7 +328,7 @@ def check_export(uri, tmp, env):
         assert order[0] == BASE and all(len(dn) >= len(BASE) for dn in order)
         assert order.index(PEOPLE) < order.index(f"uid=alice,{PEOPLE}"), "parents first"
         c = Client(uri)
-        assert c.bind(f"cn={who},{BASE}", pw) == 0
+        assert c.bind(bind_dn, pw) == 0
         rc, served = c.search(BASE, 2, "(objectClass=*)")
         c.close()
         norm = lambda d: {dn.lower(): {a.lower(): sorted(v) for a, v in e.items()} for dn, e in d.items()}  # noqa: E731
@@ -477,7 +481,8 @@ def check(uri, port, store):
     assert u.bind(f"uid=carol,{PEOPLE}", "anything") == 49, "inactive"
     u.close()
     s = Client(uri)
-    assert s.bind(f"cn=samba,{BASE}", SAMBA_PW) == 0
+    assert s.bind(f"cn=samba,{BASE}", SAMBA_PW) == 49, "role samba in config.yaml: refused"
+    assert s.bind(f"cn={SERVER},ou=samba,{BASE}", SERVER_PW) == 0
     a = s.search(BASE, 2, "(uid=alice)", ["sambaNTPassword", "sambaAcctFlags"])[1][f"uid=alice,{PEOPLE}"]
     assert a["sambaNTPassword"] == [nt_hash(ALICE_PW)] and a["sambaAcctFlags"] == ["[UX         ]"], a
     assert s.modify(f"uid=alice,{PEOPLE}", [("sambaBadPasswordCount", ["2"])]) == 0
@@ -493,7 +498,7 @@ def check(uri, port, store):
         (LDAP_MOD_ADD, "sambaBadPasswordTime", [t])]) == 0
     f = store.failed_logins(1)[0]
     assert (f["uid"], f["service"], f["source"], f["reason"]) == \
-        ("alice", "samba", f"cn=samba,{BASE}", "wrong password (bad password count 1)"), f
+        ("alice", "samba", SERVER, "wrong password (bad password count 1)"), f
     n = len(store.failed_logins(500))
     assert s.modify(f"uid=alice,{PEOPLE}", [
         (LDAP_MOD_DELETE, "sambaBadPasswordCount", ["1"]), (LDAP_MOD_ADD, "sambaBadPasswordCount", ["0"]),
@@ -587,6 +592,8 @@ def main():
         store.set_password("alice", Vault(private_key=key).seal(nt_hash(ALICE_PW)), hash_password(ALICE_PW), via="test")
         store.add_samba_server(SERVER, hash_password(SERVER_PW), source="test")
         store.samba_server_add_members(SERVER, ["alice"], source="test")
+        store.add_samba_server(ALL, hash_password(ALL_PW), source="test")
+        store.samba_server_add_members(ALL, ["alice", "bob", "carol"], source="test")
         proc, uri, port = start(tmp, env, graph_url, tls)
         try:
             check(uri, port, store)

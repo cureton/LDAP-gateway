@@ -75,12 +75,8 @@ access:
     - dn: cn=sssd,dc=contoso,dc=com
       role: reader               # posix/samba attrs, never password hashes
       password_hash: "pbkdf2_sha256$600000$...$..."
-    # Samba servers: add each on the admin page's Samba servers tab instead.
-    # role: samba (every account, with sambaNTPassword) still works, but is
-    # deprecated and goes in a later release.
-    # - dn: cn=samba,dc=contoso,dc=com
-    #   role: samba
-    #   password_hash: "pbkdf2_sha256$600000$...$..."
+    # Samba servers: add each on the admin page's Samba servers tab, with its
+    # own bind account. role: samba is no longer supported (binds refused).
 
 portal:
   # Apache runs the portal through mod_wsgi; its mod_auth_openidc signs users

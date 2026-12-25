@@ -337,7 +337,7 @@ The `/admin` page has four tabs:
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
 | **POSIX users** | Each account's login shell and home directory (edit); click a header to sort by it, again to reverse | `user set` |
 | **POSIX groups** | Shared groups and their members (add, remove, create, rename), and user private groups | `group` |
-| **Samba servers** | Each Samba server, its bind DN and hash, its members (users and groups), enabled or disabled, its last bind; and any deprecated `role: samba` bind accounts | `samba-server` |
+| **Samba servers** | Each Samba server, its bind DN and hash, its members (users and groups), enabled or disabled, its last bind; and a warning listing any `role: samba` bind accounts left in config.yaml | `samba-server` |
 | **Directory** | every POSIX account published, linked or not: the result; click a header to sort by it, again to reverse | `map ls` |
 
 **Audit log**, at the top of `/admin`, shows the `audit` table, newest
@@ -399,7 +399,6 @@ password.
 | Bind | Sees | Can write |
 |---|---|---|
 | a Samba server (`cn=<fqdn>,ou=samba,…`, from the Samba servers tab) | its members only (users listed, and members of groups listed), including `sambaNTPassword`; their private groups; shared groups listing only its members; the domain entry | its members' `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`; the `sambaNext*Rid` counters |
-| `role: samba` in config.yaml (deprecated) | everything, including `sambaNTPassword` | the same Samba attributes, for every account |
 | `role: reader` (SSSD etc.) | POSIX and Samba attributes, no hashes | nothing |
 | a user (`uid=alice,ou=people,…`) | same as reader | nothing |
 | anonymous | rootDSE only (unless `allow_anonymous`) | nothing |
@@ -422,7 +421,7 @@ gecos: Alice Angstrom,,,,tid=11111111-2222-3333-4444-555555555555 oid=aaaaaaaa-0
 mail: alice@contoso.com          userPrincipalName: alice@contoso.com   (linked accounts)
 sambaSID: S-1-5-21-…-3002        sambaPrimaryGroupSID: S-1-5-21-…-3003
 sambaAcctFlags: [UX         ]    sambaPwdLastSet: 1765630000
-sambaNTPassword: 8846F7EA…       (Samba servers, and role: samba, only)
+sambaNTPassword: 8846F7EA…       (Samba servers only)
 ```
 
 ### One SAM domain under any name
@@ -466,7 +465,7 @@ merged.
 - **Settings entra-ldap doesn't use** are listed as "not used by
   entra-ldap": a misspelt name, or one that has been retired, such as
   `samba.domain` or `posix.uid_range`.
-- **Deprecated settings** are listed too: each bind account with
+- **Unsupported bind accounts** are listed too: each one with
   `role: samba` (see [Samba file server](#samba-file-server)).
 
 It reads the files as they are now. The service read them when it last
@@ -574,7 +573,7 @@ the server needn't be running.
 
 ```
 entra-ldap export-ldif > directory.ldif                    # what SSSD sees: no hashes
-entra-ldap export-ldif --with-secrets -o /var/lib/entra-ldap/samba.ldif   # what Samba sees
+entra-ldap export-ldif --with-secrets -o /var/lib/entra-ldap/samba.ldif   # every account, with NT hashes
 ```
 
 The command runs as whoever runs it, so `-o` can be anywhere you can
@@ -843,8 +842,8 @@ recorded in one place, whichever server it was tried on:
   wrong passwords spread over three servers lock it out (see `samba.policy`).
   When a server raises the count, or sets a later bad-password time with a
   count above 0 (Samba starts again at 1 once its observation window has
-  passed), the gateway records a failed login for that server: its FQDN, or
-  for a config.yaml `role: samba` account its bind DN, and its address. A
+  passed), the gateway records a failed login for that server: its FQDN
+  and its address. A
   write that locks the account says so. A count set back to 0 is a good
   login and isn't recorded.
 - **In a Linux password login.** A failed LDAP bind as the account, through
@@ -1020,13 +1019,14 @@ entra-ldap samba-server disable|enable|rm --fqdn filesrv.contoso.com
 entra-ldap samba-server set-unix-ids --fqdn filesrv.contoso.com --ids nobody|directory
 ```
 
-**Moving from `role: samba`.** A config.yaml bind account with `role: samba`
-still works in this release, seeing every account, but it's deprecated and
-goes in a later release; the service log, `entra-ldap config` and the tab
-say so, and the tab lists each one with its last bind. For each server: add
-it on the tab with a hash and members, change its `ldap admin dn` and run
+**`role: samba` is no longer supported** (from 1.15.0). A config.yaml bind
+account with `role: samba` used to see every account. Its binds are now
+refused ("role samba in config.yaml is no longer supported" in the bind
+log), and the service log, `entra-ldap config`, `samba-server ls` and the tab
+list any left in config.yaml. To move a server still using one: add it on the
+tab with a hash and members, change its `ldap admin dn` and run
 `smbpasswd -w` with the new password, check its last bind on the tab, then
-remove its account from config.yaml.
+remove the old account from config.yaml.
 
 Samba also has to resolve `alice` as a Unix user. Point SSSD at the same LDAP
 with the `reader` account:

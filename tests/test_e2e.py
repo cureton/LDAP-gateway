@@ -240,7 +240,7 @@ def make_pdbedit_dump(tmp):
     return path
 
 
-def samba_check(tmp, ldap_port, smb_admin_pw):
+def samba_check(tmp, ldap_port, smb_admin_dn, smb_admin_pw):
     if not shutil.which("smbd") or os.geteuid() != 0:
         print("SKIP samba: smbd not installed or not root")
         return
@@ -263,7 +263,7 @@ def samba_check(tmp, ldap_port, smb_admin_pw):
   ldap suffix = dc=contoso,dc=com
   ldap user suffix = ou=people
   ldap group suffix = ou=groups
-  ldap admin dn = cn=samba,dc=contoso,dc=com
+  ldap admin dn = {smb_admin_dn}
   ldap ssl = off
   ldap passwd sync = no
   private dir = {d}/private
@@ -408,7 +408,7 @@ def test_end_to_end():
     assert "pbkdf2_sha256" not in shown and shown.count("password_hash: (hidden)") == 2
     assert "client_secret: (set)" in shown and "client_secret: y" not in shown
     assert "# not used by entra-ldap: posix.uid_range" in shown
-    assert "# deprecated: cn=samba,dc=contoso,dc=com: role samba in config.yaml is deprecated" in shown
+    assert "# not supported: cn=samba,dc=contoso,dc=com: role samba in config.yaml is no longer supported" in shown
     assert "pbkdf2_sha256$" in cli("config", "--show-hashes")
     src = {l.split(":")[0]: l.rsplit("# ", 1)[1] for l in cli("config", "--source").splitlines()
            if not l.startswith("#")}
@@ -432,6 +432,23 @@ def test_end_to_end():
             conn = conn or reader()
             conn.search(base, f"(&(objectClass=posixAccount)(uid={uid}))", attributes=ALL_ATTRIBUTES)
             return conn.entries[0] if conn.entries else None
+
+        # A Samba server for the Samba checks before the Samba servers tests: each
+        # account it reads is made one of its members first.
+        SMB_FQDN, SMB_PW = "smb.contoso.com", "Smb-Srv-Pass-1"
+        SMB_DN = f"cn={SMB_FQDN},ou=samba,{base}"
+        smb_members = set()
+        cli("samba-server", "add", "--fqdn", SMB_FQDN, "--hash", hash_password(SMB_PW))
+
+        def smb_conn():
+            return Connection(srv, SMB_DN, SMB_PW, auto_bind=True)
+
+        def samba_view(uid):
+            if uid not in smb_members:
+                cli("samba-server", "add-member", "--fqdn", SMB_FQDN, "--uid", uid)
+                smb_members.add(uid)
+                wait_for(lambda: entry(uid, smb_conn()) is not None)
+            return entry(uid, smb_conn())
 
         # --- After first sync everyone in Entra is unallocated; nothing published ---
         assert wait_for(lambda: "dave@contoso.com" in cli("unallocated"))
@@ -621,8 +638,7 @@ def test_end_to_end():
         # --- Import NT hashes from a pdbedit dump ---
         dump = make_pdbedit_dump(tmp)
         assert "1 live, 1 waiting for a link or `local`" in cli("import-smbpasswd", "--file", dump, "--dry-run")
-        assert entry("mlee", Connection(srv, f"cn=samba,{base}", smb_admin_pw, auto_bind=True)) \
-            .sambaAcctFlags.value.startswith("[D"), "dry run must not write"
+        assert samba_view("mlee").sambaAcctFlags.value.startswith("[D"), "dry run must not write"
         out = cli("import-smbpasswd", "--file", dump)
         print(out)
         assert "imported  mlee: NT hash (live)" in out
@@ -631,9 +647,6 @@ def test_end_to_end():
         assert "SKIP  ghost: unknown user" in out and "SKIP  alice: CONFLICT: dump uid 4242" in out
         assert "shred -u" in out
 
-        def samba_view(uid):
-            s = Connection(srv, f"cn=samba,{base}", smb_admin_pw, auto_bind=True)
-            return entry(uid, s)
         e = wait_for(lambda: (lambda e: e if e and "sambaNTPassword" in e else None)(samba_view("mlee")))
         assert e.sambaNTPassword.value == nt_hash(OLD_NT4_PW) and e.sambaAcctFlags.value.startswith("[UX")
         assert "sambaNTPassword" not in samba_view("olduser"), "unlinked: hash held back"
@@ -924,14 +937,15 @@ def test_end_to_end():
         assert Connection(srv, f"uid=alice,ou=people,{base}", PASSWORD).bind()
         assert not Connection(srv, f"uid=alice,ou=people,{base}", "Wrong-Pass-1").bind()
         assert not c.modify(f"uid=alice,ou=people,{base}", {"loginShell": [("MODIFY_REPLACE", ["/bin/sh"])]})
-        s = Connection(srv, f"cn=samba,{base}", smb_admin_pw, auto_bind=True)
+        samba_view("alice")
+        s = smb_conn()
         assert not s.modify(f"uid=alice,ou=people,{base}", {"sambaNTPassword": [("MODIFY_REPLACE", ["00" * 16])]})
         assert s.modify(f"uid=alice,ou=people,{base}", {"sambaBadPasswordCount": [("MODIFY_REPLACE", ["2"])]})
         assert not Connection(srv, auto_bind=True).search(base, "(uid=*)")
         assert not Connection(srv, f"cn=sssd,{base}", "wrong").bind()
 
         # --- Real Samba ---
-        samba_check(tmp, ldap_port, smb_admin_pw)
+        samba_check(tmp, ldap_port, SMB_DN, SMB_PW)
 
         # --- Samba servers: each binds as cn=<fqdn>,ou=samba and sees only its members ---
         F1, F2 = "filesrv.contoso.com", "media.contoso.com"
@@ -991,7 +1005,7 @@ def test_end_to_end():
             "sambaBadPasswordTime": [("MODIFY_REPLACE", [str(t)])], **more})
         legacy = [f for f in fails(uid="alice", service="samba")]
         assert [(f["source"], f["reason"]) for f in legacy] == \
-            [(f"cn=samba,{base}", "wrong password (bad password count 2)")], "the config.yaml account's write, earlier"
+            [(SMB_FQDN, "wrong password (bad password count 2)")], "the first server's write, earlier"
         n0 = len(fails(service="samba"))
         t0 = int(time.time())
         assert bad(s1, 1, t0) and bad(s1, 1, t0), "a second write with nothing new"
@@ -1015,7 +1029,7 @@ def test_end_to_end():
         assert Store(cfg["db_path"]).last_failed_logins()["alice"]["service"] == "ldap"
         flog = open(cfg["failed_logins"]["file"]).read()
         assert f"samba alice on {F1} from 127.0.0.1: wrong password (bad password count 5), locked out\n" in flog
-        assert f"samba alice on cn=samba,{base} from 127.0.0.1: wrong password (bad password count 2)" in flog
+        assert f"samba alice on {SMB_FQDN} from 127.0.0.1: wrong password (bad password count 2)" in flog
         assert "ldap alice from 127.0.0.1: wrong password\n" in flog
         assert "Wrong-Pass-9" not in flog and "bind " not in flog, "nothing else"
         fpage = admin.get("/admin/failed").data.decode()
@@ -1024,7 +1038,7 @@ def test_end_to_end():
         assert f'<option value="{F1}">' in fpage and '<option value="LDAP bind">' not in fpage, "servers to filter by"
         only = admin.get("/admin/failed?service=ldap").data.decode()
         assert "Linux (LDAP)" in only and "Samba on" not in only.split("<table")[1]
-        assert "bad password count 2" in admin.get(f"/admin/failed?source=cn=samba,{base}").data.decode()
+        assert "bad password count 2" in admin.get(f"/admin/failed?source={SMB_FQDN}").data.decode()
         assert "No failed logins that match" in admin.get("/admin/failed?uid=nobody-at-all").data.decode()
         assert "Samba only" not in admin.get("/admin/failed?uid=mlee").data.decode() and "mlee" in admin.get("/admin/failed?uid=mlee").data.decode()
         assert portal_login(cfg_path, ALICE).get("/admin/failed").status_code == 403, "admins only"
@@ -1090,9 +1104,14 @@ def test_end_to_end():
         rows = Store(cfg["db_path"]).bind_log(200, who=dn1)
         assert any(r["reason"] == "Samba server disabled" for r in rows), rows[:5]
         assert any(r["ok"] for r in rows)
-        # The deprecated config.yaml role samba still sees everyone.
-        assert "carol" in {str(e.uid) for e in [entry("carol", Connection(srv, f"cn=samba,{base}", smb_admin_pw,
-                                                                            auto_bind=True))] if e}
+        # role samba in config.yaml is gone: its binds are refused, with its right password too.
+        assert not Connection(srv, f"cn=samba,{base}", smb_admin_pw).bind()
+        assert Store(cfg["db_path"]).bind_log(1, who=f"cn=samba,{base}")[0]["reason"] == \
+            "role samba in config.yaml is no longer supported"
+        assert "cn=samba,dc=contoso,dc=com: role samba in config.yaml is no longer supported" in \
+            open(server_log.name).read(), "said when the service starts"
+        assert "cn=samba,dc=contoso,dc=com  (config.yaml role samba: no longer supported" in \
+            cli("samba-server", "ls")
         # The tab.
         page = admin.get("/admin?tab=samba").data.decode()
         labels = re.findall(r'<label for="tab-(\w+)">', page)
@@ -1101,7 +1120,9 @@ def test_end_to_end():
         assert dn1 in panel.replace("<wbr>", "") and "media box" in panel and "3 accounts" in panel, panel[:2000]
         assert '<td class="wrap">3 accounts' in panel and '<span class="nw">devs</span>' in panel, "members wrap"
         assert "pbkdf2_hmac" in panel and "smbpasswd -w" in panel, "the hash command"
-        assert "cn=samba,dc=contoso,dc=com" in panel and "deprecated" in panel, "the old bind account is listed"
+        legacy_part = panel.split('id="samba-legacy"')[0].rsplit("<h2", 1)[1]
+        assert "no longer supported" in legacy_part and "binds are refused" in legacy_part
+        assert "cn=samba,dc=contoso,dc=com" in panel.split('id="samba-legacy"')[1].split("</table>")[0]
         # Each server's suggestions: sorted, without those already on it.
         users_dl = panel.split(f'<datalist id="samba-users-{F1}">')[1].split("</datalist>")[0]
         offered = re.findall(r'<option value="([^"]+)"', users_dl)
@@ -1710,14 +1731,14 @@ carol:garbage$$:19000::::::
         assert not any("synced" in l or "listening" in l for l in blog), "service messages stay in the service log"
         # Every bind, not only users': bind accounts (by DN), anonymous, refused before a password check.
         assert any(l.endswith(f"bind cn=sssd,{base} from 127.0.0.1: ok") for l in blog), "bind account"
-        assert not Connection(srv, f"cn=samba,{base}", "Wrong-Pass-7").bind()
+        assert not Connection(srv, f"cn=sssd,{base}", "Wrong-Pass-7").bind()
         assert Connection(srv).bind(), "anonymous"
         assert not Connection(srv, "not a dn", "Wrong-Pass-7").bind()
         blog = open(blog_path).read().splitlines()
-        assert any(l.endswith(f"bind cn=samba,{base} from 127.0.0.1: wrong password") for l in blog)
+        assert any(l.endswith(f"bind cn=sssd,{base} from 127.0.0.1: wrong password") for l in blog)
         assert any(l.endswith("bind (anonymous) from 127.0.0.1: ok") for l in blog)
         assert any(l.endswith("bind not a dn from 127.0.0.1: not a DN") for l in blog), blog[-3:]
-        assert f"bind cn=samba,{base} from 127.0.0.1: wrong password" in open(server_log.name).read()
+        assert f"bind cn=sssd,{base} from 127.0.0.1: wrong password" in open(server_log.name).read()
         page = admin.get(f"/admin/binds?who=cn=sssd,{base}&result=ok").data.decode()
         assert f">cn=sssd,{base}</a>" in page and ">ok</span>" in page, "bind accounts are on the page"
         assert "(anonymous)" in admin.get("/admin/binds").data.decode()

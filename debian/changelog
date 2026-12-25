@@ -1,3 +1,17 @@
+entra-ldap (1.15.0) unstable; urgency=medium
+
+  * role: samba bind accounts in config.yaml are no longer supported: each
+    Samba server binds with its own account from the Samba servers tab. A
+    role: samba account left in config.yaml is refused ("role samba in
+    config.yaml is no longer supported" in the bind log), and the service
+    log, entra-ldap config, samba-server ls and the Samba servers tab list
+    it so it can be removed. Before upgrading, check that no Samba server
+    still binds with one (its last bind is on the tab).
+  * The server no longer keeps a tree of every account with its NT hash;
+    only export-ldif --with-secrets builds one.
+
+ -- David Cureton <david.cureton@dcureton.com>  Sat, 26 Dec 2026 09:00:00 +1100
+
 entra-ldap (1.14.3) unstable; urgency=medium
 
   * Clear an account's POSIX password hash: Clear POSIX password hash... on

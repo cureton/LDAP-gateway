@@ -59,5 +59,5 @@ access:
   #     bind_accounts:
   #       - {dn: "cn=sssd,dc=contoso,dc=com", role: reader, password_hash: "pbkdf2_sha256$..."}
   # Samba servers are added on the admin page's Samba servers tab, each with
-  # its own bind account. (role: samba here still works but is deprecated.)
+  # its own bind account. (role: samba here is no longer supported.)
   bind_accounts: []

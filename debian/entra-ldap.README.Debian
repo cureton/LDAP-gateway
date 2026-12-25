@@ -74,8 +74,8 @@ After installing
    then list it in /etc/entra-ldap/config.d/60-binds.yaml (see the
    example in config.yaml) and run: systemctl restart entra-ldap
    Samba servers each get their own on the admin page's Samba servers tab
-   (or: entra-ldap samba-server add --fqdn filesrv.example.com). A
-   role: samba account in config.yaml still works but is deprecated.
+   (or: entra-ldap samba-server add --fqdn filesrv.example.com).
+   role: samba in config.yaml is no longer supported.
 
 3. Give users numbers:
      entra-ldap unallocated

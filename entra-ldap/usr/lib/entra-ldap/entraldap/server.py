@@ -8,9 +8,7 @@ Views (chosen per connection after bind):
   Samba server  - cn=<fqdn>,ou=samba,<base>, from the Samba servers tab: only its
                   members (users listed, and members of groups listed), with
                   sambaNTPassword; may write their Samba runtime attrs
-  role "samba"  - (config.yaml, deprecated) full tree incl. sambaNTPassword; may
-                  write Samba runtime attrs
-  role "reader" - posix + samba attrs, no password hashes
+  role "reader" - (config.yaml) posix + samba attrs, no password hashes
   user bind     - same as reader (uid=<u>,ou=people,<base> with portal password)
   anonymous     - rootDSE only, unless access.allow_anonymous
 
@@ -29,7 +27,7 @@ from pyasn1.error import PyAsn1Error
 from . import dn as dnlib
 from . import ldapasn1 as A
 from . import unixcrypt
-from .config import SAMBA_ROLE_DEPRECATED, check_password, samba_server_dn, stale_after, vault
+from .config import SAMBA_ROLE_REMOVED, check_password, samba_server_dn, stale_after, vault
 from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
 from .store import Store
@@ -45,7 +43,7 @@ failedlog.propagate = False
 failedlog.setLevel(logging.INFO)
 
 SECRET_ATTRS = {"sambantpassword", "sambalmpassword", "userpassword"}
-# Attributes Samba (role "samba") may write. Everything else stays read-only.
+# Attributes a Samba server may write, for its members. Everything else stays read-only.
 SAMBA_USER_WRITABLE = {"sambabadpasswordcount": "sambaBadPasswordCount",
                        "sambabadpasswordtime": "sambaBadPasswordTime",
                        "sambalogontime": "sambaLogonTime",
@@ -204,6 +202,9 @@ class Gateway:
         self.active_by_uid = {}   # only these may bind
         self.generation = -1
         self.tree = self.secret_tree = build_tree(cfg, [])
+        # Every account with its NT hash: only `export-ldif --with-secrets` wants it.
+        # Samba servers each get their own tree (server_trees).
+        self.with_secrets = False
         base = cfg["base_dn"]
         self.base_dn = dnlib.parse(base)
         self.people_dn = dnlib.parse(f"ou=people,{base}")
@@ -212,7 +213,7 @@ class Gateway:
         self.bind_accounts = [(dnlib.parse(a["dn"]), a) for a in cfg["access"]["bind_accounts"]]
         for a in cfg["access"]["bind_accounts"]:
             if a.get("role") == "samba":
-                log.warning("%s: %s", a["dn"], SAMBA_ROLE_DEPRECATED)
+                log.error("%s: %s", a["dn"], SAMBA_ROLE_REMOVED)
         self.samba_servers = {}   # bind DN (parsed) -> server, from the Samba servers tab
         self.server_trees = {}    # fqdn -> what that server sees (enabled servers only)
         self.clients = {t["tenant_id"]: GraphClient(
@@ -290,7 +291,8 @@ class Gateway:
         extra = {self._canon_domain_attr(k): v for k, v in extra.items()}
         groups = self.store.posix_groups()
         tree = build_tree(self.cfg, rows, sid, self.vault, include_secrets=False, groups=groups)
-        secret_tree = build_tree(self.cfg, rows, sid, self.vault, include_secrets=True, groups=groups)
+        secret_tree = build_tree(self.cfg, rows, sid, self.vault, include_secrets=True, groups=groups) \
+            if self.with_secrets else tree
         self.domain_template = domain_attrs(self.cfg, sid, extra) if sid else None
         self.rows_by_uid = {r["uid"].casefold(): r for r in rows}
         self.active_by_uid = {r["uid"].casefold(): r for r in rows if r["active"]}
@@ -410,8 +412,8 @@ class Connection:
 
     def __init__(self, gw, reader, writer):
         self.gw, self.reader, self.writer = gw, reader, writer
-        self.role = None  # None | "reader" | "samba" | "user"
-        self.server = None  # a Samba server's fqdn, when one bound (role "samba")
+        self.role = None  # None | "reader" | "samba" (a Samba server) | "user"
+        self.server = None  # the Samba server's fqdn, when one bound
         self.bound_dn = None  # who bound, for "Who am I?"; None: anonymous
         self.peer = writer.get_extra_info("peername")
 
@@ -507,7 +509,7 @@ class Connection:
     def _tree(self):
         if self.server:  # only its members; nothing once it's disabled or removed
             return self.gw.server_trees.get(self.server) or EMPTY_TREE
-        return self.gw.secret_tree if self.role == "samba" else self.gw.tree
+        return self.gw.tree
 
     @staticmethod
     def _dn(value):
@@ -568,6 +570,9 @@ class Connection:
             return
         for acct_dn, acct in self.gw.bind_accounts:
             if acct_dn == dn:
+                if acct.get("role") == "samba":
+                    await self._note_bind(who, False, "role samba in config.yaml is no longer supported", warn=True)
+                    raise LDAPError(A.INVALID_CREDENTIALS)
                 if not await asyncio.to_thread(check_password, pw, acct["password_hash"]):
                     await self._note_bind(who, False, "wrong password", warn=True)
                     raise LDAPError(A.INVALID_CREDENTIALS)
@@ -606,9 +611,9 @@ class Connection:
 
     async def _note_samba_failure(self, uid, reason):
         """A Samba server raised an account's bad-password count: a failed Samba
-        login, logged with the server (its FQDN, or a config.yaml bind DN)."""
+        login, logged with the server's FQDN."""
         host = self.peer[0] if isinstance(self.peer, tuple) else str(self.peer)
-        source = self.server or self.bound_dn
+        source = self.server
         log.info("Samba login failed: %s on %s (%s): %s", uid, source, host, reason)
         failedlog.info("samba %s on %s from %s: %s", uid, source, host, reason)
         try:
@@ -688,10 +693,10 @@ class Connection:
 
     # ---- write: Samba runtime attributes only ----------------------------
     async def _modify(self, mid, req):
-        if self.role != "samba":
+        if not self.server:
             raise LDAPError(A.UNWILLING_TO_PERFORM, "read-only; passwords are changed in the portal")
         dn = self._dn(req["object"])
-        if self.server and self.gw.domain_name_of(dn) is None and self._tree().get(dn) is None:
+        if self.gw.domain_name_of(dn) is None and self._tree().get(dn) is None:
             raise LDAPError(A.NO_SUCH_OBJECT, "no such entry")  # not one of its members
         changes = {}
         for ch in req["changes"]:

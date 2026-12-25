@@ -79,10 +79,15 @@ DEFAULTS = {
 }
 
 
-# A config.yaml bind account with role samba still works, but Samba servers now
-# belong on the portal's Samba servers tab, each with its own bind account.
-SAMBA_ROLE_DEPRECATED = ("role samba in config.yaml is deprecated and goes in a later release: "
-                         "add the server on the Samba servers tab")
+# role samba in config.yaml is gone: each Samba server is added on the portal's
+# Samba servers tab, with its own bind account. A leftover one is refused.
+SAMBA_ROLE_REMOVED = ("role samba in config.yaml is no longer supported, so its binds are refused: "
+                      "add the server on the Samba servers tab and remove this account")
+
+
+def removed_samba_accounts(cfg):
+    """The DNs of config.yaml bind accounts that still have role samba."""
+    return [a.get("dn") for a in cfg["access"]["bind_accounts"] if a.get("role") == "samba"]
 
 # Run on a Samba server to make its bind password's hash: plain python3, no
 # entra-ldap needed. The password stays there (smbpasswd -w); only the hash

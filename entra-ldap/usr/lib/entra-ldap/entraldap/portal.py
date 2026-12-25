@@ -17,7 +17,7 @@ from flask import Flask, abort, g, redirect, render_template_string, request, se
 from markupsafe import Markup, escape
 
 from . import unixcrypt
-from .config import SAMBA_HASH_COMMAND, samba_server_dn, sealer, stale_after, sync_status
+from .config import SAMBA_HASH_COMMAND, removed_samba_accounts, samba_server_dn, sealer, stale_after, sync_status
 from .passwords import hash_password, nt_hash, policy_errors
 from .legacy import match
 from .proxyauth import CLAIMS_HEADER, SECRET_HEADER, parse_claims, proxy_trusted
@@ -443,9 +443,9 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
   {% endfor %}</table>
   {% else %}<p class="muted">No Samba servers yet.</p>{% endif %}
   {% if samba_legacy %}
-  <h2 class="section">Bind accounts in config.yaml with role samba (deprecated)</h2>
-  <p class="sub">These still see every account and its Samba password. <code>role: samba</code> goes in a later release: add each server above, point it at its new bind DN, check its last bind here, then remove its account from config.yaml.</p>
-  <table id="samba-legacy"><tr><th>Bind DN</th><th>Last bind</th></tr>
+  <h2 class="section">Bind accounts in config.yaml with role samba: no longer supported</h2>
+  <p class="msg err">config.yaml still has these. <code>role: samba</code> is no longer supported, so their binds are refused. If a Samba server still uses one, add the server above and point it at its own bind DN. Then remove the account from config.yaml.</p>
+  <table id="samba-legacy"><tr><th>Bind DN</th><th>Last good bind</th></tr>
   {% for l in samba_legacy %}<tr><td><code class="small">{{ l.dn }}</code></td>
     <td>{% if l.last_bind %}{{ l.last_bind }} <span class="muted small">from {{ l.last_host }}</span>{% else %}<span class="muted">never</span>{% endif %}</td></tr>{% endfor %}
   </table>
@@ -1020,7 +1020,7 @@ def create_app(cfg, store=None, vlt=None):
         samba_servers = store.samba_servers()
         by_group = {g["name"]: g["members"] for g in groups}
         sdns = {sv["fqdn"]: samba_server_dn(cfg, sv["fqdn"]) for sv in samba_servers}
-        legacy = [a["dn"] for a in cfg["access"]["bind_accounts"] if a.get("role") == "samba"]
+        legacy = removed_samba_accounts(cfg)
         last = store.last_binds(list(sdns.values()) + legacy)
         fmt_min = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))  # noqa: E731
         for sv in samba_servers:

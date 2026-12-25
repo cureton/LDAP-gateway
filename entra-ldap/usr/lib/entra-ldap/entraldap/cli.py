@@ -146,12 +146,13 @@ def _export_nis(cfg, store, args):
 
 def _export_ldif(cfg, store, args):
     """The directory as the server publishes it now: the reader's view, or
-    with --with-secrets the samba account's (NT hashes included)."""
+    with --with-secrets every account's NT hash too."""
     from . import ldif
     from .server import DOMAIN_NAME, Gateway
     if args.with_secrets and not args.output:
         sys.exit("--with-secrets needs --output: the NT hashes are password-equivalent")
     gw = Gateway(cfg, store, config_mod.vault(cfg, required=args.with_secrets))
+    gw.with_secrets = args.with_secrets
     gw.republish()
     tree = gw.secret_tree if args.with_secrets else gw.tree
 
@@ -197,7 +198,7 @@ def _print_config(args):
         sys.exit(f"can't read {e.filename}: {e.strerror}")
     here = os.path.dirname(os.path.abspath(args.config))
     unused = config_mod.unused(cfg)
-    deprecated = [a.get("dn") for a in cfg["access"]["bind_accounts"] if a.get("role") == "samba"]
+    removed = config_mod.removed_samba_accounts(cfg)
     for t in cfg["tenants"]:
         if "client_secret" in t:
             t["client_secret"] = "(set)" if t["client_secret"] else "(not set)"
@@ -211,8 +212,8 @@ def _print_config(args):
         print(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000), end="")
         for k in unused:
             print(f"# not used by entra-ldap: {k}")
-        for dn in deprecated:
-            print(f"# deprecated: {dn}: {config_mod.SAMBA_ROLE_DEPRECATED}")
+        for dn in removed:
+            print(f"# not supported: {dn}: {config_mod.SAMBA_ROLE_REMOVED}")
         return 0
 
     def leaves(d, prefix=""):
@@ -234,8 +235,8 @@ def _print_config(args):
     width = max(len(f"{k}: {v}") for k, v, _ in rows)
     for k, v, o in rows:
         print(f"{k}: {v}".ljust(min(width, 70)) + f"  # {o}")
-    for dn in deprecated:
-        print(f"# deprecated: {dn}: {config_mod.SAMBA_ROLE_DEPRECATED}")
+    for dn in removed:
+        print(f"# not supported: {dn}: {config_mod.SAMBA_ROLE_REMOVED}")
     return 0
 
 
@@ -679,12 +680,10 @@ def main(argv=None):
                     print(f"  groups:   {', '.join(sv['groups']) or '-'}")
                     print(f"  last bind: " + (f"{datetime.datetime.fromtimestamp(lb[0]):%Y-%m-%d %H:%M} from {lb[1]}"
                                               if lb else "never"))
-                old = [a["dn"] for a in cfg["access"]["bind_accounts"] if a.get("role") == "samba"]
-                for dn in old:
-                    lb = store.last_binds([dn]).get(dn)
-                    print(f"{dn}  (config.yaml role samba: deprecated)  last bind: "
-                          + (f"{datetime.datetime.fromtimestamp(lb[0]):%Y-%m-%d %H:%M} from {lb[1]}" if lb else "never"))
-                if not servers and not old:
+                for dn in config_mod.removed_samba_accounts(cfg):
+                    print(f"{dn}  (config.yaml role samba: no longer supported, its binds are refused;"
+                          " remove it from config.yaml)")
+                if not servers:
                     print("no Samba servers")
             elif args.scmd == "hash-command":
                 print(config_mod.SAMBA_HASH_COMMAND)

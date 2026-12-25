@@ -112,8 +112,9 @@ CREATE TABLE IF NOT EXISTS bind_log (
 );
 CREATE INDEX IF NOT EXISTS bind_log_who ON bind_log (who);
 -- Every failed login, in one place: service is 'samba' (a Samba server raised the
--- account's bad-password count; source is the server's FQDN, or its bind DN for
--- a config.yaml role samba account) or 'ldap' (a failed bind as the account).
+-- account's bad-password count; source is the server's FQDN, or, for one from
+-- before 1.15, a config.yaml role samba account's bind DN) or 'ldap' (a failed
+-- bind as the account).
 -- host is the address it came from: the Samba server, or the Linux client.
 CREATE TABLE IF NOT EXISTS failed_logins (
     ts REAL NOT NULL, uid TEXT NOT NULL, tid TEXT, oid TEXT, service TEXT NOT NULL,

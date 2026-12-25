@@ -71,12 +71,8 @@ shadow:
 access:
   allow_anonymous: false
   allow_user_binds: true         # uid=<u>,ou=people,<base> + portal password
-  bind_accounts:                 # generate hashes with: python -m entraldap hash-password
-    - dn: cn=sssd,dc=contoso,dc=com
-      role: reader               # posix/samba attrs, never password hashes
-      password_hash: "pbkdf2_sha256$600000$...$..."
-    # Samba servers: add each on the admin page's Samba servers tab, with its
-    # own bind account. role: samba is no longer supported (binds refused).
+  # The reader bind (SSSD) and Samba servers' bind accounts are set on the
+  # admin page's Servers tab, not here.
 
 portal:
   # Apache runs the portal through mod_wsgi; its mod_auth_openidc signs users

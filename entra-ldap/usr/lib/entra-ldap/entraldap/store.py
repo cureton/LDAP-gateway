@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS failed_logins (
     source TEXT, host TEXT, reason TEXT
 );
 CREATE INDEX IF NOT EXISTS failed_logins_uid ON failed_logins (uid);
--- Samba servers (the Samba servers tab): each binds as cn=<fqdn>,ou=samba,<base>
+-- Samba servers (the Servers tab): each binds as cn=<fqdn>,ou=samba,<base>
 -- with its own password, whose PBKDF2 hash it made itself, and sees only its
 -- members: the users listed, and the current members of the groups listed.
 CREATE TABLE IF NOT EXISTS samba_servers (
@@ -131,6 +131,14 @@ CREATE TABLE IF NOT EXISTS samba_servers (
     -- 'nobody': 65534 in each, for a server whose own numbers differ (NSS gives
     -- it the real ones by username). Added in 1.14.0: see COLUMNS_ADDED.
     unix_ids TEXT NOT NULL DEFAULT 'directory'
+);
+-- The reader bind (SSSD and the like): one account, which sees POSIX and Samba
+-- attributes without password hashes. Its DN is set here; its PBKDF2 hash is
+-- made wherever its password is chosen. Before 1.16 it was a config.yaml
+-- bind account, imported once (Store.import_reader_bind).
+CREATE TABLE IF NOT EXISTS reader_bind (
+    id INTEGER PRIMARY KEY CHECK (id = 1), dn TEXT NOT NULL, pw_hash TEXT,
+    hash_set_at REAL, created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS samba_server_members (
     fqdn TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('user', 'group')), name TEXT NOT NULL,
@@ -964,10 +972,71 @@ class Store:
         m = BIND_HASH_RE.match(h)
         if not m:
             raise ValueError("not a bind password hash: expected pbkdf2_sha256$<rounds>$<salt>$<hash>, "
-                             "as the command on the Samba servers tab makes")
+                             "as the command on the Servers tab makes")
         if int(m.group(1)) < MIN_BIND_HASH_ROUNDS:
             raise ValueError(f"the hash has {int(m.group(1))} rounds; at least {MIN_BIND_HASH_ROUNDS} are needed")
         return h
+
+    # ---- the reader bind ----------------------------------------------------
+    def reader_bind(self):
+        """The reader bind: {dn, pw_hash, hash_set_at, created_at}, or None."""
+        with self._conn() as c:
+            r = c.execute("SELECT * FROM reader_bind WHERE id=1").fetchone()
+            return dict(r) if r else None
+
+    def set_reader_bind(self, dn=None, pw_hash=None, source=None):
+        """Set the reader bind's DN and/or hash; the first time, the DN is needed.
+        dn must already be checked (config.reader_dn). Returns what changed."""
+        h = self.check_bind_hash(pw_hash) if pw_hash else None
+        if not dn and not h:
+            raise ValueError("give a bind DN or a bind password hash")
+        now = time.time()
+        with self._conn() as c:
+            old = c.execute("SELECT * FROM reader_bind WHERE id=1").fetchone()
+            if not old and not dn:
+                raise ValueError("there's no reader bind yet: give its bind DN")
+            changed = []
+            if not old:
+                c.execute("INSERT INTO reader_bind VALUES (1,?,?,?,?)", (dn, h, now if h else None, now))
+                changed.append(f"bind DN {dn}")
+            else:
+                if dn and dn != old["dn"]:
+                    c.execute("UPDATE reader_bind SET dn=? WHERE id=1", (dn,))
+                    changed.append(f"bind DN {old['dn']} -> {dn}")
+                if h:
+                    c.execute("UPDATE reader_bind SET pw_hash=?, hash_set_at=? WHERE id=1", (h, now))
+            if h:
+                changed.append("bind password hash" + (" (replaced the old one)" if old and old["pw_hash"] else ""))
+            if changed:
+                self._audit(c, None, None, None, "reader_bind_set", source, "; ".join(changed))
+                self._bump(c)
+        return changed
+
+    def remove_reader_bind(self, source=None):
+        """Remove the reader bind: its binds are refused. Returns False if there was none."""
+        with self._conn() as c:
+            old = c.execute("SELECT dn FROM reader_bind WHERE id=1").fetchone()
+            if not old:
+                return False
+            c.execute("DELETE FROM reader_bind")
+            self._audit(c, None, None, None, "reader_bind_removed", source, old["dn"])
+            self._bump(c)
+        return True
+
+    def import_reader_bind(self, dn, pw_hash, source="config.yaml"):
+        """Take the reader from config.yaml once, as it was (its hash may have
+        fewer rounds than set_reader_bind asks for). Returns False if there's
+        already a reader bind."""
+        if not BIND_HASH_RE.match((pw_hash or "").strip()):
+            raise ValueError("its password_hash isn't a pbkdf2_sha256 hash")
+        now = time.time()
+        with self._conn() as c:
+            if c.execute("SELECT 1 FROM reader_bind").fetchone():
+                return False
+            c.execute("INSERT INTO reader_bind VALUES (1,?,?,?,?)", (dn, pw_hash.strip(), now, now))
+            self._audit(c, None, None, None, "reader_bind_set", source, f"imported from config.yaml: bind DN {dn}")
+            self._bump(c)
+        return True
 
     @staticmethod
     def _fqdn(fqdn):

@@ -408,12 +408,12 @@ def test_end_to_end():
     assert "pbkdf2_sha256" not in shown and shown.count("password_hash: (hidden)") == 2
     assert "client_secret: (set)" in shown and "client_secret: y" not in shown
     assert "# not used by entra-ldap: posix.uid_range" in shown
-    assert "# not supported: cn=samba,dc=contoso,dc=com: role samba in config.yaml is no longer supported" in shown
+    assert "# not used by entra-ldap: access.bind_accounts" in shown, "bind accounts are in the database now"
     assert "pbkdf2_sha256$" in cli("config", "--show-hashes")
     src = {l.split(":")[0]: l.rsplit("# ", 1)[1] for l in cli("config", "--source").splitlines()
            if not l.startswith("#")}
     assert src["base_dn"] == "config.yaml" and src["posix.default_shell"] == "config.d/50-test.yaml", src
-    assert src["posix.home_template"] == "default" and src["access.bind_accounts"] == "config.yaml"
+    assert src["posix.home_template"] == "default" and src["access.bind_accounts"] == "config.yaml; not used by entra-ldap"
     assert src["posix.uid_range"] == "config.d/50-test.yaml; not used by entra-ldap"
     os.unlink(os.path.join(tmp, "config.d", "50-test.yaml"))
 
@@ -1104,14 +1104,62 @@ def test_end_to_end():
         rows = Store(cfg["db_path"]).bind_log(200, who=dn1)
         assert any(r["reason"] == "Samba server disabled" for r in rows), rows[:5]
         assert any(r["ok"] for r in rows)
-        # role samba in config.yaml is gone: its binds are refused, with its right password too.
+        # config.yaml's bind accounts aren't used: the reader was taken from it once; the
+        # old role samba account is nothing.
         assert not Connection(srv, f"cn=samba,{base}", smb_admin_pw).bind()
-        assert Store(cfg["db_path"]).bind_log(1, who=f"cn=samba,{base}")[0]["reason"] == \
-            "role samba in config.yaml is no longer supported"
-        assert "cn=samba,dc=contoso,dc=com: role samba in config.yaml is no longer supported" in \
-            open(server_log.name).read(), "said when the service starts"
-        assert "cn=samba,dc=contoso,dc=com  (config.yaml role samba: no longer supported" in \
-            cli("samba-server", "ls")
+        assert Store(cfg["db_path"]).bind_log(1, who=f"cn=samba,{base}")[0]["reason"] == "no such account"
+        slog = open(server_log.name).read()
+        assert "took the reader bind cn=sssd,dc=contoso,dc=com from config.yaml" in slog
+        assert "access.bind_accounts in config.yaml isn't used" in slog
+        assert "cn=samba" not in cli("samba-server", "ls")
+        st = Store(cfg["db_path"])
+        assert st.reader_bind()["dn"] == f"cn=sssd,{base}"
+        assert any(e["event"] == "reader_bind_set" and "imported from config.yaml" in e["detail"]
+                   for e in st.audit_log(500, event="reader_bind_set"))
+        assert not st.import_reader_bind(f"cn=other,{base}", hash_password("x")), "only once"
+        # The reader on the Servers tab.
+        page = admin.get("/admin?tab=samba").data.decode()
+        assert '<label for="tab-samba">Servers' in page, re.findall(r'<label for="tab-samba">[^<]*', page)
+        rpanel = page.split('id="panel-samba"')[1].split('<h2 class="section">Samba servers</h2>')[0]
+        assert "<h2>Servers</h2>" in rpanel and "Reader bind" in rpanel and "hash set" in rpanel
+        assert f"cn=sssd,<wbr>{base.replace(',', ',<wbr>')}" in rpanel and "from 127.0.0.1" in rpanel, "its last bind"
+        NEW_RPW = "Reader-Pass-2"
+        r = admin.post("/admin/reader/set", data={"csrf": csrf_of(page), "dn": f"cn=sssd,{base}",
+                                                  "hash": hash_password(NEW_RPW)})
+        assert "Reader bind: bind password hash (replaced the old one) set." in said(admin, r)
+        assert wait_for(lambda: Connection(srv, f"cn=sssd,{base}", NEW_RPW).bind())
+        assert not Connection(srv, f"cn=sssd,{base}", "s3cret").bind(), "the old password stops working"
+        for bad_dn, why in ((f"uid=x,ou=people,{base}", "ou=people"), ("cn=sssd,dc=elsewhere", "must be under"),
+                            ("not a dn", "not a DN"), (base, "must be under")):
+            out = admin.post("/admin/reader/set", data={"csrf": csrf_of(page), "dn": bad_dn}).data.decode()
+            assert why in out, (bad_dn, out[:300])
+        weak = admin.post("/admin/reader/set", data={"csrf": csrf_of(page), "dn": f"cn=sssd,{base}",
+                                                     "hash": hash_password("x", iterations=1000)}).data.decode()
+        assert "at least 600000" in weak
+        r = admin.post("/admin/reader/set", data={"csrf": csrf_of(page), "dn": f"cn=ldapreader,{base}", "hash": ""})
+        assert f"bind DN cn=sssd,{base} -> cn=ldapreader,{base} set" in said(admin, r)
+        assert wait_for(lambda: Connection(srv, f"cn=ldapreader,{base}", NEW_RPW).bind()), "the hash is kept"
+        assert not Connection(srv, f"cn=sssd,{base}", NEW_RPW).bind()
+        assert admin.post("/admin/reader/remove", data={"csrf": "nope"}).status_code == 400
+        r = admin.post("/admin/reader/remove", data={"csrf": csrf_of(page)})
+        assert "Reader bind removed" in said(admin, r)
+        assert wait_for(lambda: not Connection(srv, f"cn=ldapreader,{base}", NEW_RPW).bind())
+        assert "No reader bind" in admin.get("/admin?tab=samba").data.decode()
+        assert "Reader bind removed" in admin.get("/admin/audit?event=reader_bind_removed").data.decode()
+        assert portal_login(cfg_path, ALICE).post("/admin/reader/remove", data={}).status_code in (400, 403)
+        # The CLI, putting cn=sssd back for the rest.
+        assert "no reader bind" in cli("reader", "show")
+        assert "there's no reader bind yet" in run_cli_err(cfg_path, env, "reader", "set", "--hash", hash_password("s3cret"))
+        assert "ou=samba" in run_cli_err(cfg_path, env, "reader", "set", "--dn", f"cn=x,ou=samba,{base}")
+        out = subprocess.run([sys.executable, "-m", "entraldap", "-c", cfg_path, "reader", "set", "--dn",
+                              f"cn=sssd,{base}", "--hash", "-"], input=hash_password("s3cret") + "\n", cwd=ROOT,
+                             capture_output=True, text=True, env=env)
+        assert f"bind DN cn=sssd,{base}; bind password hash set" in out.stdout, out
+        assert wait_for(lambda: Connection(srv, f"cn=sssd,{base}", "s3cret").bind())
+        shown_r = cli("reader", "show")
+        assert f"bind DN:   cn=sssd,{base}" in shown_r and "hash:      set" in shown_r and "from 127.0.0.1" in shown_r
+        assert "pbkdf2_sha256$600000$" in cli("reader", "hash-command")
+        assert "nothing to change" in cli("reader", "set", "--dn", f"cn=sssd,{base}")
         # The tab.
         page = admin.get("/admin?tab=samba").data.decode()
         labels = re.findall(r'<label for="tab-(\w+)">', page)
@@ -1120,9 +1168,7 @@ def test_end_to_end():
         assert dn1 in panel.replace("<wbr>", "") and "media box" in panel and "3 accounts" in panel, panel[:2000]
         assert '<td class="wrap">3 accounts' in panel and '<span class="nw">devs</span>' in panel, "members wrap"
         assert "pbkdf2_hmac" in panel and "smbpasswd -w" in panel, "the hash command"
-        legacy_part = panel.split('id="samba-legacy"')[0].rsplit("<h2", 1)[1]
-        assert "no longer supported" in legacy_part and "binds are refused" in legacy_part
-        assert "cn=samba,dc=contoso,dc=com" in panel.split('id="samba-legacy"')[1].split("</table>")[0]
+        assert "samba-legacy" not in panel and "cn=samba,dc=" not in panel
         # Each server's suggestions: sorted, without those already on it.
         users_dl = panel.split(f'<datalist id="samba-users-{F1}">')[1].split("</datalist>")[0]
         offered = re.findall(r'<option value="([^"]+)"', users_dl)

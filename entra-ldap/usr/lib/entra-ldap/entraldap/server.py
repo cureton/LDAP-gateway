@@ -5,10 +5,11 @@ answers to whatever name Samba asks for, with the one persistent domain SID.
 Users and groups are the same whichever Samba server reads them.
 
 Views (chosen per connection after bind):
-  Samba server  - cn=<fqdn>,ou=samba,<base>, from the Samba servers tab: only its
+  Samba server  - cn=<fqdn>,ou=samba,<base>, from the Servers tab: only its
                   members (users listed, and members of groups listed), with
                   sambaNTPassword; may write their Samba runtime attrs
-  role "reader" - (config.yaml) posix + samba attrs, no password hashes
+  reader        - the one reader bind, from the Servers tab (SSSD and the like):
+                  posix + samba attrs, no password hashes
   user bind     - same as reader (uid=<u>,ou=people,<base> with portal password)
   anonymous     - rootDSE only, unless access.allow_anonymous
 
@@ -27,7 +28,7 @@ from pyasn1.error import PyAsn1Error
 from . import dn as dnlib
 from . import ldapasn1 as A
 from . import unixcrypt
-from .config import SAMBA_ROLE_REMOVED, check_password, samba_server_dn, stale_after, vault
+from .config import check_password, config_bind_accounts, reader_dn, samba_server_dn, stale_after, vault
 from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
 from .store import Store
@@ -210,11 +211,8 @@ class Gateway:
         self.people_dn = dnlib.parse(f"ou=people,{base}")
         self.domain_template = None  # domain_attrs(), once republish has the SID
         self.domain_names = set()    # names answered to so far (logged once each)
-        self.bind_accounts = [(dnlib.parse(a["dn"]), a) for a in cfg["access"]["bind_accounts"]]
-        for a in cfg["access"]["bind_accounts"]:
-            if a.get("role") == "samba":
-                log.error("%s: %s", a["dn"], SAMBA_ROLE_REMOVED)
-        self.samba_servers = {}   # bind DN (parsed) -> server, from the Samba servers tab
+        self.reader = None        # (bind DN parsed, its row): the reader bind, from the Servers tab
+        self.samba_servers = {}   # bind DN (parsed) -> server, from the Servers tab
         self.server_trees = {}    # fqdn -> what that server sees (enabled servers only)
         self.clients = {t["tenant_id"]: GraphClient(
             t["tenant_id"], t["client_id"], t["client_secret"],
@@ -298,6 +296,8 @@ class Gateway:
         self.active_by_uid = {r["uid"].casefold(): r for r in rows if r["active"]}
         self.tree, self.secret_tree = tree, secret_tree
         self._publish_samba_servers(rows, sid, groups)
+        r = self.store.reader_bind()
+        self.reader = (dnlib.parse(r["dn"]), r) if r else None
         summary = (len(rows), len(self.active_by_uid), len(groups))
         (log.info if summary != getattr(self, "_last_summary", None) else log.debug)(
             "published %d accounts (%d active), %d imported groups", *summary)
@@ -568,19 +568,19 @@ class Connection:
             await self._note_bind(sdn, True, None)
             await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
             return
-        for acct_dn, acct in self.gw.bind_accounts:
-            if acct_dn == dn:
-                if acct.get("role") == "samba":
-                    await self._note_bind(who, False, "role samba in config.yaml is no longer supported", warn=True)
-                    raise LDAPError(A.INVALID_CREDENTIALS)
-                if not await asyncio.to_thread(check_password, pw, acct["password_hash"]):
-                    await self._note_bind(who, False, "wrong password", warn=True)
-                    raise LDAPError(A.INVALID_CREDENTIALS)
-                self.role = acct.get("role", "reader")
-                self.bound_dn = acct["dn"]
-                await self._note_bind(who, True, None)
-                await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
-                return
+        if self.gw.reader and self.gw.reader[0] == dn:
+            acct = self.gw.reader[1]
+            rdn = acct["dn"]  # as set, so its last bind is found whatever case a client sends
+            if not acct["pw_hash"]:
+                await self._note_bind(rdn, False, "no bind password hash set for the reader")
+                raise LDAPError(A.INVALID_CREDENTIALS)
+            if not await asyncio.to_thread(check_password, pw, acct["pw_hash"]):
+                await self._note_bind(rdn, False, "wrong password", warn=True)
+                raise LDAPError(A.INVALID_CREDENTIALS)
+            self.role, self.bound_dn = "reader", rdn
+            await self._note_bind(rdn, True, None)
+            await self._send(A.encode_result(mid, "bindResponse", A.SUCCESS))
+            return
         row = self.gw.user_for_dn(dn, active_only=False)
         if row is None:
             await self._note_bind(who, False, "no such account")
@@ -786,8 +786,28 @@ def open_bind_log(path, logger=bindlog, what="bind log", lines="binds"):
     logger.addHandler(h)
 
 
+def import_config_reader(cfg, store):
+    """Bind accounts are kept in the database now. The first time the service
+    starts with none, it takes the reader from config.yaml's access.bind_accounts
+    as it was, so SSSD keeps working; config.yaml's copy is then unused."""
+    accts = config_bind_accounts(cfg)
+    if not accts:
+        return
+    readers = [a for a in accts if a.get("role", "reader") == "reader" and a.get("dn") and a.get("password_hash")]
+    if readers and store.reader_bind() is None:
+        a = readers[0]
+        try:
+            store.import_reader_bind(reader_dn(cfg, a["dn"]), a["password_hash"])
+            log.warning("took the reader bind %s from config.yaml: it's on the Servers tab now", a["dn"])
+        except ValueError as e:
+            log.error("couldn't take the reader bind %s from config.yaml: %s", a["dn"], e)
+    log.warning("access.bind_accounts in config.yaml isn't used: the reader and Samba servers are set on "
+                "the Servers tab. Remove it from config.yaml")
+
+
 async def _main(cfg):
     store = Store(cfg["db_path"])
+    import_config_reader(cfg, store)
     open_bind_log(cfg["bind_log"]["file"])
     open_bind_log(cfg["failed_logins"]["file"], failedlog, "failed login log", "failed logins")
     gw = Gateway(cfg, store, vault(cfg, required=cfg["samba"]["enabled"]))

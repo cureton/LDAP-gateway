@@ -69,13 +69,12 @@ After installing
    entra-ldap user (for example through group ssl-cert, which the service
    has). SSSD and Samba must trust the LDAPS certificate.
 
-2. A bind account for SSSD:
+2. A bind account for SSSD, the reader: on the admin page's Servers tab
+   (Set up the reader bind), or:
      entra-ldap hash-password
-   then list it in /etc/entra-ldap/config.d/60-binds.yaml (see the
-   example in config.yaml) and run: systemctl restart entra-ldap
-   Samba servers each get their own on the admin page's Samba servers tab
+     entra-ldap reader set --dn cn=sssd,<base DN> --hash <the hash>
+   Samba servers each get their own on the same tab
    (or: entra-ldap samba-server add --fqdn filesrv.example.com).
-   role: samba in config.yaml is no longer supported.
 
 3. Give users numbers:
      entra-ldap unallocated

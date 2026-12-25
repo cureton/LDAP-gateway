@@ -198,12 +198,11 @@ def _print_config(args):
         sys.exit(f"can't read {e.filename}: {e.strerror}")
     here = os.path.dirname(os.path.abspath(args.config))
     unused = config_mod.unused(cfg)
-    removed = config_mod.removed_samba_accounts(cfg)
     for t in cfg["tenants"]:
         if "client_secret" in t:
             t["client_secret"] = "(set)" if t["client_secret"] else "(not set)"
     if not args.show_hashes:
-        for a in cfg["access"]["bind_accounts"]:
+        for a in config_mod.config_bind_accounts(cfg):  # unused now, but still hidden
             if "password_hash" in a:
                 a["password_hash"] = "(hidden)"
     print(f"# {os.path.abspath(args.config)}, merged with the defaults and config.d/*.yaml in name order."
@@ -212,8 +211,6 @@ def _print_config(args):
         print(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=1000), end="")
         for k in unused:
             print(f"# not used by entra-ldap: {k}")
-        for dn in removed:
-            print(f"# not supported: {dn}: {config_mod.SAMBA_ROLE_REMOVED}")
         return 0
 
     def leaves(d, prefix=""):
@@ -235,8 +232,6 @@ def _print_config(args):
     width = max(len(f"{k}: {v}") for k, v, _ in rows)
     for k, v, o in rows:
         print(f"{k}: {v}".ljust(min(width, 70)) + f"  # {o}")
-    for dn in removed:
-        print(f"# not supported: {dn}: {config_mod.SAMBA_ROLE_REMOVED}")
     return 0
 
 
@@ -356,6 +351,15 @@ def main(argv=None):
         ga = gp.add_parser(verb, help=what)
         ga.add_argument("--group", required=True)
         ga.add_argument("--uid", required=True, action="append", help="username; repeat for several")
+    rp = sub.add_parser("reader", help="the reader bind (SSSD and the like): POSIX and Samba attributes, "
+                        "no password hashes").add_subparsers(dest="rcmd", required=True)
+    rp.add_parser("show", help="show the reader's bind DN, whether it has a hash, and its last bind")
+    rp.add_parser("hash-command", help="print a command that makes a bind password's hash")
+    rs = rp.add_parser("set", help="set the reader's bind DN and/or bind password hash")
+    rs.add_argument("--dn", help="its bind DN, under the base DN (for example cn=sssd,<base DN>)")
+    rs.add_argument("--hash", help="its bind password's hash (from hash-command or hash-password); "
+                    "'-': read it from standard input")
+    rp.add_parser("rm", help="remove the reader bind: its binds are refused")
     sp = sub.add_parser("samba-server", help="Samba servers: each binds with its own account and sees "
                         "only its members").add_subparsers(dest="scmd", required=True)
     sp.add_parser("ls", help="list the Samba servers, their members and last binds")
@@ -659,6 +663,32 @@ def main(argv=None):
         except ValueError as err:
             sys.exit(str(err))
 
+    elif args.cmd == "reader":
+        try:
+            if args.rcmd == "show":
+                r = store.reader_bind()
+                if not r:
+                    print("no reader bind: set one with: entra-ldap reader set --dn DN --hash HASH")
+                else:
+                    lb = store.last_binds([r["dn"]]).get(r["dn"])
+                    print(f"bind DN:   {r['dn']}")
+                    print("hash:      " + (f"set {datetime.datetime.fromtimestamp(r['hash_set_at']):%Y-%m-%d %H:%M}"
+                                           if r["pw_hash"] else "not set: it can't bind"))
+                    print("last bind: " + (f"{datetime.datetime.fromtimestamp(lb[0]):%Y-%m-%d %H:%M} from {lb[1]}"
+                                           if lb else "never"))
+            elif args.rcmd == "hash-command":
+                print(config_mod.SAMBA_HASH_COMMAND)
+            elif args.rcmd == "set":
+                dn = config_mod.reader_dn(cfg, args.dn) if args.dn else None
+                h = (sys.stdin.readline().strip() if args.hash == "-" else args.hash) if args.hash else None
+                changed = store.set_reader_bind(dn, h, source="cli")
+                print("reader bind: " + ("; ".join(changed) + " set" if changed else "nothing to change"))
+            elif args.rcmd == "rm":
+                print("reader bind removed: its binds are refused" if store.remove_reader_bind(source="cli")
+                      else "no reader bind")
+        except ValueError as err:
+            sys.exit(str(err))
+
     elif args.cmd == "samba-server":
         def read_hash(h):
             return sys.stdin.readline().strip() if h == "-" else h
@@ -680,9 +710,6 @@ def main(argv=None):
                     print(f"  groups:   {', '.join(sv['groups']) or '-'}")
                     print(f"  last bind: " + (f"{datetime.datetime.fromtimestamp(lb[0]):%Y-%m-%d %H:%M} from {lb[1]}"
                                               if lb else "never"))
-                for dn in config_mod.removed_samba_accounts(cfg):
-                    print(f"{dn}  (config.yaml role samba: no longer supported, its binds are refused;"
-                          " remove it from config.yaml)")
                 if not servers:
                     print("no Samba servers")
             elif args.scmd == "hash-command":

@@ -17,7 +17,7 @@ from flask import Flask, abort, g, redirect, render_template_string, request, se
 from markupsafe import Markup, escape
 
 from . import unixcrypt
-from .config import SAMBA_HASH_COMMAND, removed_samba_accounts, samba_server_dn, sealer, stale_after, sync_status
+from .config import SAMBA_HASH_COMMAND, reader_dn, samba_server_dn, sealer, stale_after, sync_status
 from .passwords import hash_password, nt_hash, policy_errors
 from .legacy import match
 from .proxyauth import CLAIMS_HEADER, SECRET_HEADER, parse_claims, proxy_trusted
@@ -416,8 +416,20 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 </section>
 
 <section class="panel" id="panel-samba">
-  <h2>Samba servers</h2>
-  <p class="sub">Each Samba server binds with its own account and sees only its members: the users listed, and whoever is in the POSIX groups listed at the time. Their Samba passwords come with them. A server makes its own bind password: only the hash is given here. Changes reach LDAP within seconds and are written to the audit log.</p>
+  <h2>Servers</h2>
+  <p class="sub">The accounts other servers bind to LDAP with: one reader, for SSSD and the like, and each Samba server. Only their bind passwords' hashes are kept here. Changes reach LDAP within seconds and are written to the audit log.</p>
+  <h2 class="section" id="reader">Reader bind</h2>
+  <p class="sub">For SSSD and the like: it sees every published account's POSIX and Samba attributes, never a password hash. Every client uses the same bind DN and password (in sssd.conf, <code>ldap_default_bind_dn</code> and <code>ldap_default_authtok</code>).</p>
+  {% if reader %}
+  <table id="reader-bind"><tr><th>Bind DN</th><th>Bind password</th><th>Last bind</th><th></th></tr>
+    <tr><td class="dn"><code class="small">{{ reader.dn_html }}</code></td>
+      <td>{% if reader.pw_hash %}hash set<br><span class="muted small">{{ reader.hash_set_fmt }}</span>{% else %}<span class="pill inactive">no hash: can't bind</span>{% endif %}</td>
+      <td>{% if reader.last_bind %}{{ reader.last_bind }}<br><span class="muted small">from {{ reader.last_host }}</span>{% else %}<span class="muted">never</span>{% endif %}</td>
+      <td class="actions"><a href="#reader-set" class="edit-open">Change…</a><br><a href="#reader-remove" class="edit-open">Remove…</a></td></tr>
+  </table>
+  {% else %}<p class="muted">No reader bind, so SSSD can't read the directory. <a href="#reader-set" class="edit-open">Set one up…</a></p>{% endif %}
+  <h2 class="section">Samba servers</h2>
+  <p class="sub">Each Samba server binds with its own account and sees only its members: the users listed, and whoever is in the POSIX groups listed at the time. Their Samba passwords come with them. A server makes its own bind password.</p>
   <p><a href="#samba-add" class="edit-open">Add a Samba server…</a></p>
   {% if samba_servers %}
   <table id="samba-servers"><tr><th>Server</th><th>Status</th><th>Bind DN</th><th>Bind password</th><th>Members</th><th>Last bind</th><th></th></tr>
@@ -442,14 +454,6 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
         <a href="#samba-remove-{{ sv.fqdn }}" class="edit-open">Remove…</a></td></tr>
   {% endfor %}</table>
   {% else %}<p class="muted">No Samba servers yet.</p>{% endif %}
-  {% if samba_legacy %}
-  <h2 class="section">Bind accounts in config.yaml with role samba: no longer supported</h2>
-  <p class="msg err">config.yaml still has these. <code>role: samba</code> is no longer supported, so their binds are refused. If a Samba server still uses one, add the server above and point it at its own bind DN. Then remove the account from config.yaml.</p>
-  <table id="samba-legacy"><tr><th>Bind DN</th><th>Last good bind</th></tr>
-  {% for l in samba_legacy %}<tr><td><code class="small">{{ l.dn }}</code></td>
-    <td>{% if l.last_bind %}{{ l.last_bind }} <span class="muted small">from {{ l.last_host }}</span>{% else %}<span class="muted">never</span>{% endif %}</td></tr>{% endfor %}
-  </table>
-  {% endif %}
 
   {% macro hash_help() -%}
     <p class="muted small">On the Samba server, run this. It asks for a new bind password and prints its hash; paste the hash here. Then give Samba the same password with <code>smbpasswd -w</code>. The password stays on the server.</p>
@@ -538,6 +542,34 @@ ADMIN_PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
     </div>
   </div>
   {% endfor %}
+  <div class="modal" id="reader-set" role="dialog" aria-modal="true" aria-labelledby="reader-set-title">
+    <a href="#reader" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+    <div class="modal-box wide">
+      <h3 id="reader-set-title">{{ 'Change the reader bind' if reader else 'Set up the reader bind' }}</h3>
+      <form method="post" action="{{ url_for('admin_reader_set') }}" class="edit-user">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <label>Bind DN<input name="dn" required value="{{ reader.dn if reader else '' }}" placeholder="cn=sssd,{{ base_dn }}" maxlength="500" spellcheck="false"></label>
+        <p class="muted small">Run this anywhere with python3. It asks for a new bind password and prints its hash; paste the hash here. Then put the same password in each client's sssd.conf.</p>
+        <code class="cmd">{{ samba_hash_command }}</code>
+        <label>Bind password hash{% if reader and reader.pw_hash %} (leave empty to keep the one set {{ reader.hash_set_fmt }}; a new one stops the old password working){% endif %}
+          <textarea name="hash" rows="2"{% if not (reader and reader.pw_hash) %} required{% endif %} spellcheck="false" autocomplete="off"></textarea></label>
+        <div class="modal-actions"><a href="#reader" class="btn-secondary">Cancel</a><button type="submit">Save</button></div>
+      </form>
+    </div>
+  </div>
+  {% if reader %}
+  <div class="modal" id="reader-remove" role="dialog" aria-modal="true" aria-labelledby="reader-remove-title">
+    <a href="#reader" class="modal-backdrop" tabindex="-1" aria-hidden="true"></a>
+    <div class="modal-box">
+      <h3 id="reader-remove-title">Remove the reader bind?</h3>
+      <p class="muted small">Its binds are refused from then on, so SSSD on every client stops reading the directory until a new one is set up.</p>
+      <form method="post" action="{{ url_for('admin_reader_remove') }}" class="edit-user">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="modal-actions"><a href="#reader" class="btn-secondary">Cancel</a><button type="submit" class="danger">Remove</button></div>
+      </form>
+    </div>
+  </div>
+  {% endif %}
 </section>
 
 <section class="panel" id="panel-groups">
@@ -638,6 +670,7 @@ AUDIT_EVENTS = {
     "samba_server_added": "Samba server added", "samba_server_removed": "Samba server removed",
     "samba_server_unix_ids": "Samba server Unix IDs", "samba_server_enabled": "Samba server enabled", "samba_server_disabled": "Samba server disabled",
     "samba_server_hash_set": "Samba server bind password set",
+    "reader_bind_set": "Reader bind set", "reader_bind_removed": "Reader bind removed",
     "samba_server_member_added": "added to Samba server", "samba_server_member_removed": "removed from Samba server",
     "entra_sync": "Entra sync: changes", "entra_changed": "changed in Entra",
     "entra_sync_failed": "Entra sync failing", "entra_sync_stale": "Entra sync stale: accounts inactive",
@@ -1020,8 +1053,8 @@ def create_app(cfg, store=None, vlt=None):
         samba_servers = store.samba_servers()
         by_group = {g["name"]: g["members"] for g in groups}
         sdns = {sv["fqdn"]: samba_server_dn(cfg, sv["fqdn"]) for sv in samba_servers}
-        legacy = removed_samba_accounts(cfg)
-        last = store.last_binds(list(sdns.values()) + legacy)
+        reader = store.reader_bind()
+        last = store.last_binds(list(sdns.values()) + ([reader["dn"]] if reader else []))
         fmt_min = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))  # noqa: E731
         for sv in samba_servers:
             sv["dn"] = sdns[sv["fqdn"]]
@@ -1038,8 +1071,11 @@ def create_app(cfg, store=None, vlt=None):
             sv["group_choices"] = sorted((g for g in by_group if g not in sv["groups"]), key=str.casefold)
             lb = last.get(sv["dn"])
             sv["last_bind"], sv["last_host"] = (fmt_min(lb[0]), lb[1]) if lb else (None, None)
-        samba_legacy = [{"dn": dn, "last_bind": fmt_min(last[dn][0]) if dn in last else None,
-                         "last_host": last[dn][1] if dn in last else None} for dn in legacy]
+        if reader:
+            reader["dn_html"] = Markup(",<wbr>").join(escape(part) for part in reader["dn"].split(","))
+            reader["hash_set_fmt"] = fmt_min(reader["hash_set_at"]) if reader.get("hash_set_at") else ""
+            lb = last.get(reader["dn"])
+            reader["last_bind"], reader["last_host"] = (fmt_min(lb[0]), lb[1]) if lb else (None, None)
         px = cfg["posix"]
         for a in accounts:
             a["home_default"] = px["home_template"].format(uid=a["uid"])
@@ -1065,7 +1101,7 @@ def create_app(cfg, store=None, vlt=None):
         tabs = [("status", "Status", len(sync)), ("link", "POSIX accounts to link", len(imported)), ("setup", "Entra users to set up", len(unalloc)),
                 ("users", "POSIX users", len(accounts)),
                 ("groups", "POSIX groups", len(shared_groups) + len(user_groups)),
-                ("samba", "Samba servers", len(samba_servers)), ("directory", "Directory", len(accounts))]
+                ("samba", "Servers", len(samba_servers) + (1 if reader else 0)), ("directory", "Directory", len(accounts))]
         tab = kw.pop("tab", None) or request.args.get("tab")
         tab = OLD_TAB_KEYS.get(tab, tab)
         if tab not in [t[0] for t in tabs]:
@@ -1078,7 +1114,7 @@ def create_app(cfg, store=None, vlt=None):
         return render_template_string(ADMIN_PAGE, accounts=accounts, unallocated=unalloc, imported=imported,
                                       shared_groups=shared_groups, user_groups=user_groups,
                                       account_names={a["uid"] for a in accounts},
-                                      samba_servers=samba_servers, samba_legacy=samba_legacy,
+                                      samba_servers=samba_servers, reader=reader,
                                       directory_accounts=directory_accounts, dir_sort=dir_sort, dir_desc=dir_desc,
                                       dir_columns=[(k, v[0]) for k, v in DIRECTORY_SORT.items()],
                                       users_accounts=users_accounts, users_sort=users_sort, users_desc=users_desc,
@@ -1299,6 +1335,23 @@ def create_app(cfg, store=None, vlt=None):
 
     def samba_done(msg):
         return redirect(admin_url(tab="samba", ok=msg))
+
+    @app.post("/admin/reader/set")
+    def admin_reader_set():
+        u, _ = samba_form()
+        try:
+            dn = reader_dn(cfg, request.form.get("dn", ""))
+            changed = store.set_reader_bind(dn, request.form.get("hash", "").strip() or None,
+                                            source=f"portal:{u['oid']}")
+        except ValueError as err:
+            return render_admin(error=f"Could not set the reader bind: {err}", tab="samba")
+        return samba_done("Reader bind: " + ("; ".join(changed) + " set." if changed else "no change."))
+
+    @app.post("/admin/reader/remove")
+    def admin_reader_remove():
+        u, _ = samba_form()
+        gone = store.remove_reader_bind(source=f"portal:{u['oid']}")
+        return samba_done("Reader bind removed: its binds are refused." if gone else "There was no reader bind.")
 
     @app.post("/admin/samba/add")
     def admin_samba_add():

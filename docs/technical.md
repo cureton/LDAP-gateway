@@ -337,7 +337,7 @@ The `/admin` page has four tabs:
 | **Entra users to set up** | Entra users with no POSIX account yet | `unallocated` |
 | **POSIX users** | Each account's login shell and home directory (edit); click a header to sort by it, again to reverse | `user set` |
 | **POSIX groups** | Shared groups and their members (add, remove, create, rename), and user private groups | `group` |
-| **Samba servers** | Each Samba server, its bind DN and hash, its members (users and groups), enabled or disabled, its last bind; and a warning listing any `role: samba` bind accounts left in config.yaml | `samba-server` |
+| **Servers** | The reader bind (for SSSD: its bind DN, hash and last bind) and each Samba server: its bind DN and hash, its members (users and groups), enabled or disabled, its last bind | `reader`, `samba-server` |
 | **Directory** | every POSIX account published, linked or not: the result; click a header to sort by it, again to reverse | `map ls` |
 
 **Audit log**, at the top of `/admin`, shows the `audit` table, newest
@@ -394,12 +394,40 @@ log, on the account, as "removed from group" with the reason.
 An active user's Samba account also stays `D` (disabled) until they have set a
 password.
 
+## The reader bind
+
+SSSD, and anything else that only reads the directory, binds as the one
+**reader**: it sees every published account's POSIX and Samba attributes,
+never a password hash. Every client uses the same bind DN and password. It's
+set on the **Servers** tab (Set up the reader bind; Change… and Remove…
+after), or with the CLI:
+
+```
+entra-ldap reader hash-command            # a command that makes the hash, anywhere with python3
+entra-ldap reader set --dn cn=sssd,dc=contoso,dc=com --hash '<hash>'   # --hash - reads it from stdin
+entra-ldap reader set --hash '<hash>'     # a new password: the old one stops working
+entra-ldap reader show                    # its DN, hash date and last bind
+entra-ldap reader rm                      # its binds are refused
+```
+
+Its DN is any DN under the base DN outside `ou=people` (users) and
+`ou=samba` (Samba servers); it needn't exist as an entry. Only its PBKDF2
+hash is kept, with at least 600,000 rounds. Every change is in the audit log
+("Reader bind set", "Reader bind removed").
+
+**From config.yaml (before 1.16.0).** The reader used to be a config.yaml
+bind account (`access.bind_accounts`, `role: reader`). The first time the
+service starts with no reader bind, it takes the first such account, with its
+DN and hash as they were, so SSSD keeps working; the audit log says
+"imported from config.yaml". From then on `access.bind_accounts` isn't used:
+the service log and `entra-ldap config` say so. Remove it from config.yaml.
+
 ## Who sees what
 
 | Bind | Sees | Can write |
 |---|---|---|
-| a Samba server (`cn=<fqdn>,ou=samba,…`, from the Samba servers tab) | its members only (users listed, and members of groups listed), including `sambaNTPassword`; their private groups; shared groups listing only its members; the domain entry | its members' `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`; the `sambaNext*Rid` counters |
-| `role: reader` (SSSD etc.) | POSIX and Samba attributes, no hashes | nothing |
+| a Samba server (`cn=<fqdn>,ou=samba,…`, from the Servers tab) | its members only (users listed, and members of groups listed), including `sambaNTPassword`; their private groups; shared groups listing only its members; the domain entry | its members' `sambaBadPasswordCount/Time`, `sambaLogonTime/LogoffTime`, the lock bit in `sambaAcctFlags`; the `sambaNext*Rid` counters |
+| the reader (SSSD etc., from the Servers tab) | POSIX and Samba attributes, no hashes | nothing |
 | a user (`uid=alice,ou=people,…`) | same as reader | nothing |
 | anonymous | rootDSE only (unless `allow_anonymous`) | nothing |
 
@@ -457,16 +485,16 @@ digits, `.`, `_` and `-`, at most 15 characters.
 the defaults, then `config.yaml`, then each `config.d/*.yaml` in name order,
 merged.
 
-- **Secrets are hidden.** The bind accounts' password hashes show as
-  `(hidden)`; `--show-hashes` shows them. A tenant's client secret only ever
-  shows as `(set)` or `(not set)`.
+- **Secrets are hidden.** A tenant's client secret only ever shows as
+  `(set)` or `(not set)`. Password hashes in a leftover
+  `access.bind_accounts` show as `(hidden)`; `--show-hashes` shows them.
 - **`--source`** prints one line per setting, with the file that set it:
   `config.yaml`, `config.d/60-binds.yaml`, or `default`.
 - **Settings entra-ldap doesn't use** are listed as "not used by
   entra-ldap": a misspelt name, or one that has been retired, such as
   `samba.domain` or `posix.uid_range`.
-- **Unsupported bind accounts** are listed too: each one with
-  `role: samba` (see [Samba file server](#samba-file-server)).
+- **`access.bind_accounts`** is listed as "not used by entra-ldap" too:
+  bind accounts are kept in the database (see [The reader bind](#the-reader-bind)).
 
 It reads the files as they are now. The service read them when it last
 started, so after an edit, restart it (`systemctl restart entra-ldap`) for
@@ -751,7 +779,7 @@ install, either reuse it or make two:
    pip install -r requirements.txt
    export PYTHONPATH=$PWD/entra-ldap/usr/lib/entra-ldap
    python -m entraldap gen-key              # → the key pair (back up the private key!)
-   python -m entraldap hash-password        # for each bind account
+   python -m entraldap hash-password        # the reader's bind password hash
    openssl rand -hex 32                     # → ENTRALDAP_PORTAL_PROXY_SECRET
    cp entra-ldap/usr/share/doc/entra-ldap/config.example.yaml config.yaml   # edit
    ```
@@ -765,6 +793,7 @@ install, either reuse it or make two:
 6. Start the LDAP service, then allocate users:
    ```
    python -m entraldap serve                # LDAP + sync
+   python -m entraldap reader set --dn cn=sssd,dc=contoso,dc=com --hash '<hash>'
    python -m entraldap unallocated
    python -m entraldap allocate --oid <oid> [--uid alice]
    python -m entraldap map ls               # UID / GID / STATUS / PASSWORD
@@ -1019,17 +1048,8 @@ entra-ldap samba-server disable|enable|rm --fqdn filesrv.contoso.com
 entra-ldap samba-server set-unix-ids --fqdn filesrv.contoso.com --ids nobody|directory
 ```
 
-**`role: samba` is no longer supported** (from 1.15.0). A config.yaml bind
-account with `role: samba` used to see every account. Its binds are now
-refused ("role samba in config.yaml is no longer supported" in the bind
-log), and the service log, `entra-ldap config`, `samba-server ls` and the tab
-list any left in config.yaml. To move a server still using one: add it on the
-tab with a hash and members, change its `ldap admin dn` and run
-`smbpasswd -w` with the new password, check its last bind on the tab, then
-remove the old account from config.yaml.
-
 Samba also has to resolve `alice` as a Unix user. Point SSSD at the same LDAP
-with the `reader` account:
+with the reader bind (see [The reader bind](#the-reader-bind)):
 
 ```ini
 [domain/entra]

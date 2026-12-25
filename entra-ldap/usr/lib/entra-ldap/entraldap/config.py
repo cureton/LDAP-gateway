@@ -65,7 +65,9 @@ DEFAULTS = {
     "shadow": {"enabled": True,
                "hash_method": "sha512",   # for new hashes: sha512 ($6$) or yescrypt ($y$)
                "all_users": False},       # true: also for accounts that never had one
-    "access": {"allow_anonymous": False, "bind_accounts": [], "allow_user_binds": True},
+    # Bind accounts (the reader, for SSSD and the like, and each Samba server)
+    # are kept in the database and set on the admin page's Servers tab.
+    "access": {"allow_anonymous": False, "allow_user_binds": True},
     "portal": {"public_url": "https://localhost",
                # Apache's mod_auth_openidc signs users in. It sends this secret with
                # every request, so only Apache can say who is signed in.
@@ -79,15 +81,29 @@ DEFAULTS = {
 }
 
 
-# role samba in config.yaml is gone: each Samba server is added on the portal's
-# Samba servers tab, with its own bind account. A leftover one is refused.
-SAMBA_ROLE_REMOVED = ("role samba in config.yaml is no longer supported, so its binds are refused: "
-                      "add the server on the Samba servers tab and remove this account")
+def config_bind_accounts(cfg):
+    """access.bind_accounts from config.yaml, which entra-ldap no longer uses
+    (before 1.16 the reader was one): the first reader is imported once."""
+    accts = cfg["access"].get("bind_accounts") or []
+    return [a for a in accts if isinstance(a, dict)]
 
 
-def removed_samba_accounts(cfg):
-    """The DNs of config.yaml bind accounts that still have role samba."""
-    return [a.get("dn") for a in cfg["access"]["bind_accounts"] if a.get("role") == "samba"]
+def reader_dn(cfg, dn):
+    """dn, normalised, if the reader can bind as it; else ValueError. It's
+    under the base DN, and not in ou=people or ou=samba (users and Samba servers)."""
+    from . import dn as dnlib
+    try:
+        parsed = dnlib.parse((dn or "").strip())
+    except dnlib.DNError as e:
+        raise ValueError(f"not a DN: {dn!r} ({e})") from None
+    base = dnlib.parse(cfg["base_dn"])
+    if len(parsed) <= len(base) or not dnlib.is_under(parsed, base):
+        raise ValueError(f"the reader's bind DN must be under {cfg['base_dn']}")
+    for ou in ("people", "samba"):
+        if dnlib.is_under(parsed, dnlib.parse(f"ou={ou},{cfg['base_dn']}")):
+            raise ValueError(f"the reader's bind DN can't be in ou={ou} (that's for "
+                             + ("users" if ou == "people" else "Samba servers") + ")")
+    return (dn or "").strip()
 
 # Run on a Samba server to make its bind password's hash: plain python3, no
 # entra-ldap needed. The password stays there (smbpasswd -w); only the hash
@@ -99,7 +115,7 @@ SAMBA_HASH_COMMAND = (
 
 
 def samba_server_dn(cfg, fqdn):
-    """The DN a Samba server on the Samba servers tab binds as."""
+    """The DN a Samba server on the Servers tab binds as."""
     from .dn import escape_value
     return f"cn={escape_value(fqdn)},ou=samba,{cfg['base_dn']}"
 

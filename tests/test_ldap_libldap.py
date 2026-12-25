@@ -481,7 +481,7 @@ def check(uri, port, store):
     assert u.bind(f"uid=carol,{PEOPLE}", "anything") == 49, "inactive"
     u.close()
     s = Client(uri)
-    assert s.bind(f"cn=samba,{BASE}", SAMBA_PW) == 49, "role samba in config.yaml: refused"
+    assert s.bind(f"cn=samba,{BASE}", SAMBA_PW) == 49, "config.yaml bind accounts are readers only"
     assert s.bind(f"cn={SERVER},ou=samba,{BASE}", SERVER_PW) == 0
     a = s.search(BASE, 2, "(uid=alice)", ["sambaNTPassword", "sambaAcctFlags"])[1][f"uid=alice,{PEOPLE}"]
     assert a["sambaNTPassword"] == [nt_hash(ALICE_PW)] and a["sambaAcctFlags"] == ["[UX         ]"], a

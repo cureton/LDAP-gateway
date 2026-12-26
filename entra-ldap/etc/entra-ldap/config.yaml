@@ -53,6 +53,3 @@ password_policy:                 # enforced by the portal and the passwd command
 access:
   allow_anonymous: false
   allow_user_binds: true         # uid=<u>,ou=people,<base> + portal password
-  # Bind accounts aren't set here: the reader (for SSSD and the like) and each
-  # Samba server are set on the admin page's Servers tab, or with
-  # "entra-ldap reader set" and "entra-ldap samba-server add".

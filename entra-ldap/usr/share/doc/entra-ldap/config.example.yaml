@@ -71,8 +71,6 @@ shadow:
 access:
   allow_anonymous: false
   allow_user_binds: true         # uid=<u>,ou=people,<base> + portal password
-  # The reader bind (SSSD) and Samba servers' bind accounts are set on the
-  # admin page's Servers tab, not here.
 
 portal:
   # Apache runs the portal through mod_wsgi; its mod_auth_openidc signs users

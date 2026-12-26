@@ -384,9 +384,7 @@ def start(tmp, env, graph_url, tls):
         listen["tls_cert"], listen["tls_key"] = make_cert(tmp)
     cfg = {"listen": listen, "base_dn": BASE, "db_path": os.path.join(tmp, "db.sqlite"),
            "sync": {"interval_seconds": 600}, "disconnected": {"max_duration": "0"},
-           "access": {"allow_anonymous": False, "bind_accounts": [
-               {"dn": f"cn=sssd,{BASE}", "password_hash": hash_password(READER_PW), "role": "reader"},
-               {"dn": f"cn=samba,{BASE}", "password_hash": hash_password(SAMBA_PW), "role": "samba"}]},
+           "access": {"allow_anonymous": False},
            "tenants": [{"tenant_id": TID, "client_id": "x", "client_secret": "y",
                         "authority": graph_url, "graph_url": graph_url}]}
     path = os.path.join(tmp, "config.yaml")
@@ -481,7 +479,7 @@ def check(uri, port, store):
     assert u.bind(f"uid=carol,{PEOPLE}", "anything") == 49, "inactive"
     u.close()
     s = Client(uri)
-    assert s.bind(f"cn=samba,{BASE}", SAMBA_PW) == 49, "config.yaml bind accounts are readers only"
+    assert s.bind(f"cn=samba,{BASE}", SAMBA_PW) == 49, "not an account"
     assert s.bind(f"cn={SERVER},ou=samba,{BASE}", SERVER_PW) == 0
     a = s.search(BASE, 2, "(uid=alice)", ["sambaNTPassword", "sambaAcctFlags"])[1][f"uid=alice,{PEOPLE}"]
     assert a["sambaNTPassword"] == [nt_hash(ALICE_PW)] and a["sambaAcctFlags"] == ["[UX         ]"], a
@@ -590,6 +588,7 @@ def main():
         for oid, uid in ((ALICE, "alice"), (BOB, "bob"), (CAROL, "carol")):
             store.allocate(TID, oid, uid, (1001, 59999), [], source="test")
         store.set_password("alice", Vault(private_key=key).seal(nt_hash(ALICE_PW)), hash_password(ALICE_PW), via="test")
+        store.set_reader_bind(f"cn=sssd,{BASE}", hash_password(READER_PW), source="test")
         store.add_samba_server(SERVER, hash_password(SERVER_PW), source="test")
         store.samba_server_add_members(SERVER, ["alice"], source="test")
         store.add_samba_server(ALL, hash_password(ALL_PW), source="test")

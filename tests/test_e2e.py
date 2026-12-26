@@ -359,7 +359,6 @@ def test_end_to_end():
                ENTRALDAP_PORTAL_PROXY_SECRET=PROXY_SECRET)
     os.environ.update(env)
     ldap_port = free_port()
-    smb_admin_pw = "Samba-Svc-Pass-1"
     cfg = {
         "listen": {"host": "127.0.0.1", "port": ldap_port},
         "base_dn": "dc=contoso,dc=com",
@@ -368,9 +367,7 @@ def test_end_to_end():
         "failed_logins": {"file": os.path.join(tmp, "failed-logins.log")},
         "sync": {"interval_seconds": 2}, "disconnected": {"max_duration": "10m"},
         "posix": {"reserved_ids": [1002]},
-        "access": {"allow_anonymous": False, "bind_accounts": [
-            {"dn": "cn=sssd,dc=contoso,dc=com", "password_hash": hash_password("s3cret"), "role": "reader"},
-            {"dn": "cn=samba,dc=contoso,dc=com", "password_hash": hash_password(smb_admin_pw), "role": "samba"}]},
+        "access": {"allow_anonymous": False},
         "portal": {"public_url": "https://password.contoso.com"},
         "tenants": [{"tenant_id": TID, "client_id": "x", "client_secret": "y",
                      "authority": gurl, "graph_url": gurl}],
@@ -405,17 +402,19 @@ def test_end_to_end():
     assert "# not used by entra-ldap: sync.max_staleness_seconds" in cli("config"), "the old name is gone"
     os.remove(os.path.join(tmp, "config.d", "60-old.yaml"))
     assert "base_dn: dc=contoso,dc=com" in shown and "default_shell: /bin/zsh" in shown, shown
-    assert "pbkdf2_sha256" not in shown and shown.count("password_hash: (hidden)") == 2
+    assert "pbkdf2_sha256" not in shown
     assert "client_secret: (set)" in shown and "client_secret: y" not in shown
     assert "# not used by entra-ldap: posix.uid_range" in shown
-    assert "# not used by entra-ldap: access.bind_accounts" in shown, "bind accounts are in the database now"
-    assert "pbkdf2_sha256$" in cli("config", "--show-hashes")
     src = {l.split(":")[0]: l.rsplit("# ", 1)[1] for l in cli("config", "--source").splitlines()
            if not l.startswith("#")}
     assert src["base_dn"] == "config.yaml" and src["posix.default_shell"] == "config.d/50-test.yaml", src
-    assert src["posix.home_template"] == "default" and src["access.bind_accounts"] == "config.yaml; not used by entra-ldap"
+    assert src["posix.home_template"] == "default"
     assert src["posix.uid_range"] == "config.d/50-test.yaml; not used by entra-ldap"
     os.unlink(os.path.join(tmp, "config.d", "50-test.yaml"))
+
+    # The reader bind (SSSD's), kept in the database.
+    assert "bind DN cn=sssd,dc=contoso,dc=com; bind password hash set" in \
+        cli("reader", "set", "--dn", "cn=sssd,dc=contoso,dc=com", "--hash", hash_password("s3cret"))
 
     # Server output goes to a file: an unread pipe fills up and blocks the server.
     server_log = open(os.path.join(tmp, "server.log"), "w")
@@ -1104,19 +1103,6 @@ def test_end_to_end():
         rows = Store(cfg["db_path"]).bind_log(200, who=dn1)
         assert any(r["reason"] == "Samba server disabled" for r in rows), rows[:5]
         assert any(r["ok"] for r in rows)
-        # config.yaml's bind accounts aren't used: the reader was taken from it once; the
-        # old role samba account is nothing.
-        assert not Connection(srv, f"cn=samba,{base}", smb_admin_pw).bind()
-        assert Store(cfg["db_path"]).bind_log(1, who=f"cn=samba,{base}")[0]["reason"] == "no such account"
-        slog = open(server_log.name).read()
-        assert "took the reader bind cn=sssd,dc=contoso,dc=com from config.yaml" in slog
-        assert "access.bind_accounts in config.yaml isn't used" in slog
-        assert "cn=samba" not in cli("samba-server", "ls")
-        st = Store(cfg["db_path"])
-        assert st.reader_bind()["dn"] == f"cn=sssd,{base}"
-        assert any(e["event"] == "reader_bind_set" and "imported from config.yaml" in e["detail"]
-                   for e in st.audit_log(500, event="reader_bind_set"))
-        assert not st.import_reader_bind(f"cn=other,{base}", hash_password("x")), "only once"
         # The reader on the Servers tab.
         page = admin.get("/admin?tab=samba").data.decode()
         assert '<label for="tab-samba">Servers' in page, re.findall(r'<label for="tab-samba">[^<]*', page)

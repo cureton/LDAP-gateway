@@ -134,8 +134,7 @@ CREATE TABLE IF NOT EXISTS samba_servers (
 );
 -- The reader bind (SSSD and the like): one account, which sees POSIX and Samba
 -- attributes without password hashes. Its DN is set here; its PBKDF2 hash is
--- made wherever its password is chosen. Before 1.16 it was a config.yaml
--- bind account, imported once (Store.import_reader_bind).
+-- made wherever its password is chosen.
 CREATE TABLE IF NOT EXISTS reader_bind (
     id INTEGER PRIMARY KEY CHECK (id = 1), dn TEXT NOT NULL, pw_hash TEXT,
     hash_set_at REAL, created_at REAL NOT NULL
@@ -1020,21 +1019,6 @@ class Store:
                 return False
             c.execute("DELETE FROM reader_bind")
             self._audit(c, None, None, None, "reader_bind_removed", source, old["dn"])
-            self._bump(c)
-        return True
-
-    def import_reader_bind(self, dn, pw_hash, source="config.yaml"):
-        """Take the reader from config.yaml once, as it was (its hash may have
-        fewer rounds than set_reader_bind asks for). Returns False if there's
-        already a reader bind."""
-        if not BIND_HASH_RE.match((pw_hash or "").strip()):
-            raise ValueError("its password_hash isn't a pbkdf2_sha256 hash")
-        now = time.time()
-        with self._conn() as c:
-            if c.execute("SELECT 1 FROM reader_bind").fetchone():
-                return False
-            c.execute("INSERT INTO reader_bind VALUES (1,?,?,?,?)", (dn, pw_hash.strip(), now, now))
-            self._audit(c, None, None, None, "reader_bind_set", source, f"imported from config.yaml: bind DN {dn}")
             self._bump(c)
         return True
 

@@ -28,7 +28,7 @@ from pyasn1.error import PyAsn1Error
 from . import dn as dnlib
 from . import ldapasn1 as A
 from . import unixcrypt
-from .config import check_password, config_bind_accounts, reader_dn, samba_server_dn, stale_after, vault
+from .config import check_password, samba_server_dn, stale_after, vault
 from .directory import ENTRY_ALREADY_EXISTS, Directory, Entry, LDAPError, equals, matches, select
 from .graph import GraphClient
 from .store import Store
@@ -786,28 +786,8 @@ def open_bind_log(path, logger=bindlog, what="bind log", lines="binds"):
     logger.addHandler(h)
 
 
-def import_config_reader(cfg, store):
-    """Bind accounts are kept in the database now. The first time the service
-    starts with none, it takes the reader from config.yaml's access.bind_accounts
-    as it was, so SSSD keeps working; config.yaml's copy is then unused."""
-    accts = config_bind_accounts(cfg)
-    if not accts:
-        return
-    readers = [a for a in accts if a.get("role", "reader") == "reader" and a.get("dn") and a.get("password_hash")]
-    if readers and store.reader_bind() is None:
-        a = readers[0]
-        try:
-            store.import_reader_bind(reader_dn(cfg, a["dn"]), a["password_hash"])
-            log.warning("took the reader bind %s from config.yaml: it's on the Servers tab now", a["dn"])
-        except ValueError as e:
-            log.error("couldn't take the reader bind %s from config.yaml: %s", a["dn"], e)
-    log.warning("access.bind_accounts in config.yaml isn't used: the reader and Samba servers are set on "
-                "the Servers tab. Remove it from config.yaml")
-
-
 async def _main(cfg):
     store = Store(cfg["db_path"])
-    import_config_reader(cfg, store)
     open_bind_log(cfg["bind_log"]["file"])
     open_bind_log(cfg["failed_logins"]["file"], failedlog, "failed login log", "failed logins")
     gw = Gateway(cfg, store, vault(cfg, required=cfg["samba"]["enabled"]))

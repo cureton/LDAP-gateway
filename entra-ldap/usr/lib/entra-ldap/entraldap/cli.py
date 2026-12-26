@@ -186,8 +186,7 @@ def _export_ldif(cfg, store, args):
 
 
 def _print_config(args):
-    """The merged configuration, secrets hidden: the bind accounts' password
-    hashes (unless --show-hashes) and the tenants' client secrets (always)."""
+    """The merged configuration, with the tenants' client secrets hidden."""
     import json
     import yaml
     _read(args.config)  # exits saying why, if it can't be read
@@ -201,10 +200,6 @@ def _print_config(args):
     for t in cfg["tenants"]:
         if "client_secret" in t:
             t["client_secret"] = "(set)" if t["client_secret"] else "(not set)"
-    if not args.show_hashes:
-        for a in config_mod.config_bind_accounts(cfg):  # unused now, but still hidden
-            if "password_hash" in a:
-                a["password_hash"] = "(hidden)"
     print(f"# {os.path.abspath(args.config)}, merged with the defaults and config.d/*.yaml in name order."
           "\n# The service read these files when it last started; a change takes effect when it restarts.")
     if not args.source:
@@ -272,8 +267,6 @@ def main(argv=None):
                         "config.yaml and config.d/*.yaml merged")
     cf.add_argument("--source", action="store_true",
                     help="one line per setting, with the file that set it (or 'default')")
-    cf.add_argument("--show-hashes", action="store_true",
-                    help="show the bind accounts' password hashes (hidden by default)")
     sub.add_parser("serve", help="run the LDAP server and sync loop")
     sub.add_parser("sync", help="sync from Entra once and show the directory")
     sub.add_parser("status", help="show per-tenant sync state")

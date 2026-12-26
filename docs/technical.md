@@ -415,13 +415,6 @@ Its DN is any DN under the base DN outside `ou=people` (users) and
 hash is kept, with at least 600,000 rounds. Every change is in the audit log
 ("Reader bind set", "Reader bind removed").
 
-**From config.yaml (before 1.16.0).** The reader used to be a config.yaml
-bind account (`access.bind_accounts`, `role: reader`). The first time the
-service starts with no reader bind, it takes the first such account, with its
-DN and hash as they were, so SSSD keeps working; the audit log says
-"imported from config.yaml". From then on `access.bind_accounts` isn't used:
-the service log and `entra-ldap config` say so. Remove it from config.yaml.
-
 ## Who sees what
 
 | Bind | Sees | Can write |
@@ -486,15 +479,13 @@ the defaults, then `config.yaml`, then each `config.d/*.yaml` in name order,
 merged.
 
 - **Secrets are hidden.** A tenant's client secret only ever shows as
-  `(set)` or `(not set)`. Password hashes in a leftover
-  `access.bind_accounts` show as `(hidden)`; `--show-hashes` shows them.
+  `(set)` or `(not set)`.
 - **`--source`** prints one line per setting, with the file that set it:
-  `config.yaml`, `config.d/60-binds.yaml`, or `default`.
+  `config.yaml`, `config.d/50-local.yaml`, or `default`.
 - **Settings entra-ldap doesn't use** are listed as "not used by
   entra-ldap": a misspelt name, or one that has been retired, such as
-  `samba.domain` or `posix.uid_range`.
-- **`access.bind_accounts`** is listed as "not used by entra-ldap" too:
-  bind accounts are kept in the database (see [The reader bind](#the-reader-bind)).
+  `samba.domain`, `posix.uid_range` or `access.bind_accounts` (bind accounts
+  are kept in the database: see [The reader bind](#the-reader-bind)).
 
 It reads the files as they are now. The service read them when it last
 started, so after an edit, restart it (`systemctl restart entra-ldap`) for

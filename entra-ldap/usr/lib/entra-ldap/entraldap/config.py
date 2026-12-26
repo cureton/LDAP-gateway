@@ -81,13 +81,6 @@ DEFAULTS = {
 }
 
 
-def config_bind_accounts(cfg):
-    """access.bind_accounts from config.yaml, which entra-ldap no longer uses
-    (before 1.16 the reader was one): the first reader is imported once."""
-    accts = cfg["access"].get("bind_accounts") or []
-    return [a for a in accts if isinstance(a, dict)]
-
-
 def reader_dn(cfg, dn):
     """dn, normalised, if the reader can bind as it; else ValueError. It's
     under the base DN, and not in ou=people or ou=samba (users and Samba servers)."""

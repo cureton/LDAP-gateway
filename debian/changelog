@@ -1,3 +1,14 @@
+entra-ldap (1.17.0) unstable; urgency=medium
+
+  * The one-time import of the reader bind from config.yaml is gone, and
+    with it everything else for bind accounts in config.yaml:
+    access.bind_accounts is listed as "not used by entra-ldap" like any
+    retired setting, and entra-ldap config --show-hashes is gone. Upgrade
+    from before 1.16.0 through 1.16.0 first, or set the reader bind up on
+    the Servers tab (entra-ldap reader set) after upgrading.
+
+ -- David Cureton <david.cureton@dcureton.com>  Sat, 26 Dec 2026 18:00:00 +1100
+
 entra-ldap (1.16.0) unstable; urgency=medium
 
   * The Samba servers tab is now the Servers tab, and has the reader bind

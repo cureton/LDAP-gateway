@@ -1,3 +1,10 @@
+entra-ldap (1.17.1) unstable; urgency=medium
+
+  * The config.yaml template and the example config no longer carry a
+    comment about bind accounts: those live on the Servers tab.
+
+ -- David Cureton <david.cureton@dcureton.com>  Sat, 26 Dec 2026 18:30:00 +1100
+
 entra-ldap (1.17.0) unstable; urgency=medium
 
   * The one-time import of the reader bind from config.yaml is gone, and
